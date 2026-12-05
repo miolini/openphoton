@@ -113,6 +113,8 @@ Run live via `prime-agent --provider openphoton --model <id>` against `openphoto
 
 See [PROGRESS.md](PROGRESS.md) for the full task-by-task development log.
 
+---
+
 ## License
 
-Licensed under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-or-later`).
+Licensed under the [BSD 4-Clause License](LICENSE) (`BSD-4-Clause`).
