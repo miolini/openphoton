@@ -6,6 +6,17 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 6: Training Loop, AdamW & Tokenizer (`openphoton-train`)
+- **Summary:**
+  - Implemented lossless UTF-8 `ByteTokenizer` with PHOTON $C_{\le L}$ chunk-alignment padding.
+  - Implemented pure-Rust `AdamW` optimizer with decoupled weight decay, linear warmup + cosine LR decay, and global L2 gradient clipping.
+  - Implemented `train_baseline` ($\mathcal{L}_{\text{token}}$) and `train_photon` ($\mathcal{L}_{\text{PHOTON}} = \mathcal{L}_{\text{token}} + \alpha \mathcal{L}_{\text{rec}}$).
+  - Verified end-to-end training reduces both $\mathcal{L}_{\text{token}}$ and $\mathcal{L}_{\text{rec}}$ and round-trips `OPHT` binary checkpoints.
+- **Verification:**
+  - `cargo fmt --check` — passed.
+  - `cargo clippy --workspace --all-targets -- -D warnings` — passed.
+  - `cargo test --workspace` — all 13 tests passed.
+
 ### [2026-12-05] Task 5: Recursive Generation (`RecGen`) & Exactness Verification (`openphoton-model`)
 - **Summary:**
   - Implemented `PhotonModel::recgen_generate` (Eq. 12–13): retains only coarsest $\mathrm{KV}^{(L)}$, discards lower-level encoder caches after one-time prefill, and feeds re-chunked decoder bottleneck reconstructions $\hat{A}_{g+1}^{(L)} = \mathcal{C}_\theta^{(L)}(\hat{X}^{(L-1)})$ directly into $\mathcal{F}_\theta^{(L)}$.
@@ -75,6 +86,6 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 - [x] **Task 3: Baseline LLaMA-style Transformer (`openphoton-model`)** — Reference flat Transformer for exact parameter/throughput/loss comparisons and as conversion source.
 - [x] **Task 4: PHOTON Architecture (`openphoton-model`)** — Implement `ContextChunker`, `ContextEncoder`, `ContextConverter`, `ContextDecoder`, multi-level `PhotonModel`, strict causality tests, and `HierGen`.
 - [x] **Task 5: Recursive Generation (`RecGen`) & Exactness Verification** — Implement `RecGen` streaming decode, global-only $\mathrm{KV}^{(L)}$ cache, and unit tests verifying `RecGen == HierGen` under $\hat{X}^{(L-1)} = X^{(L-1)}$.
-- [ ] **Task 6: Training Loop & Loss (`openphoton-train`)** — Implement $\mathcal{L}_{\text{token}} + \alpha \mathcal{L}_{\text{rec}}$ (cosine distance), AdamW, gradient clipping, byte/BPE tokenizer, and end-to-end scratch training test.
+- [x] **Task 6: Training Loop & Loss (`openphoton-train`)** — Implement $\mathcal{L}_{\text{token}} + \alpha \mathcal{L}_{\text{rec}}$ (cosine distance), AdamW, gradient clipping, byte/BPE tokenizer, and end-to-end scratch training test.
 - [ ] **Task 7: Transformer-to-PHOTON Conversion (`openphoton-convert`)** — Implement H1 (U-Net Split & Graft), H2 (Heavy Trunk + Thin Local Shell), H3 (Attention-Only Surgery), and H4 (Dynamic Semantic Chunking) with KL + hidden + $\mathcal{L}_{\text{rec}}$ distillation.
 - [ ] **Task 8: CLI & Roofline Benchmarks (`openphoton-cli`)** — Expose `train`, `generate`, `convert`, `verify-recgen`, and `bench` (KV memory & throughput comparison vs. baseline Transformer).
