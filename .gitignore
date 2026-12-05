@@ -9,6 +9,7 @@ Cargo.lock
 *.gguf
 /checkpoints/
 /data/
+/models/
 
 # OS & Editor
 .DS_Store

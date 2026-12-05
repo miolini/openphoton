@@ -5,6 +5,7 @@ members = [
     "crates/openphoton-model",
     "crates/openphoton-train",
     "crates/openphoton-convert",
+    "crates/openphoton-metal",
     "crates/openphoton-serve",
     "crates/openphoton-cli",
 ]

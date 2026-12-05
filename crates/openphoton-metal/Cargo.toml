@@ -1,0 +1,16 @@
+[package]
+name = "openphoton-metal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+openphoton-core = { path = "../openphoton-core" }
+candle-core = { version = "0.11.1", features = ["metal"] }
+candle-nn = { version = "0.11.1", features = ["metal"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+
+[lints]
+workspace = true

@@ -13,6 +13,19 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 - **Verification:**
   - Visually inspected generated single-path monochrome banner for cleanliness, legibility, and active-path accuracy.
 
+### [2026-12-05] Task 12: Apple Silicon Metal GPU Engine (`openphoton-metal`) with Real `SmolLM2-135M-Instruct` Weights
+- **Summary:**
+  - Added `crates/openphoton-metal` using pure-Rust `candle-core` + `candle-nn` (Metal GPU), `safetensors`, and `tokenizers` (`fancy-regex`), keeping `unsafe_code = "forbid"` in all OpenPhoton crates.
+  - Loaded real `HuggingFaceTB/SmolLM2-135M-Instruct` (30 layers, 135M params, ChatML BPE tokenizer) onto Apple M2 Pro Metal GPU.
+  - Implemented `ExecutionMode::Baseline` (30L flat $\mathcal{O}(T)$ KV) vs. `ExecutionMode::PhotonRecGen` (24 bounded-local layers with `local_window=128` + 6 hierarchical chunk-compressed global layers with $C=4$ + 4 attention-sink tokens for softmax stability).
+  - Wired `InferenceBackend::Metal` into `openphoton-serve` and `openphoton serve` (auto-loading `models/SmolLM2-135M-Instruct` when present).
+  - Verified live in `prime-agent` (2048-token prompt, ~270-token Rust code response):
+    - `openphoton-baseline`: `21.64 s` (`12.99 tok/s`), peak KV `107.32 MB`.
+    - `openphoton-recgen`: **`5.79 s`** (**`45.95 tok/s`**, **3.74× faster**), peak KV **`11.12 MB`** (**9.65× smaller**), **34.14× TPM gain**, with matching coherent multi-paragraph Rust code & explanation.
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all 18 tests passed, 0 warnings.
+  - Live `prime-agent --provider openphoton --model openphoton-recgen` and `openphoton-baseline` verified against `http://localhost:8090`.
+
 ### [2026-12-05] Task 11: CLI Server Commands, Concurrent Agent Benchmark & Live `prime-agent` Verification
 - **Summary:**
   - Wired `serve`, `prime-config` (defaulting to `localhost` for proxy-safe local access), and `agent-bench` into `openphoton-cli`.

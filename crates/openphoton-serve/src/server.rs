@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use openphoton_core::{KvStats, Rng};
+use openphoton_metal::{ExecutionMode, MetalPhotonEngine};
 use openphoton_model::{BaselineConfig, BaselineTransformer, PhotonConfig, PhotonModel};
 use openphoton_train::ByteTokenizer;
 
@@ -144,15 +145,34 @@ pub fn prime_agent_models_json(host: &str, port: u16) -> String {
     )
 }
 
+/// Backend served by `openphoton-serve`: either the pure-Rust reference engine or
+/// real Metal-accelerated HuggingFace `safetensors` weights (`MetalPhotonEngine`).
+#[derive(Clone)]
+pub enum InferenceBackend {
+    Reference(Box<ModelBlueprint>),
+    Metal {
+        engine: Arc<Mutex<MetalPhotonEngine>>,
+        max_context_tokens: usize,
+    },
+}
+
 /// Starts the multi-threaded OpenPhoton inference server in a background thread.
 pub fn start_server(bind_addr: &str, blueprint: ModelBlueprint) -> std::io::Result<ServerHandle> {
+    start_server_with_backend(bind_addr, InferenceBackend::Reference(Box::new(blueprint)))
+}
+
+/// Starts the server with an explicit `InferenceBackend` (Reference or Metal GPU).
+pub fn start_server_with_backend(
+    bind_addr: &str,
+    backend: InferenceBackend,
+) -> std::io::Result<ServerHandle> {
     let listener = TcpListener::bind(bind_addr)?;
     let addr = listener.local_addr()?;
     listener.set_nonblocking(false)?;
 
     let metrics = Arc::new(Mutex::new(ServerMetrics::default()));
     let shutdown = Arc::new(AtomicBool::new(false));
-    let bp = Arc::new(blueprint);
+    let bk = Arc::new(backend);
 
     let metrics_c = Arc::clone(&metrics);
     let shutdown_c = Arc::clone(&shutdown);
@@ -162,10 +182,10 @@ pub fn start_server(bind_addr: &str, blueprint: ModelBlueprint) -> std::io::Resu
                 break;
             }
             if let Ok(stream) = stream {
-                let bp_t = Arc::clone(&bp);
+                let bk_t = Arc::clone(&bk);
                 let m_t = Arc::clone(&metrics_c);
                 thread::spawn(move || {
-                    let _ = handle_connection(stream, &bp_t, &m_t);
+                    let _ = handle_connection(stream, &bk_t, &m_t);
                 });
             }
         }
@@ -180,8 +200,8 @@ pub fn start_server(bind_addr: &str, blueprint: ModelBlueprint) -> std::io::Resu
 }
 
 /// Runs the server in the foreground until interrupted.
-pub fn serve_blocking(bind_addr: &str, blueprint: ModelBlueprint) -> std::io::Result<()> {
-    let handle = start_server(bind_addr, blueprint)?;
+pub fn serve_blocking(bind_addr: &str, backend: InferenceBackend) -> std::io::Result<()> {
+    let handle = start_server_with_backend(bind_addr, backend)?;
     println!(
         "OpenPhoton Inference Server listening on http://{}",
         handle.addr
@@ -195,7 +215,7 @@ pub fn serve_blocking(bind_addr: &str, blueprint: ModelBlueprint) -> std::io::Re
 
 fn handle_connection(
     mut stream: TcpStream,
-    bp: &ModelBlueprint,
+    backend: &InferenceBackend,
     metrics: &Arc<Mutex<ServerMetrics>>,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
@@ -270,9 +290,9 @@ fn handle_connection(
             write_json(&mut stream, 200, "{\"status\":\"reset\"}")
         }
         ("POST", "/v1/chat/completions") => {
-            handle_chat_completions(&mut stream, &body, bp, metrics)
+            handle_chat_completions(&mut stream, &body, backend, metrics)
         }
-        ("POST", "/v1/completions") => handle_completions(&mut stream, &body, bp, metrics),
+        ("POST", "/v1/completions") => handle_completions(&mut stream, &body, backend, metrics),
         _ => write_json(&mut stream, 404, "{\"error\":\"not found\"}"),
     }
 }
@@ -298,102 +318,142 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
-fn extract_prompt_from_messages(req: &JsonValue) -> String {
-    let mut combined = String::new();
+fn extract_messages(req: &JsonValue) -> Vec<(String, String)> {
+    let mut out = Vec::new();
     if let Some(msgs) = req.get("messages").and_then(|v| v.as_array()) {
         for m in msgs {
-            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+            let role = m
+                .get("role")
+                .and_then(|v| v.as_str())
+                .unwrap_or("user")
+                .to_string();
+            let mut text = String::new();
             if let Some(content) = m.get("content") {
                 if let Some(s) = content.as_str() {
-                    combined.push_str(role);
-                    combined.push_str(": ");
-                    combined.push_str(s);
-                    combined.push('\n');
+                    text.push_str(s);
                 } else if let Some(parts) = content.as_array() {
                     for p in parts {
                         if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
-                            combined.push_str(t);
-                            combined.push('\n');
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(t);
                         }
                     }
                 }
             }
+            if !text.is_empty() {
+                out.push((role, text));
+            }
         }
     }
-    if combined.is_empty() {
-        combined.push_str("OpenPhoton ");
+    if out.is_empty() {
+        out.push(("user".to_string(), "Hello".to_string()));
     }
-    combined
+    out
 }
 
 fn run_inference(
-    bp: &ModelBlueprint,
+    backend: &InferenceBackend,
     model_id: &str,
     prompt_text: &str,
+    chat_messages: Option<&[(String, String)]>,
     max_tokens: usize,
 ) -> (String, usize, usize, KvStats, f64) {
-    let tok = ByteTokenizer::new();
-    let mut prompt_ids = tok.encode(prompt_text);
-    if prompt_ids.len() > bp.max_context_tokens {
-        let start = prompt_ids.len() - bp.max_context_tokens;
-        prompt_ids = prompt_ids[start..].to_vec();
-    }
-    let c_total = bp.photon_cfg.total_compression();
-    let padded_prompt = tok.pad_to_multiple(&prompt_ids, c_total);
-    let prompt_len = padded_prompt.len();
-    let gen_len = max_tokens.clamp(1, 256);
-    let mut rng = Rng::seed_from_u64(42);
-
-    let t0 = Instant::now();
-    let (full_tokens, kv_stats) = match model_id {
-        MODEL_BASELINE => {
-            let m = bp.build_baseline();
-            m.generate(&padded_prompt, gen_len, true, &mut rng)
-        }
-        MODEL_HIERGEN => {
-            let m = bp.build_photon();
-            m.hiergen_generate(&padded_prompt, gen_len, true, &mut rng)
-        }
-        _ => {
-            let m = bp.build_photon();
-            m.recgen_generate(&padded_prompt, gen_len, true, &mut rng)
-        }
-    };
-    let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-    let new_tokens = &full_tokens[prompt_len..];
-    let raw_text = tok.decode(new_tokens);
-    let clean_text: String = raw_text
-        .chars()
-        .map(|c| {
-            if c.is_ascii_graphic() || c == ' ' || c == '\n' {
-                c
-            } else {
-                ' '
+    match backend {
+        InferenceBackend::Metal {
+            engine,
+            max_context_tokens,
+        } => {
+            let mode = match model_id {
+                MODEL_BASELINE => ExecutionMode::Baseline,
+                MODEL_HIERGEN => ExecutionMode::default_hiergen(),
+                _ => ExecutionMode::default_recgen(),
+            };
+            let formatted = match chat_messages {
+                Some(msgs) => MetalPhotonEngine::format_chat_prompt(msgs),
+                None => prompt_text.to_string(),
+            };
+            let eng = engine.lock().unwrap();
+            match eng.generate(
+                &formatted,
+                max_tokens.clamp(1, 512),
+                mode,
+                *max_context_tokens,
+            ) {
+                Ok(res) => (
+                    res.text,
+                    res.prompt_tokens,
+                    res.completion_tokens,
+                    res.kv_stats,
+                    res.latency_ms,
+                ),
+                Err(e) => (
+                    format!("OpenPhoton Metal error: {e}"),
+                    0,
+                    0,
+                    KvStats::default(),
+                    0.0,
+                ),
             }
-        })
-        .collect();
-    let completion_text = format!(
-        "[OpenPhoton:{model_id} | prompt={prompt_len} tok | gen={} tok | {:.2} ms | peak_kv={} B | kv_reads={} B]\n{}",
-        new_tokens.len(),
-        latency_ms,
-        kv_stats.peak_bytes(),
-        kv_stats.cumulative_bytes_read(),
-        clean_text.trim()
-    );
-    (
-        completion_text,
-        prompt_len,
-        new_tokens.len(),
-        kv_stats,
-        latency_ms,
-    )
+        }
+        InferenceBackend::Reference(bp) => {
+            let tok = ByteTokenizer::new();
+            let mut prompt_ids = tok.encode(prompt_text);
+            if prompt_ids.len() > bp.max_context_tokens {
+                let start = prompt_ids.len() - bp.max_context_tokens;
+                prompt_ids = prompt_ids[start..].to_vec();
+            }
+            let c_total = bp.photon_cfg.total_compression();
+            let padded_prompt = tok.pad_to_multiple(&prompt_ids, c_total);
+            let prompt_len = padded_prompt.len();
+            let gen_len = max_tokens.clamp(1, 256);
+            let mut rng = Rng::seed_from_u64(42);
+
+            let t0 = Instant::now();
+            let (full_tokens, kv_stats) = match model_id {
+                MODEL_BASELINE => {
+                    let m = bp.build_baseline();
+                    m.generate(&padded_prompt, gen_len, true, &mut rng)
+                }
+                MODEL_HIERGEN => {
+                    let m = bp.build_photon();
+                    m.hiergen_generate(&padded_prompt, gen_len, true, &mut rng)
+                }
+                _ => {
+                    let m = bp.build_photon();
+                    m.recgen_generate(&padded_prompt, gen_len, true, &mut rng)
+                }
+            };
+            let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let new_tokens = &full_tokens[prompt_len..];
+            let raw_text = tok.decode(new_tokens);
+            let clean_text: String = raw_text
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_graphic() || c == ' ' || c == '\n' {
+                        c
+                    } else {
+                        ' '
+                    }
+                })
+                .collect();
+            (
+                clean_text.trim().to_string(),
+                prompt_len,
+                new_tokens.len(),
+                kv_stats,
+                latency_ms,
+            )
+        }
+    }
 }
 
 fn handle_chat_completions(
     stream: &mut TcpStream,
     body: &str,
-    bp: &ModelBlueprint,
+    backend: &InferenceBackend,
     metrics: &Arc<Mutex<ServerMetrics>>,
 ) -> std::io::Result<()> {
     let req = match parse_json(body) {
@@ -414,13 +474,14 @@ fn handle_chat_completions(
         .get("max_completion_tokens")
         .or_else(|| req.get("max_tokens"))
         .and_then(|v| v.as_usize())
-        .unwrap_or(32)
-        .min(128);
+        .unwrap_or(128)
+        .min(512);
     let is_stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
-    let prompt_text = extract_prompt_from_messages(&req);
+    let msgs = extract_messages(&req);
+    let flat_prompt: String = msgs.iter().map(|(r, c)| format!("{r}: {c}\n")).collect();
 
     let (text, prompt_len, gen_len, kv_stats, latency_ms) =
-        run_inference(bp, model_id, &prompt_text, max_tokens);
+        run_inference(backend, model_id, &flat_prompt, Some(&msgs), max_tokens);
     metrics.lock().unwrap().record(
         model_id,
         prompt_len,
@@ -470,7 +531,7 @@ fn handle_chat_completions(
 fn handle_completions(
     stream: &mut TcpStream,
     body: &str,
-    bp: &ModelBlueprint,
+    backend: &InferenceBackend,
     metrics: &Arc<Mutex<ServerMetrics>>,
 ) -> std::io::Result<()> {
     let req = match parse_json(body) {
@@ -490,15 +551,15 @@ fn handle_completions(
     let max_tokens = req
         .get("max_tokens")
         .and_then(|v| v.as_usize())
-        .unwrap_or(32)
-        .min(128);
+        .unwrap_or(64)
+        .min(512);
     let prompt_text = req
         .get("prompt")
         .and_then(|v| v.as_str())
         .unwrap_or("OpenPhoton ");
 
     let (text, prompt_len, gen_len, kv_stats, latency_ms) =
-        run_inference(bp, model_id, prompt_text, max_tokens);
+        run_inference(backend, model_id, prompt_text, None, max_tokens);
     metrics.lock().unwrap().record(
         model_id,
         prompt_len,

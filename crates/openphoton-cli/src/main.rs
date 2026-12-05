@@ -2,15 +2,18 @@
 
 use std::env;
 use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
 use openphoton_convert::{convert_and_distill, ConversionStrategy, DistillConfig};
 use openphoton_core::Rng;
+use openphoton_metal::MetalPhotonEngine;
 use openphoton_model::{BaselineConfig, BaselineTransformer, PhotonConfig, PhotonModel};
 use openphoton_serve::{
-    http_request, prime_agent_models_json, serve_blocking, start_server, ModelBlueprint,
-    MODEL_BASELINE, MODEL_HIERGEN, MODEL_RECGEN,
+    http_request, prime_agent_models_json, serve_blocking, start_server, InferenceBackend,
+    ModelBlueprint, MODEL_BASELINE, MODEL_HIERGEN, MODEL_RECGEN,
 };
 use openphoton_train::{train_baseline, train_photon, ByteTokenizer, TrainConfig};
 
@@ -426,17 +429,52 @@ fn build_server_blueprint(
     ModelBlueprint::from_models(&photon, &baseline, max_context)
 }
 
-fn cmd_serve(host: &str, port: u16, checkpoint: &str, chunk_sizes: Vec<usize>, max_context: usize) {
-    let bp = build_server_blueprint(checkpoint, chunk_sizes, max_context);
+fn cmd_serve(
+    host: &str,
+    port: u16,
+    model_dir: &str,
+    checkpoint: &str,
+    chunk_sizes: Vec<usize>,
+    max_context: usize,
+) {
     let bind_addr = format!("{host}:{port}");
-    println!(
-        "Loaded PHOTON L={} C={:?} (C_total={}) + Baseline ({}L) | max_context={max_context}",
-        bp.photon_cfg.levels(),
-        bp.photon_cfg.chunk_sizes,
-        bp.photon_cfg.total_compression(),
-        bp.baseline_cfg.n_layers
-    );
-    serve_blocking(&bind_addr, bp).expect("server failed");
+    let default_hf = "models/SmolLM2-135M-Instruct";
+    let resolved_dir = if !model_dir.is_empty() {
+        Some(model_dir)
+    } else if checkpoint.is_empty() && Path::new(default_hf).join("model.safetensors").exists() {
+        Some(default_hf)
+    } else {
+        None
+    };
+
+    if let Some(dir) = resolved_dir {
+        println!("Loading HuggingFace safetensors model from '{dir}' onto Metal GPU...");
+        let engine =
+            MetalPhotonEngine::load(dir).unwrap_or_else(|e| panic!("failed to load '{dir}': {e}"));
+        println!(
+            "Loaded real model on {:?} ({} layers, hidden={}, vocab={}) | PHOTON RecGen (24 bounded-local + 6 chunked-global) + Baseline",
+            engine.device,
+            engine.cfg.num_hidden_layers,
+            engine.cfg.hidden_size,
+            engine.cfg.vocab_size
+        );
+        let backend = InferenceBackend::Metal {
+            engine: Arc::new(Mutex::new(engine)),
+            max_context_tokens: max_context,
+        };
+        serve_blocking(&bind_addr, backend).expect("server failed");
+    } else {
+        let bp = build_server_blueprint(checkpoint, chunk_sizes, max_context);
+        println!(
+            "Loaded reference PHOTON L={} C={:?} (C_total={}) + Baseline ({}L) | max_context={max_context}",
+            bp.photon_cfg.levels(),
+            bp.photon_cfg.chunk_sizes,
+            bp.photon_cfg.total_compression(),
+            bp.baseline_cfg.n_layers
+        );
+        serve_blocking(&bind_addr, InferenceBackend::Reference(Box::new(bp)))
+            .expect("server failed");
+    }
 }
 
 fn cmd_prime_config(host: &str, port: u16, out_path: &str) {
@@ -547,10 +585,11 @@ fn main() {
         "serve" => {
             let host = parse_str_flag(&args[2..], "--host", "127.0.0.1");
             let port = parse_usize_flag(&args[2..], "--port", 8090) as u16;
+            let model_dir = parse_str_flag(&args[2..], "--model-dir", "");
             let ckpt = parse_str_flag(&args[2..], "--checkpoint", "");
             let cs = parse_chunk_sizes(parse_str_flag(&args[2..], "--chunk-sizes", "4,4"));
-            let max_ctx = parse_usize_flag(&args[2..], "--max-context", 1024);
-            cmd_serve(host, port, ckpt, cs, max_ctx);
+            let max_ctx = parse_usize_flag(&args[2..], "--max-context", 2048);
+            cmd_serve(host, port, model_dir, ckpt, cs, max_ctx);
         }
         "prime-config" => {
             let host = parse_str_flag(&args[2..], "--host", "localhost");
