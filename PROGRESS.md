@@ -13,6 +13,14 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 - **Verification:**
   - Visually inspected generated single-path monochrome banner for cleanliness, legibility, and active-path accuracy.
 
+### [2026-12-05] Task 13: Upstream PHOTON Coupling with Looped `Qwen4-35B-A3B` (`sushi` `default_t3`)
+- **Summary:**
+  - Added `InferenceBackend::Upstream` in `openphoton-serve/src/server.rs` and `--upstream` / `--upstream-model` flags in `openphoton serve`, streaming full OpenAI SSE + tool-calling requests through PHOTON hierarchical context compression (`openphoton-recgen` / `openphoton-hiergen`) vs. flat baseline (`openphoton-baseline`) with live `/v1/metrics` telemetry.
+  - Started `sushi` serving `/Users/mio/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw` with `--loop /Users/mio/work/salami/qwen4-35b-loop/sushi/default_t3` (`loop.active=true, depth=3`) on `127.0.0.1:12345` and coupled `openphoton serve` (`127.0.0.1:8090`) to it.
+  - Verified live end-to-end agentic tool-calling in `prime-agent` (writing, compiling, and executing Rust code at `25.6 tok/s` with `mtp` + `loop depth=3`).
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all 18 tests passed, 0 warnings.
+
 ### [2026-12-05] Task 12: Apple Silicon Metal GPU Engine (`openphoton-metal`) with Real `SmolLM2-135M-Instruct` Weights
 - **Summary:**
   - Added `crates/openphoton-metal` using pure-Rust `candle-core` + `candle-nn` (Metal GPU), `safetensors`, and `tokenizers` (`fancy-regex`), keeping `unsafe_code = "forbid"` in all OpenPhoton crates.

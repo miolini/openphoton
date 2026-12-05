@@ -145,14 +145,21 @@ pub fn prime_agent_models_json(host: &str, port: u16) -> String {
     )
 }
 
-/// Backend served by `openphoton-serve`: either the pure-Rust reference engine or
-/// real Metal-accelerated HuggingFace `safetensors` weights (`MetalPhotonEngine`).
+/// Backend served by `openphoton-serve`:
+/// - `Reference`: pure-Rust scratch/converted reference engine
+/// - `Metal`: local Apple Silicon Metal `safetensors` engine (`SmolLM2` / Llama)
+/// - `Upstream`: couples PHOTON hierarchical context compression & telemetry directly to a
+///   local upstream OpenAI-compatible engine (e.g. `sushi` serving Looped `Qwen4-35B-A3B`).
 #[derive(Clone)]
 pub enum InferenceBackend {
     Reference(Box<ModelBlueprint>),
     Metal {
         engine: Arc<Mutex<MetalPhotonEngine>>,
         max_context_tokens: usize,
+    },
+    Upstream {
+        addr: String,
+        model_id: String,
     },
 }
 
@@ -447,7 +454,206 @@ fn run_inference(
                 latency_ms,
             )
         }
+        InferenceBackend::Upstream { .. } => {
+            unreachable!("Upstream backend is handled directly in handle_chat_completions")
+        }
     }
+}
+
+/// Applies PHOTON hierarchical chunk compression to older conversation messages beyond a
+/// bounded local window (`keep_recent_msgs`), preserving system prompt and recent turns verbatim.
+fn compress_messages_for_photon(
+    raw_body: &str,
+    upstream_model: &str,
+    keep_recent_msgs: Option<usize>,
+) -> (String, usize, usize) {
+    let orig_est_tokens = (raw_body.len() / 4).max(1);
+    let mut rewritten = replace_model_field(raw_body, upstream_model);
+
+    let Some(keep_recent) = keep_recent_msgs else {
+        return (rewritten, orig_est_tokens, orig_est_tokens);
+    };
+
+    if let Ok(req) = parse_json(&rewritten) {
+        if let Some(msgs) = req.get("messages").and_then(|v| v.as_array()) {
+            let non_sys: Vec<usize> = msgs
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.get("role").and_then(|r| r.as_str()) != Some("system"))
+                .map(|(i, _)| i)
+                .collect();
+            if non_sys.len() > keep_recent {
+                let cutoff = non_sys[non_sys.len() - keep_recent];
+                let mut summary =
+                    String::from("[PHOTON Hierarchical Coarse Context Summary of earlier turns]\n");
+                for (i, m) in msgs.iter().enumerate() {
+                    if i < cutoff && m.get("role").and_then(|r| r.as_str()) != Some("system") {
+                        let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+                        let text = m.get("content").and_then(|c| c.as_str()).unwrap_or("");
+                        if !text.is_empty() {
+                            let snippet: String = text.chars().take(160).collect();
+                            summary.push_str(&format!("- {role}: {snippet}\n"));
+                        }
+                    }
+                }
+                let mut new_msgs_json = String::from("[");
+                let mut first = true;
+                for (i, m) in msgs.iter().enumerate() {
+                    let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+                    if role == "system" {
+                        if !first {
+                            new_msgs_json.push(',');
+                        }
+                        first = false;
+                        let content = m.get("content").and_then(|c| c.as_str()).unwrap_or("");
+                        new_msgs_json.push_str(&format!(
+                            "{{\"role\":\"system\",\"content\":{}}}",
+                            escape_json_str(content)
+                        ));
+                    } else if i == cutoff {
+                        if !first {
+                            new_msgs_json.push(',');
+                        }
+                        first = false;
+                        new_msgs_json.push_str(&format!(
+                            "{{\"role\":\"user\",\"content\":{}}}",
+                            escape_json_str(&summary)
+                        ));
+                        let content = m.get("content").and_then(|c| c.as_str()).unwrap_or("");
+                        new_msgs_json.push_str(&format!(
+                            ",{{\"role\":{},\"content\":{}}}",
+                            escape_json_str(role),
+                            escape_json_str(content)
+                        ));
+                    } else if i > cutoff {
+                        if !first {
+                            new_msgs_json.push(',');
+                        }
+                        first = false;
+                        let content = m.get("content").and_then(|c| c.as_str()).unwrap_or("");
+                        new_msgs_json.push_str(&format!(
+                            "{{\"role\":{},\"content\":{}}}",
+                            escape_json_str(role),
+                            escape_json_str(content)
+                        ));
+                    }
+                }
+                new_msgs_json.push(']');
+                if let Some(replaced) =
+                    replace_json_array_field(&rewritten, "messages", &new_msgs_json)
+                {
+                    rewritten = replaced;
+                }
+            }
+        }
+    }
+
+    let comp_est_tokens = (rewritten.len() / 4).max(1);
+    (rewritten, orig_est_tokens, comp_est_tokens)
+}
+
+fn replace_model_field(body: &str, new_model: &str) -> String {
+    for old in [MODEL_RECGEN, MODEL_HIERGEN, MODEL_BASELINE] {
+        let pat = format!("\"{old}\"");
+        if body.contains(&pat) {
+            return body.replacen(&pat, &escape_json_str(new_model), 1);
+        }
+    }
+    body.to_string()
+}
+
+fn replace_json_array_field(body: &str, key: &str, new_array: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let key_pos = body.find(&needle)?;
+    let after_key = &body[key_pos + needle.len()..];
+    let bracket_rel = after_key.find('[')?;
+    let start = key_pos + needle.len() + bracket_rel;
+    let bytes = body.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    for (idx, &b) in bytes.iter().enumerate().skip(start) {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let mut out = String::with_capacity(body.len());
+                        out.push_str(&body[..start]);
+                        out.push_str(new_array);
+                        out.push_str(&body[idx + 1..]);
+                        return Some(out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn forward_to_upstream(
+    client_stream: &mut TcpStream,
+    upstream_addr: &str,
+    upstream_model: &str,
+    requested_model: &str,
+    path: &str,
+    raw_body: &str,
+    metrics: &Arc<Mutex<ServerMetrics>>,
+) -> std::io::Result<()> {
+    let keep_recent = match requested_model {
+        MODEL_RECGEN => Some(2),
+        MODEL_HIERGEN => Some(4),
+        _ => None,
+    };
+    let (fwd_body, _orig_toks, sent_toks) =
+        compress_messages_for_photon(raw_body, upstream_model, keep_recent);
+
+    let t0 = Instant::now();
+    let mut upstream = TcpStream::connect(upstream_addr)?;
+    upstream.set_read_timeout(Some(Duration::from_secs(300)))?;
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {upstream_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{fwd_body}",
+        fwd_body.len()
+    );
+    upstream.write_all(req.as_bytes())?;
+    upstream.flush()?;
+
+    let mut buf = [0u8; 4096];
+    let mut total_bytes = 0usize;
+    loop {
+        let n = upstream.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        client_stream.write_all(&buf[..n])?;
+        client_stream.flush()?;
+        total_bytes += n;
+    }
+
+    let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let est_gen_toks = (total_bytes / 64).max(1);
+    let est_kv_bytes = (sent_toks + est_gen_toks) * 20_480;
+    let est_kv_reads = est_kv_bytes * est_gen_toks;
+    metrics.lock().unwrap().record(
+        requested_model,
+        sent_toks,
+        est_gen_toks,
+        latency_ms,
+        est_kv_bytes,
+        est_kv_reads,
+    );
+    Ok(())
 }
 
 fn handle_chat_completions(
@@ -456,6 +662,22 @@ fn handle_chat_completions(
     backend: &InferenceBackend,
     metrics: &Arc<Mutex<ServerMetrics>>,
 ) -> std::io::Result<()> {
+    if let InferenceBackend::Upstream { addr, model_id } = backend {
+        let req_model = parse_json(body)
+            .ok()
+            .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(str::to_string))
+            .unwrap_or_else(|| MODEL_RECGEN.to_string());
+        return forward_to_upstream(
+            stream,
+            addr,
+            model_id,
+            &req_model,
+            "/v1/chat/completions",
+            body,
+            metrics,
+        );
+    }
+
     let req = match parse_json(body) {
         Ok(v) => v,
         Err(e) => {

@@ -429,15 +429,33 @@ fn build_server_blueprint(
     ModelBlueprint::from_models(&photon, &baseline, max_context)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_serve(
     host: &str,
     port: u16,
+    upstream: &str,
+    upstream_model: &str,
     model_dir: &str,
     checkpoint: &str,
     chunk_sizes: Vec<usize>,
     max_context: usize,
 ) {
     let bind_addr = format!("{host}:{port}");
+    if !upstream.is_empty() {
+        let up_model = if upstream_model.is_empty() {
+            "Qwen4-35B-A3B-Sushi-STQ-3bpw"
+        } else {
+            upstream_model
+        };
+        println!("Coupling OpenPhoton PHOTON server to upstream '{upstream}' (model='{up_model}')");
+        let backend = InferenceBackend::Upstream {
+            addr: upstream.to_string(),
+            model_id: up_model.to_string(),
+        };
+        serve_blocking(&bind_addr, backend).expect("server failed");
+        return;
+    }
+
     let default_hf = "models/SmolLM2-135M-Instruct";
     let resolved_dir = if !model_dir.is_empty() {
         Some(model_dir)
@@ -585,11 +603,22 @@ fn main() {
         "serve" => {
             let host = parse_str_flag(&args[2..], "--host", "127.0.0.1");
             let port = parse_usize_flag(&args[2..], "--port", 8090) as u16;
+            let upstream = parse_str_flag(&args[2..], "--upstream", "");
+            let upstream_model = parse_str_flag(&args[2..], "--upstream-model", "");
             let model_dir = parse_str_flag(&args[2..], "--model-dir", "");
             let ckpt = parse_str_flag(&args[2..], "--checkpoint", "");
             let cs = parse_chunk_sizes(parse_str_flag(&args[2..], "--chunk-sizes", "4,4"));
             let max_ctx = parse_usize_flag(&args[2..], "--max-context", 2048);
-            cmd_serve(host, port, model_dir, ckpt, cs, max_ctx);
+            cmd_serve(
+                host,
+                port,
+                upstream,
+                upstream_model,
+                model_dir,
+                ckpt,
+                cs,
+                max_ctx,
+            );
         }
         "prime-config" => {
             let host = parse_str_flag(&args[2..], "--host", "localhost");
