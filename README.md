@@ -25,9 +25,9 @@ Standard autoregressive Transformers act as **horizontal token-by-token scanners
    - **Chunk-Local Causal Decoder** $`\mathcal{G}_\theta^{(l)}`$ decodes each chunk autoregressively with attention span strictly bounded by $`R_l + C_l`$ (independent of $`T`$).
 3. **Training Objective:**
 
-   $$
+   ```math
    \mathcal{L}_{\text{PHOTON}}(\theta) = \mathcal{L}_{\text{token}} + \alpha \sum_{l=1}^{L} \sum_{g=1}^{M_l} \left(1 - \cos\left(\hat{X}^{(l-1)}_{I_g^{(l)}},\, X^{(l-1)}_{I_g^{(l)}}\right)\right)
-   $$
+   ```
 
 4. **Recursive Generation (`RecGen`):**
    - After a one-time hierarchical prefill, **only** the coarsest cache $`\mathrm{KV}^{(L)}`$ is retained.
