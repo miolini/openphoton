@@ -6,6 +6,16 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 5: Recursive Generation (`RecGen`) & Exactness Verification (`openphoton-model`)
+- **Summary:**
+  - Implemented `PhotonModel::recgen_generate` (Eq. 12–13): retains only coarsest $\mathrm{KV}^{(L)}$, discards lower-level encoder caches after one-time prefill, and feeds re-chunked decoder bottleneck reconstructions $\hat{A}_{g+1}^{(L)} = \mathcal{C}_\theta^{(L)}(\hat{X}^{(L-1)})$ directly into $\mathcal{F}_\theta^{(L)}$.
+  - Implemented `PhotonModel::verify_recgen_equivalence` proving exact token & top-latent equivalence (`max_diff < 1e-5`) between `RecGen` and `HierGen` under bottleneck recursive consistency $\hat{X}^{(L-1)} = X^{(L-1)}$.
+  - Added KV-cache scaling test verifying $\ge 10\times$ peak global KV reduction vs. same-depth `BaselineTransformer`.
+- **Verification:**
+  - `cargo fmt --check` — passed.
+  - `cargo clippy --workspace --all-targets -- -D warnings` — passed.
+  - `cargo test --workspace` — all 12 tests passed.
+
 ### [2026-12-05] Task 4: PHOTON Architecture & `HierGen` (`openphoton-model`)
 - **Summary:**
   - Implemented `PhotonConfig`, `ContextChunker` (random & manifold-preserving `new_mean_pool`), `ContextConverter` (learned `start_latent`, random & `new_broadcast`), `EncoderLevel`, `DecoderLevel`, and multi-level `PhotonModel`.
@@ -64,7 +74,7 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 - [x] **Task 2: Core Tensor & Transformer Primitives (`openphoton-core`)** — Implement pure-Rust `Tensor`, autograd tape, MatMul, RMSNorm, SiLU/SwiGLU, RoPE (with chunk-rate scaling), scaled dot-product causal & block-local attention, and paged/ring KV caches.
 - [x] **Task 3: Baseline LLaMA-style Transformer (`openphoton-model`)** — Reference flat Transformer for exact parameter/throughput/loss comparisons and as conversion source.
 - [x] **Task 4: PHOTON Architecture (`openphoton-model`)** — Implement `ContextChunker`, `ContextEncoder`, `ContextConverter`, `ContextDecoder`, multi-level `PhotonModel`, strict causality tests, and `HierGen`.
-- [ ] **Task 5: Recursive Generation (`RecGen`) & Exactness Verification** — Implement `RecGen` streaming decode, global-only $\mathrm{KV}^{(L)}$ cache, and unit tests verifying `RecGen == HierGen` under $\hat{X}^{(L-1)} = X^{(L-1)}$.
+- [x] **Task 5: Recursive Generation (`RecGen`) & Exactness Verification** — Implement `RecGen` streaming decode, global-only $\mathrm{KV}^{(L)}$ cache, and unit tests verifying `RecGen == HierGen` under $\hat{X}^{(L-1)} = X^{(L-1)}$.
 - [ ] **Task 6: Training Loop & Loss (`openphoton-train`)** — Implement $\mathcal{L}_{\text{token}} + \alpha \mathcal{L}_{\text{rec}}$ (cosine distance), AdamW, gradient clipping, byte/BPE tokenizer, and end-to-end scratch training test.
 - [ ] **Task 7: Transformer-to-PHOTON Conversion (`openphoton-convert`)** — Implement H1 (U-Net Split & Graft), H2 (Heavy Trunk + Thin Local Shell), H3 (Attention-Only Surgery), and H4 (Dynamic Semantic Chunking) with KL + hidden + $\mathcal{L}_{\text{rec}}$ distillation.
 - [ ] **Task 8: CLI & Roofline Benchmarks (`openphoton-cli`)** — Expose `train`, `generate`, `convert`, `verify-recgen`, and `bench` (KV memory & throughput comparison vs. baseline Transformer).
