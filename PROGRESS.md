@@ -6,6 +6,16 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 19: Production OpenAI Streaming, Sampling, Tool-Calling & Prefix-Cache Telemetry (`openphoton-serve`)
+- **Summary:**
+  - Upgraded `openphoton-serve` (`server.rs`, `json.rs`) for production `prime-agent` & multi-agent serving on native GPU-offloaded `Qwen4Native`:
+    - Real token-by-token SSE streaming (`stream: true`) flushing each decoded delta live over HTTP/1.1 with client-disconnect early abort and final `usage` reporting.
+    - Full OpenAI sampling (`temperature`, `top_p`, `top_k`, `repetition_penalty`, `seed`, `stop` sequences) and raised `max_tokens` cap to `4096`.
+    - Qwen4 native tool-calling support: injects OpenAI `tools` definitions into `<tools>...</tools>`, wraps `role: "tool"` messages in `<tool_response>`, and parses `<tool_call>` JSON blocks into OpenAI `tool_calls` responses/deltas (`finish_reason: "tool_calls"`).
+    - Exposed live `prefix_cache` (`hits`, `tokens_saved`) telemetry in `GET /v1/metrics` and raised HTTP read timeout to 300s.
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all 23 tests passed, 0 warnings.
+
 ### [2026-12-05] Task 18: Full Apple Silicon Metal GPU Offload for Looped `Qwen4-35B-A3B` (`default_t3`) + Parallel 8-Expert MoE + Prefix State Cache
 - **Summary:**
   - Replaced CPU-backed shards with zero-copy `StorageModeShared` Metal `GpuShard`s (`qwen4_gpu.rs`, 15.5 GB resident in Apple Silicon unified memory, loaded in 4.4s with zero duplicate host RAM).

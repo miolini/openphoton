@@ -27,6 +27,13 @@ impl JsonValue {
         }
     }
 
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            JsonValue::Number(n) => Some(*n),
+            _ => None,
+        }
+    }
+
     pub fn as_usize(&self) -> Option<usize> {
         match self {
             JsonValue::Number(n) if *n >= 0.0 => Some(*n as usize),

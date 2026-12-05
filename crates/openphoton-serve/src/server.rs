@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use openphoton_core::{KvStats, Rng};
+use openphoton_metal::qwen4_gpu::SamplingParams;
 use openphoton_metal::{ExecutionMode, MetalPhotonEngine, Qwen4PhotonEngine};
 use openphoton_model::{BaselineConfig, BaselineTransformer, PhotonConfig, PhotonModel};
 use openphoton_train::ByteTokenizer;
@@ -228,7 +229,7 @@ fn handle_connection(
     backend: &InferenceBackend,
     metrics: &Arc<Mutex<ServerMetrics>>,
 ) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(300)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
 
     let mut request_line = String::new();
@@ -292,7 +293,16 @@ fn handle_connection(
             write_json(&mut stream, 200, &resp)
         }
         ("GET", "/v1/metrics") => {
-            let json = metrics.lock().unwrap().to_json();
+            let mut json = metrics.lock().unwrap().to_json();
+            if let InferenceBackend::Qwen4Native { engine } = backend {
+                let (hits, saved) = engine.lock().unwrap().prefix_cache_stats();
+                if json.ends_with('}') {
+                    json.pop();
+                    json.push_str(&format!(
+                        ",\"prefix_cache\":{{\"hits\":{hits},\"tokens_saved\":{saved}}}}}"
+                    ));
+                }
+            }
             write_json(&mut stream, 200, &json)
         }
         ("POST", "/v1/metrics/reset") => {
@@ -328,6 +338,115 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
+fn extract_sampling(req: &JsonValue) -> SamplingParams {
+    let mut sp = SamplingParams::default();
+    if let Some(t) = req.get("temperature").and_then(|v| v.as_f64()) {
+        sp.temperature = (t as f32).clamp(0.0, 2.0);
+    }
+    if let Some(p) = req.get("top_p").and_then(|v| v.as_f64()) {
+        sp.top_p = (p as f32).clamp(0.01, 1.0);
+    }
+    if let Some(k) = req.get("top_k").and_then(|v| v.as_usize()) {
+        sp.top_k = k;
+    }
+    if let Some(rp) = req.get("repetition_penalty").and_then(|v| v.as_f64()) {
+        sp.repetition_penalty = (rp as f32).clamp(1.0, 2.0);
+    }
+    if let Some(seed) = req.get("seed").and_then(|v| v.as_usize()) {
+        sp.seed = seed as u64;
+    }
+    if let Some(stop) = req.get("stop") {
+        if let Some(s) = stop.as_str() {
+            sp.stop_sequences.push(s.to_string());
+        } else if let Some(arr) = stop.as_array() {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    sp.stop_sequences.push(s.to_string());
+                }
+            }
+        }
+    }
+    sp
+}
+
+/// Extracts the raw JSON array substring of `"tools": [...]` from a chat request body if present.
+fn extract_raw_tools_json(body: &str) -> Option<String> {
+    let key_idx = body.find("\"tools\"")?;
+    let rest = &body[key_idx + 7..];
+    let bracket_off = rest.find('[')?;
+    let s = &rest[bracket_off..];
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    for (i, ch) in s.char_indices() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    let slice = &s[..=i];
+                    if slice.trim() == "[]" {
+                        return None;
+                    }
+                    return Some(slice.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Parses Qwen4 `<tool_call>{"name": ..., "arguments": ...}</tool_call>` blocks from model output.
+fn parse_qwen4_tool_calls(raw: &str) -> (String, Vec<(String, String)>) {
+    let mut content = String::new();
+    let mut calls = Vec::new();
+    let mut rest = raw;
+    while let Some(start) = rest.find("<tool_call>") {
+        content.push_str(&rest[..start]);
+        let after_start = &rest[start + "<tool_call>".len()..];
+        if let Some(end) = after_start.find("</tool_call>") {
+            let block = after_start[..end].trim();
+            if let Ok(jv) = parse_json(block) {
+                if let Some(name) = jv.get("name").and_then(|v| v.as_str()) {
+                    let args = if let Some(a_str) = jv.get("arguments").and_then(|v| v.as_str()) {
+                        a_str.to_string()
+                    } else if let Some(idx) = block.find("\"arguments\"") {
+                        let tail = &block[idx + 11..];
+                        if let Some(colon) = tail.find(':') {
+                            let val_part = tail[colon + 1..].trim();
+                            val_part.trim_end_matches('}').trim().to_string() + "}"
+                        } else {
+                            "{}".to_string()
+                        }
+                    } else {
+                        "{}".to_string()
+                    };
+                    calls.push((name.to_string(), args));
+                }
+            }
+            rest = &after_start[end + "</tool_call>".len()..];
+        } else {
+            content.push_str(&rest[start..]);
+            rest = "";
+            break;
+        }
+    }
+    content.push_str(rest);
+    (content.trim().to_string(), calls)
+}
+
 fn extract_messages(req: &JsonValue) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if let Some(msgs) = req.get("messages").and_then(|v| v.as_array()) {
@@ -351,6 +470,11 @@ fn extract_messages(req: &JsonValue) -> Vec<(String, String)> {
                         }
                     }
                 }
+            }
+            if role == "tool" {
+                let wrapped = format!("<tool_response>\n{text}\n</tool_response>");
+                out.push(("user".to_string(), wrapped));
+                continue;
             }
             if !text.is_empty() {
                 out.push((role, text));
@@ -727,10 +851,167 @@ fn handle_chat_completions(
         .get("max_completion_tokens")
         .or_else(|| req.get("max_tokens"))
         .and_then(|v| v.as_usize())
-        .unwrap_or(128)
-        .min(512);
+        .unwrap_or(512)
+        .min(4096);
     let is_stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let msgs = extract_messages(&req);
+    let sampling = extract_sampling(&req);
+    let raw_tools = extract_raw_tools_json(body);
+    let ts = unix_ts();
+    let id = format!("chatcmpl-opht-{ts}");
+
+    // Native Metal GPU Qwen4-35B-A3B path: real token-by-token SSE streaming, sampling, prefix cache, and tool calling!
+    if let InferenceBackend::Qwen4Native { engine } = backend {
+        let mode = match model_id {
+            MODEL_BASELINE => ExecutionMode::Baseline,
+            MODEL_HIERGEN => ExecutionMode::default_hiergen(),
+            _ => ExecutionMode::default_recgen(),
+        };
+        let formatted =
+            Qwen4PhotonEngine::format_chat_prompt_with_tools(&msgs, raw_tools.as_deref());
+        let eng = engine.lock().unwrap();
+
+        if is_stream {
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+            stream.write_all(headers.as_bytes())?;
+            let role_chunk = format!(
+                "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\"}},\"finish_reason\":null}}]}}\n\n",
+                escape_json_str(&id),
+                escape_json_str(model_id),
+            );
+            stream.write_all(role_chunk.as_bytes())?;
+            stream.flush()?;
+
+            let has_tools = raw_tools.is_some();
+            let res = eng.generate_stream(&formatted, max_tokens, mode, &sampling, |delta| {
+                // If tool calling is active, buffer <tool_call> tags or stream non-tool text live.
+                if has_tools && delta.contains("<tool_call>") {
+                    return true;
+                }
+                let chunk = format!(
+                    "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
+                    escape_json_str(&id),
+                    escape_json_str(model_id),
+                    escape_json_str(delta),
+                );
+                stream.write_all(chunk.as_bytes()).is_ok() && stream.flush().is_ok()
+            });
+
+            match res {
+                Ok(gen) => {
+                    metrics.lock().unwrap().record(
+                        model_id,
+                        gen.prompt_tokens,
+                        gen.completion_tokens,
+                        gen.latency_ms,
+                        gen.kv_stats.peak_bytes(),
+                        gen.kv_stats.cumulative_bytes_read(),
+                    );
+                    let (_, calls) = parse_qwen4_tool_calls(&gen.text);
+                    let finish_reason = if calls.is_empty() {
+                        "stop"
+                    } else {
+                        for (idx, (name, args)) in calls.iter().enumerate() {
+                            let tc_chunk = format!(
+                                "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{idx},\"id\":\"call_{ts}_{idx}\",\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}]}},\"finish_reason\":null}}]}}\n\n",
+                                escape_json_str(&id),
+                                escape_json_str(model_id),
+                                escape_json_str(name),
+                                escape_json_str(args),
+                            );
+                            let _ = stream.write_all(tc_chunk.as_bytes());
+                        }
+                        "tool_calls"
+                    };
+                    let end_chunk = format!(
+                        "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\ndata: [DONE]\n\n",
+                        escape_json_str(&id),
+                        escape_json_str(model_id),
+                        gen.prompt_tokens,
+                        gen.completion_tokens,
+                        gen.prompt_tokens + gen.completion_tokens,
+                    );
+                    stream.write_all(end_chunk.as_bytes())?;
+                    return stream.flush();
+                }
+                Err(e) => {
+                    let err_chunk = format!(
+                        "data: {{\"error\":{}}}\n\ndata: [DONE]\n\n",
+                        escape_json_str(&e)
+                    );
+                    stream.write_all(err_chunk.as_bytes())?;
+                    return stream.flush();
+                }
+            }
+        } else {
+            match eng.generate_stream(&formatted, max_tokens, mode, &sampling, |_| true) {
+                Ok(gen) => {
+                    metrics.lock().unwrap().record(
+                        model_id,
+                        gen.prompt_tokens,
+                        gen.completion_tokens,
+                        gen.latency_ms,
+                        gen.kv_stats.peak_bytes(),
+                        gen.kv_stats.cumulative_bytes_read(),
+                    );
+                    let (clean_content, calls) = parse_qwen4_tool_calls(&gen.text);
+                    let (msg_json, finish_reason) = if calls.is_empty() {
+                        (
+                            format!(
+                                "{{\"role\":\"assistant\",\"content\":{}}}",
+                                escape_json_str(&clean_content)
+                            ),
+                            "stop",
+                        )
+                    } else {
+                        let tc_items: Vec<String> = calls
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (name, args))| {
+                                format!(
+                                    "{{\"id\":\"call_{ts}_{i}\",\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}",
+                                    escape_json_str(name),
+                                    escape_json_str(args)
+                                )
+                            })
+                            .collect();
+                        (
+                            format!(
+                                "{{\"role\":\"assistant\",\"content\":{},\"tool_calls\":[{}]}}",
+                                if clean_content.is_empty() {
+                                    "null".to_string()
+                                } else {
+                                    escape_json_str(&clean_content)
+                                },
+                                tc_items.join(",")
+                            ),
+                            "tool_calls",
+                        )
+                    };
+                    let resp = format!(
+                        "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"message\":{msg_json},\"finish_reason\":\"{finish_reason}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"openphoton_telemetry\":{{\"latency_ms\":{:.3},\"peak_kv_bytes\":{},\"cumulative_kv_read_bytes\":{}}}}}",
+                        escape_json_str(&id),
+                        escape_json_str(model_id),
+                        gen.prompt_tokens,
+                        gen.completion_tokens,
+                        gen.prompt_tokens + gen.completion_tokens,
+                        gen.latency_ms,
+                        gen.kv_stats.peak_bytes(),
+                        gen.kv_stats.cumulative_bytes_read()
+                    );
+                    return write_json(stream, 200, &resp);
+                }
+                Err(e) => {
+                    return write_json(
+                        stream,
+                        500,
+                        &format!("{{\"error\":{}}}", escape_json_str(&e)),
+                    );
+                }
+            }
+        }
+    }
+
     let flat_prompt: String = msgs.iter().map(|(r, c)| format!("{r}: {c}\n")).collect();
 
     let (text, prompt_len, gen_len, kv_stats, latency_ms) =
@@ -743,9 +1024,6 @@ fn handle_chat_completions(
         kv_stats.peak_bytes(),
         kv_stats.cumulative_bytes_read(),
     );
-
-    let ts = unix_ts();
-    let id = format!("chatcmpl-opht-{ts}");
 
     if is_stream {
         let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
@@ -953,5 +1231,25 @@ mod tests {
         assert!(metrics_json.contains("\"tpm_gain_x\""));
 
         handle.stop();
+    }
+
+    #[test]
+    fn parses_qwen4_tool_calls_and_sampling_params() {
+        let raw = "Let me check.\n<tool_call>\n{\"name\":\"bash\",\"arguments\":{\"cmd\":\"date\"}}\n</tool_call>";
+        let (content, calls) = parse_qwen4_tool_calls(raw);
+        assert_eq!(content, "Let me check.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "bash");
+        assert!(calls[0].1.contains("\"cmd\""));
+
+        let req_body = r#"{"model":"openphoton-recgen","temperature":0.6,"top_p":0.9,"top_k":40,"repetition_penalty":1.1,"stop":["<|im_end|>"],"tools":[{"type":"function","function":{"name":"bash"}}]}"#;
+        let jv = parse_json(req_body).unwrap();
+        let sp = extract_sampling(&jv);
+        assert!((sp.temperature - 0.6).abs() < 1e-5);
+        assert!((sp.top_p - 0.9).abs() < 1e-5);
+        assert_eq!(sp.top_k, 40);
+        assert_eq!(sp.stop_sequences, vec!["<|im_end|>".to_string()]);
+        let tools = extract_raw_tools_json(req_body).unwrap();
+        assert!(tools.contains("\"bash\""));
     }
 }
