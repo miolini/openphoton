@@ -6,6 +6,17 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 2: Core Tensor, Autograd & KV-Cache (`openphoton-core`)
+- **Summary:**
+  - Implemented deterministic pure-Rust `Rng` (`SplitMix64` + `Xoshiro256++` + Box-Muller).
+  - Implemented reverse-mode autograd `Tensor` with exact analytical backward passes for `add`, `sub`, `mul`, `scale`, `add_bias`, `silu`, `sigmoid`, `matmul`, `linear`, `slice_rows`, `concat_rows`, `embedding_lookup`, `rms_norm`, `rope` (with `pos_scale`), grouped-query `attention` (`Causal` & `BoundedCausal`), `cross_entropy_loss`, `kl_divergence_loss`, `cosine_distance_loss` ($\mathcal{L}_{\text{rec}}$), and `mse_loss`.
+  - Implemented `KvCache` / `LayerKvCache` with exact `KvStats` telemetry (`current_elements_stored`, `peak_elements_stored`, `cumulative_elements_read`).
+  - Implemented pure-Rust binary checkpoint format (`OPHT`) in `checkpoint.rs`.
+- **Verification:**
+  - `cargo fmt --check` — passed.
+  - `cargo clippy --workspace --all-targets -- -D warnings` — passed.
+  - `cargo test --workspace` — all finite-difference gradient checks and workspace tests passed.
+
 ### [2026-12-05] Task 1: Cargo Workspace Scaffold
 - **Summary:**
   - Created root `Cargo.toml` workspace with `unsafe_code = "forbid"` and strict clippy lints.
@@ -30,7 +41,7 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 ## Roadmap (Upcoming Tasks)
 
 - [x] **Task 1: Cargo Workspace Scaffold** — Initialize root `Cargo.toml` and crate skeletons (`openphoton-core`, `openphoton-model`, `openphoton-train`, `openphoton-convert`, `openphoton-cli`).
-- [ ] **Task 2: Core Tensor & Transformer Primitives (`openphoton-core`)** — Implement pure-Rust `Tensor`, autograd tape, MatMul, RMSNorm, SiLU/SwiGLU, RoPE (with chunk-rate scaling), scaled dot-product causal & block-local attention, and paged/ring KV caches.
+- [x] **Task 2: Core Tensor & Transformer Primitives (`openphoton-core`)** — Implement pure-Rust `Tensor`, autograd tape, MatMul, RMSNorm, SiLU/SwiGLU, RoPE (with chunk-rate scaling), scaled dot-product causal & block-local attention, and paged/ring KV caches.
 - [ ] **Task 3: Baseline LLaMA-style Transformer (`openphoton-model`)** — Reference flat Transformer for exact parameter/throughput/loss comparisons and as conversion source.
 - [ ] **Task 4: PHOTON Architecture (`openphoton-model`)** — Implement `ContextChunker`, `ContextEncoder`, `ContextConverter`, `ContextDecoder`, multi-level `PhotonModel`, strict causality tests, and `HierGen`.
 - [ ] **Task 5: Recursive Generation (`RecGen`) & Exactness Verification** — Implement `RecGen` streaming decode, global-only $\mathrm{KV}^{(L)}$ cache, and unit tests verifying `RecGen == HierGen` under $\hat{X}^{(L-1)} = X^{(L-1)}$.
