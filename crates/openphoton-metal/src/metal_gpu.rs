@@ -416,6 +416,19 @@ impl MetalGpuContext {
         out
     }
 
+    /// Reads `len` `u32` values from a `StorageModeShared` `Buffer` starting at byte offset 0.
+    #[allow(unsafe_code)]
+    pub fn read_u32_vec(buf: &Buffer, len: usize) -> Vec<u32> {
+        let byte_len = len * std::mem::size_of::<u32>();
+        assert!(byte_len <= buf.length(), "read_u32_vec overflow");
+        let mut out = vec![0u32; len];
+        // SAFETY: `buf` is StorageModeShared with length >= `byte_len` and GPU writes have completed.
+        unsafe {
+            std::ptr::copy_nonoverlapping(buf.contents(), out.as_mut_ptr() as *mut u8, byte_len);
+        }
+        out
+    }
+
     /// Chooses an optimal K-split factor for Apple Silicon GPU core saturation.
     #[inline]
     fn choose_ksplit(in_dim: usize, out_dim: usize, m: usize, has_partials: bool) -> usize {
@@ -1734,9 +1747,10 @@ impl MetalGpuContext {
         );
     }
 
-    /// 2-stage GPU argmax over `logits[0..n]` -> writes winning `u32` index to `out_idx_buf[0]`.
-    /// `part_vals_buf` and `part_idxs_buf` must be at least `256 * 4` bytes each.
-    pub fn encode_argmax_f32(
+    /// 2-stage GPU argmax over `logits[0..m, 0..n]` -> writes `m` winning `u32` indices to `out_idx_buf[0..m]`.
+    /// `part_vals_buf` and `part_idxs_buf` must be at least `m * 256 * 4` bytes each.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_argmax_batch_f32(
         &self,
         enc: &ComputeCommandEncoder,
         logits_buf: &Buffer,
@@ -1744,6 +1758,7 @@ impl MetalGpuContext {
         part_idxs_buf: &Buffer,
         out_idx_buf: &Buffer,
         n: usize,
+        m: usize,
     ) {
         let n_u32 = n as u32;
         enc.set_compute_pipeline_state(&self.pipe_argmax_s1);
@@ -1754,7 +1769,7 @@ impl MetalGpuContext {
         enc.dispatch_thread_groups(
             MTLSize {
                 width: 256,
-                height: 1,
+                height: m,
                 depth: 1,
             },
             MTLSize {
@@ -1771,7 +1786,7 @@ impl MetalGpuContext {
         enc.dispatch_thread_groups(
             MTLSize {
                 width: 1,
-                height: 1,
+                height: m,
                 depth: 1,
             },
             MTLSize {
@@ -1779,6 +1794,27 @@ impl MetalGpuContext {
                 height: 1,
                 depth: 1,
             },
+        );
+    }
+
+    /// 2-stage GPU argmax over a single `logits[0..n]` row.
+    pub fn encode_argmax_f32(
+        &self,
+        enc: &ComputeCommandEncoder,
+        logits_buf: &Buffer,
+        part_vals_buf: &Buffer,
+        part_idxs_buf: &Buffer,
+        out_idx_buf: &Buffer,
+        n: usize,
+    ) {
+        self.encode_argmax_batch_f32(
+            enc,
+            logits_buf,
+            part_vals_buf,
+            part_idxs_buf,
+            out_idx_buf,
+            n,
+            1,
         );
     }
 }

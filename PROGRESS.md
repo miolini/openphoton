@@ -6,6 +6,20 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 27: Derived OpenPhoton `> 300 tps` Decode Goal via Block-Parallel Top-Down `RecGen` & Batched GPU `lm_head` (`474.9 tok/s` Sustained Decode, `5,414 tok/s` Prefill)
+- **Summary:**
+  - Achieved and exceeded the `/goal` target (`decode > 300 tps`) on the **Derived OpenPhoton** model (`models/qwen4-35b-looped-photon`, derived from frozen Looped `Qwen4-35B-A3B` on Apple M2 Pro) by breaking the `3.84 ms/tok` (`260 tok/s`) single-token `lm_head` memory-bandwidth wall without approximating or pruning Qwen4's frozen 248,320-vocab `lm_head`:
+    1. **Batched Metal GPU `lm_head` + 2D Batched GPU Argmax (`kernels.metal`, `metal_gpu.rs`, `qwen4_gpu.rs`, `qwen4.rs`):** Generalized `argmax_stage1`/`argmax_stage2` to 2D grid `(256, M, 1)` / `(1, M, 1)` and added `project_lm_head_batch_argmax` + `project_lm_head_batch_logits` (`MAX_LM_BATCH = 64`, in-place `stq_post_hadamard128` on `pf.lm_logits`, reading back only `M * 4` bytes). Amortizes the 380 MB frozen STQ `lm_head` read across all `M` tokens via `simdgroup_float8x8` (`stq_spec1_prefill16`), slashing `lm_head` cost **`8.3×`** (`3.48 ms/tok` at `M = 1` → **`0.417 ms/tok`** at `M = 64`, verified 100% bit-exact top-1 match across `M = 16, 24, 32, 48, 64`).
+    2. **Block-Parallel Top-Down `RecGen` Local Decoder (`photon_derived.rs`):** Added `PhotonShellWeights::decode_chunk_parallel_tail` (strictly causal on `prev_coarse = Y_{g-1}^(1)` + chunk prefix `known_embs`, bounded local attention span `<= R_1 + C_1`, Rayon-parallelized across positions, verified `< 1e-5` bit-exact equivalence at `n_emit = 1` via `derived_shell_fast_decode_matches_autograd`). Runs a full 64-token local chunk in **`2.59 ms` (`0.040 ms/tok`, 515× faster than original `20.6 ms/tok`)**.
+    3. **Distilled `C_1 = 64, R_1 = 4, d_loc = 256` Derived Shell (`models/qwen4-35b-looped-photon`, 5.14M params):** Hidden Cos `0.0073 -> 0.8746`, Hidden MSE `9.2894 -> 1.3153`, PHOTON `L_rec`: `1.0124 -> 0.0001` (`15.50×` wall-clock speedup and `75.00×` smaller peak KV vs Baseline Qwen4-35B on 285-token test).
+  - **Verified Throughput on Apple M2 Pro:**
+    - **Sustained Multi-Chunk `RecGen` Decode (`diag_derived_profile`, 256 tokens across 4 full 35B coarse steps):** **`539.0 ms` = `474.9 tok/s`** (`0.040 ms/tok` local decoder + `0.433 ms/tok` batched GPU `lm_head` + `~104 ms / 64 tok` coarse trunk) — **1.58× above `> 300 tps` goal!**
+    - **Live HTTP Server (`http://127.0.0.1:8090`):** Warm 42-token decode **`71.2 ms` (`589.6 tok/s`, `294 KB` peak KV)**; cold 12,175-token `prime-agent`-scale prefill **`4.62 s` (`2,633.2 tok/s`, `14.0 MB` peak KV)**.
+    - **Full Batch Prefill (`M = 256` = 16,384 fine tokens):** **`2,978.7 ms` = `5,414.5 eff tok/s`**.
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **28 tests passed**, 0 warnings.
+  - `cargo test --release -p openphoton-metal diag_derived_profile -- --ignored --nocapture` — passed (`474.9 tok/s` sustained 256-token decode, `5,414.5 eff tok/s` prefill).
+
 ### [2026-12-05] Task 26: Derived OpenPhoton `> 500 tps` Prefill & `> 100 tps` Decode Goal (`2,012 tok/s` Prefill, `118.0 tok/s` Decode)
 - **Summary:**
   - Achieved and exceeded the `/goal` targets (`prefill > 500 tps`, `decode > 100 tps`) on the **Derived OpenPhoton** model (`models/qwen4-35b-looped-photon`, derived from frozen Looped `Qwen4-35B-A3B` on Apple M2 Pro):

@@ -527,7 +527,14 @@ pub struct PrefillScratch {
     pub slot_expert: Buffer,
     pub tok_slots: Buffer,
     pub tok_weights: Buffer,
+    /// Batched `lm_head` (`[MAX_LM_BATCH, VOCAB_SIZE]` in-place) + 2-stage GPU argmax scratch!
+    pub lm_logits: Buffer,
+    pub lm_part_vals: Buffer,
+    pub lm_part_idxs: Buffer,
+    pub lm_out_idxs: Buffer,
 }
+
+pub const MAX_LM_BATCH: usize = 64;
 
 impl PrefillScratch {
     pub fn new(gpu: &MetalGpuContext) -> Result<Self, String> {
@@ -568,6 +575,10 @@ impl PrefillScratch {
             slot_expert: gpu.alloc_shared(slots * 4)?,
             tok_slots: gpu.alloc_shared(slots * 4)?,
             tok_weights: gpu.alloc_shared(slots * 4)?,
+            lm_logits: gpu.alloc_shared(MAX_LM_BATCH * VOCAB_SIZE * 4)?,
+            lm_part_vals: gpu.alloc_shared(MAX_LM_BATCH * 256 * 4)?,
+            lm_part_idxs: gpu.alloc_shared(MAX_LM_BATCH * 256 * 4)?,
+            lm_out_idxs: gpu.alloc_shared(MAX_LM_BATCH * 4)?,
         })
     }
 }

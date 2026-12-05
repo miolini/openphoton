@@ -762,6 +762,105 @@ impl Qwen4PhotonEngine {
         Ok(MetalGpuContext::read_u32_first(&rt.scratch.top_ids))
     }
 
+    /// Projects `[M, 2048]` (`1 <= M <= 64`) through Qwen4's frozen Metal GPU STQ `lm_head` in ONE
+    /// batched `simdgroup_float8x8` GPU dispatch + 2-stage batched GPU argmax, reading back ONLY
+    /// `M * 4` bytes (`Vec<u32>`)! Amortizes the 380 MB `lm_head` weight read across all `M` tokens.
+    pub fn project_lm_head_batch_argmax(&self, h_batch: &[f32]) -> Result<Vec<u32>, String> {
+        let m = h_batch.len() / HIDDEN;
+        assert_eq!(h_batch.len(), m * HIDDEN);
+        if m == 0 {
+            return Ok(Vec::new());
+        }
+        if m == 1 {
+            return Ok(vec![self.project_lm_head_argmax(h_batch)?]);
+        }
+        assert!(
+            m <= crate::qwen4_gpu::MAX_LM_BATCH,
+            "project_lm_head_batch_argmax: m={m} > {}",
+            crate::qwen4_gpu::MAX_LM_BATCH
+        );
+        let rt = self.runtime.lock().unwrap();
+        let pf = &rt.prefill;
+        MetalGpuContext::write_f32(&pf.x_in, h_batch);
+        let cmd = self.gpu.new_command_buffer()?;
+        let enc = cmd.compute_command_encoder_no_fence();
+        // `stq_post_hadamard128` is 100% in-place safe on `pf.lm_logits`!
+        self.gpu.encode_stq_spec1_prefill(
+            &enc,
+            &pf.x_in,
+            &pf.sc,
+            &self.trunk_stq.buf,
+            self.lm_head.trellis,
+            &self.trunk_stq.buf,
+            self.lm_head.suh,
+            &self.trunk_stq.buf,
+            self.lm_head.svh,
+            &pf.lm_logits,
+            &pf.lm_logits,
+            HIDDEN,
+            VOCAB_SIZE,
+            self.lm_head.n,
+            m,
+        );
+        self.gpu.encode_argmax_batch_f32(
+            &enc,
+            &pf.lm_logits,
+            &pf.lm_part_vals,
+            &pf.lm_part_idxs,
+            &pf.lm_out_idxs,
+            VOCAB_SIZE,
+            m,
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+        Ok(MetalGpuContext::read_u32_vec(&pf.lm_out_idxs, m))
+    }
+
+    /// Projects `[M, 2048]` (`1 <= M <= 64`) through Qwen4's frozen Metal GPU STQ `lm_head` in ONE
+    /// batched `simdgroup_float8x8` GPU dispatch and returns `[M, VOCAB_SIZE]` logits for sampling.
+    pub fn project_lm_head_batch_logits(&self, h_batch: &[f32]) -> Result<Vec<f32>, String> {
+        let m = h_batch.len() / HIDDEN;
+        assert_eq!(h_batch.len(), m * HIDDEN);
+        if m == 0 {
+            return Ok(Vec::new());
+        }
+        if m == 1 {
+            return self.project_lm_head(h_batch);
+        }
+        assert!(
+            m <= crate::qwen4_gpu::MAX_LM_BATCH,
+            "project_lm_head_batch_logits: m={m} > {}",
+            crate::qwen4_gpu::MAX_LM_BATCH
+        );
+        let rt = self.runtime.lock().unwrap();
+        let pf = &rt.prefill;
+        MetalGpuContext::write_f32(&pf.x_in, h_batch);
+        let cmd = self.gpu.new_command_buffer()?;
+        let enc = cmd.compute_command_encoder_no_fence();
+        self.gpu.encode_stq_spec1_prefill(
+            &enc,
+            &pf.x_in,
+            &pf.sc,
+            &self.trunk_stq.buf,
+            self.lm_head.trellis,
+            &self.trunk_stq.buf,
+            self.lm_head.suh,
+            &self.trunk_stq.buf,
+            self.lm_head.svh,
+            &pf.lm_logits,
+            &pf.lm_logits,
+            HIDDEN,
+            VOCAB_SIZE,
+            self.lm_head.n,
+            m,
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+        Ok(MetalGpuContext::read_f32(&pf.lm_logits, m * VOCAB_SIZE))
+    }
+
     /// Runs a sequence of arbitrary `[M, 2048]` embeddings (either fine token embeddings for
     /// teacher extraction OR coarse chunked latents `A^(1)` for derived PHOTON inference) through
     /// the frozen 40-layer 3-pass Looped Qwen4-35B trunk + `final_hc` on Metal GPU, returning

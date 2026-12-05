@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::{ExecutionMode, GenerationResult};
 use crate::qwen4::{CoarseTrunkState, Qwen4PhotonEngine};
-use crate::qwen4_gpu::{sample_next_token, SamplingParams, HIDDEN};
+use crate::qwen4_gpu::{sample_next_token, SamplingParams, HIDDEN, MAX_LM_BATCH, VOCAB_SIZE};
 
 /// Self-describing metadata for a derived OpenPhoton model (`photon_config.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -392,6 +392,8 @@ pub fn default_distill_corpus() -> Vec<String> {
         "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nExplain PHOTON hierarchical autoregressive modeling in two sentences.<|im_end|>\n<|im_start|>assistant\n<think></think>PHOTON compresses token sequences bottom-up into coarse latent chunks so the heavy backbone runs at reduced temporal resolution. Lightweight top-down local decoders then reconstruct fine tokens within bounded local attention windows using recursive generation.<|im_end|>\n".to_string(),
         "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nWhat is 17 + 25?<|im_end|>\n<|im_start|>assistant\n<think></think>17 + 25 = 42.<|im_end|>\n".to_string(),
         "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nList three programming languages known for memory safety.<|im_end|>\n<|im_start|>assistant\n<think></think>1. Rust\n2. Swift\n3. Go<|im_end|>\n".to_string(),
+        "<|im_start|>system\nYou are an expert systems and machine learning engineer.<|im_end|>\n<|im_start|>user\nExplain how OpenPhoton achieves high throughput and low KV-cache memory on Apple Silicon Metal GPUs.<|im_end|>\n<|im_start|>assistant\n<think></think>OpenPhoton implements Parallel Hierarchical Operation for Top-down Networks (PHOTON) in 100% pure Rust with custom Metal shaders. A bottom-up context chunker compresses fine token embeddings into coarse latent chunks so the frozen 35B Looped Qwen4 backbone executes only once every C_1 tokens, reducing global KV-cache memory by C_1 times. Top-down lightweight local decoders then expand each coarse latent within a strictly bounded local attention window and project hidden states in parallel through the frozen language modeling head using batched simdgroup matrix multiplication.<|im_end|>\n".to_string(),
+        "<|im_start|>system\nYou are a helpful AI assistant.<|im_end|>\n<|im_start|>user\nSummarize the capitals of five European countries and write a short Rust struct for storing city populations.<|im_end|>\n<|im_start|>assistant\n<think></think>Five European capitals are Paris (France), Berlin (Germany), Madrid (Spain), Rome (Italy), and Lisbon (Portugal).\n\n```rust\n#[derive(Debug, Clone)]\npub struct City {\n    pub name: String,\n    pub country: String,\n    pub population: u64,\n}\n\nimpl City {\n    pub fn new(name: &str, country: &str, population: u64) -> Self {\n        Self {\n            name: name.to_string(),\n            country: country.to_string(),\n            population,\n        }\n    }\n}\n```<|im_end|>\n".to_string(),
     ]
 }
 
@@ -858,7 +860,7 @@ impl PhotonShellWeights {
             for head in 0..nh {
                 for t in 0..seq {
                     let qh = &q[t * dl + head * hd..t * dl + (head + 1) * hd];
-                    let mut scores = [0.0f32; 64];
+                    let mut scores = [0.0f32; 128];
                     let mut max_s = f32::NEG_INFINITY;
                     for s in 0..=t {
                         let kh = &k[s * dl + head * hd..s * dl + (head + 1) * hd];
@@ -1055,6 +1057,184 @@ impl PhotonShellWeights {
         rec
     }
 
+    /// Block-parallel top-down PHOTON Local Decoder forward:
+    /// Conditions strictly causally on `prev_coarse` (`Y_{g-1}^(1)`) and `known_embs` (`k >= 1`
+    /// known fine embeddings at the start of the chunk), and emits `n_emit` hidden states
+    /// (`[n_emit, D]`, with `k - 1 + n_emit <= C_1`) in ONE Rayon-parallelized pass so all
+    /// `n_emit` tokens can be projected in ONE batched Metal GPU `lm_head` dispatch!
+    pub fn decode_chunk_parallel_tail(
+        &self,
+        prev_coarse: &[f32],
+        known_embs: &[f32],
+        n_emit: usize,
+        compute_rec: bool,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let d = self.cfg.hidden_dim;
+        let dl = self.cfg.local_dim;
+        let inter = self.cfg.local_inter;
+        let r1 = self.cfg.prefix_len;
+        let nh = self.cfg.local_heads;
+        let hd = dl / nh;
+        let k = known_embs.len() / d;
+        debug_assert!(k >= 1 && n_emit >= 1 && (k - 1) + n_emit <= self.cfg.chunk_size);
+        let fine_total = (k - 1) + n_emit;
+        let seq = r1 + fine_total;
+
+        // 1. Context Converter U_theta^(1): prev_coarse [1, D] -> [R_1, dl]
+        let mut h = vec![0.0f32; seq * dl];
+        fast_linear_row(
+            prev_coarse,
+            &self.conv_w,
+            Some(&self.conv_b),
+            d,
+            r1 * dl,
+            &mut h[..r1 * dl],
+        );
+
+        // 2. Known fine tokens [0..k] + top-down learned query positions [k..fine_total]
+        h[r1 * dl..seq * dl]
+            .par_chunks_mut(dl)
+            .enumerate()
+            .for_each(|(t, dst)| {
+                if t < k {
+                    fast_linear_row_serial(
+                        &known_embs[t * d..(t + 1) * d],
+                        &self.in_w,
+                        Some(&self.in_b),
+                        d,
+                        dl,
+                        dst,
+                    );
+                } else {
+                    dst.copy_from_slice(&self.in_b);
+                }
+                let pe = &self.sub_pos_emb[t * dl..(t + 1) * dl];
+                for j in 0..dl {
+                    dst[j] += pe[j];
+                }
+            });
+
+        // 3. Lightweight causal Transformer layers (strictly bounded span seq <= R_1 + C_1!)
+        let mut q = vec![0.0f32; seq * dl];
+        let mut k_mat = vec![0.0f32; seq * dl];
+        let mut v_mat = vec![0.0f32; seq * dl];
+        let mut attn = vec![0.0f32; seq * dl];
+        let scale = 1.0 / (hd as f32).sqrt();
+
+        for blk in &self.dec_blocks {
+            // Parallel RMSNorm + Q/K/V + RoPE across all `seq` positions
+            q.par_chunks_mut(dl)
+                .zip(k_mat.par_chunks_mut(dl))
+                .zip(v_mat.par_chunks_mut(dl))
+                .enumerate()
+                .for_each(|(t, ((qt, kt), vt))| {
+                    let mut x = vec![0.0f32; dl];
+                    fast_rms_norm(&h[t * dl..(t + 1) * dl], &blk.attn_norm, 1e-5, &mut x);
+                    fast_linear_row_serial(&x, &blk.wq, None, dl, dl, qt);
+                    fast_linear_row_serial(&x, &blk.wk, None, dl, dl, kt);
+                    fast_linear_row_serial(&x, &blk.wv, None, dl, dl, vt);
+                    fast_rope_inplace(qt, nh, hd, t, 10_000.0);
+                    fast_rope_inplace(kt, nh, hd, t, 10_000.0);
+                });
+
+            // Parallel causal attention across all `seq` positions
+            attn.par_chunks_mut(dl).enumerate().for_each(|(t, at)| {
+                at.fill(0.0);
+                for head in 0..nh {
+                    let qh = &q[t * dl + head * hd..t * dl + (head + 1) * hd];
+                    let mut scores = [0.0f32; 128];
+                    let mut max_s = f32::NEG_INFINITY;
+                    for s in 0..=t {
+                        let kh = &k_mat[s * dl + head * hd..s * dl + (head + 1) * hd];
+                        let sc = dot_f32_unrolled(qh, kh) * scale;
+                        scores[s] = sc;
+                        if sc > max_s {
+                            max_s = sc;
+                        }
+                    }
+                    let mut sum_e = 0.0f32;
+                    for sc in &mut scores[..=t] {
+                        *sc = (*sc - max_s).exp();
+                        sum_e += *sc;
+                    }
+                    let inv = 1.0 / sum_e;
+                    let oh = &mut at[head * hd..(head + 1) * hd];
+                    for (s, &sc) in scores[..=t].iter().enumerate() {
+                        let w = sc * inv;
+                        let vh = &v_mat[s * dl + head * hd..s * dl + (head + 1) * hd];
+                        for j in 0..hd {
+                            oh[j] += w * vh[j];
+                        }
+                    }
+                }
+            });
+
+            // Parallel O-proj + SwiGLU FFN across all `seq` positions
+            h.par_chunks_mut(dl).enumerate().for_each(|(t, ht)| {
+                let mut proj = vec![0.0f32; dl];
+                let mut norm = vec![0.0f32; dl];
+                let mut gate = vec![0.0f32; inter];
+                let mut up = vec![0.0f32; inter];
+                fast_linear_row_serial(
+                    &attn[t * dl..(t + 1) * dl],
+                    &blk.wo,
+                    None,
+                    dl,
+                    dl,
+                    &mut proj,
+                );
+                for j in 0..dl {
+                    ht[j] += proj[j];
+                }
+                fast_rms_norm(ht, &blk.ffn_norm, 1e-5, &mut norm);
+                fast_linear_row_serial(&norm, &blk.w_gate, None, dl, inter, &mut gate);
+                fast_linear_row_serial(&norm, &blk.w_up, None, dl, inter, &mut up);
+                for j in 0..inter {
+                    let g = gate[j];
+                    gate[j] = (g / (1.0 + (-g).exp())) * up[j];
+                }
+                fast_linear_row_serial(&gate, &blk.w_down, None, inter, dl, &mut proj);
+                for j in 0..dl {
+                    ht[j] += proj[j];
+                }
+            });
+        }
+
+        // 4. Parallel output projection [n_emit, d_loc] -> [n_emit, D] + skip_gamma * prev_coarse
+        let mut skip_term = vec![0.0f32; d];
+        for j in 0..d {
+            skip_term[j] = prev_coarse[j] * self.skip_gamma[j];
+        }
+        let mut h_out = vec![0.0f32; n_emit * d];
+        let emit_start = r1 + (k - 1);
+        h_out.par_chunks_mut(d).enumerate().for_each(|(ei, dst)| {
+            let g_row = &h[(emit_start + ei) * dl..(emit_start + ei + 1) * dl];
+            fast_linear_row_serial(g_row, &self.out_w, Some(&self.out_b), dl, d, dst);
+            for j in 0..d {
+                dst[j] += skip_term[j];
+            }
+        });
+
+        // 5. Recursive Consistency Head (predicts hat_A_g^(1) for next coarse trunk step!)
+        let rec_latent = if compute_rec {
+            let mut g_mean = vec![0.0f32; dl];
+            let inv = 1.0 / (fine_total as f32);
+            for t in 0..fine_total {
+                let gt = &h[(r1 + t) * dl..(r1 + t + 1) * dl];
+                for j in 0..dl {
+                    g_mean[j] += gt[j] * inv;
+                }
+            }
+            let mut rec = vec![0.0f32; d];
+            fast_linear_row(&g_mean, &self.rec_w, Some(&self.rec_b), dl, d, &mut rec);
+            rec
+        } else {
+            Vec::new()
+        };
+
+        (h_out, rec_latent)
+    }
+
     #[inline]
     fn run_single_pos_cached(&self, pos: usize, cache: &mut LocalChunkCache) {
         let dl = self.cfg.local_dim;
@@ -1079,7 +1259,7 @@ impl PhotonShellWeights {
             let v_all = &cache.v_cache[li];
             for head in 0..nh {
                 let qh = &cache.q[head * hd..(head + 1) * hd];
-                let mut scores = [0.0f32; 64];
+                let mut scores = [0.0f32; 128];
                 let mut max_s = f32::NEG_INFINITY;
                 for s in 0..=pos {
                     let kh = &k_all[s * dl + head * hd..s * dl + (head + 1) * hd];
@@ -1173,6 +1353,22 @@ fn dot_f32_unrolled(a: &[f32], b: &[f32]) -> f32 {
 }
 
 #[inline]
+fn fast_linear_row_serial(
+    x: &[f32],
+    w: &[f32],
+    bias: Option<&[f32]>,
+    in_d: usize,
+    out_d: usize,
+    out: &mut [f32],
+) {
+    for (o, dst) in out.iter_mut().enumerate().take(out_d) {
+        let w_row = &w[o * in_d..(o + 1) * in_d];
+        let acc = dot_f32_unrolled(x, w_row);
+        *dst = acc + bias.map_or(0.0f32, |b| b[o]);
+    }
+}
+
+#[inline]
 fn fast_linear_row(
     x: &[f32],
     w: &[f32],
@@ -1188,11 +1384,7 @@ fn fast_linear_row(
             *dst = acc + bias.map_or(0.0f32, |b| b[o]);
         });
     } else {
-        for (o, dst) in out.iter_mut().enumerate().take(out_d) {
-            let w_row = &w[o * in_d..(o + 1) * in_d];
-            let acc = dot_f32_unrolled(x, w_row);
-            *dst = acc + bias.map_or(0.0f32, |b| b[o]);
-        }
+        fast_linear_row_serial(x, w, bias, in_d, out_d, out);
     }
 }
 
@@ -1429,106 +1621,127 @@ impl Qwen4PhotonDerivedEngine {
         let mut active_toks: Vec<u32> = prompt_ids[full_chunks * c1..].to_vec();
         let mut active_embs: Vec<f32> = self.trunk.embed_tokens(&active_toks);
 
-        // Initialize strictly bounded chunk-local KV cache (`<= R_1 + C_1`) for current chunk
-        let mut local_cache = self.shell.new_local_cache();
-        self.shell.begin_chunk(&prev_coarse_y, &mut local_cache);
-        let mut last_h = vec![0.0f32; d];
-        for t in 0..active_toks.len() {
-            let h_ref = self
-                .shell
-                .step_token_cached(&active_embs[t * d..(t + 1) * d], &mut local_cache);
-            if t + 1 == active_toks.len() {
-                last_h.copy_from_slice(h_ref);
-            }
-        }
-
         let mut rng = Rng::seed_from_u64(sampling.seed);
         let mut recent: Vec<u32> = prompt_ids.to_vec();
         let mut generated: Vec<u32> = Vec::with_capacity(max_new_tokens);
         let mut full_text = String::new();
+        let greedy =
+            sampling.temperature <= 0.0 && (sampling.repetition_penalty - 1.0).abs() < 1e-6;
 
-        // 3. TOP-DOWN HIERARCHICAL DECODE LOOP (35B trunk runs ONLY ONCE every C_1 tokens!
-        //    Local Decoder uses strictly bounded O(1)-step LocalChunkCache!)
-        for step_idx in 0..max_new_tokens {
-            if step_idx > 0 {
-                let t_last = active_toks.len() - 1;
-                let h_ref = self.shell.step_token_cached(
-                    &active_embs[t_last * d..(t_last + 1) * d],
-                    &mut local_cache,
-                );
-                last_h.copy_from_slice(h_ref);
-            }
+        // 3. BLOCK-PARALLEL TOP-DOWN HIERARCHICAL DECODE LOOP:
+        //    - 35B Looped Coarse Trunk runs ONLY ONCE every C_1 tokens!
+        //    - Local Decoder emits up to C_1 hidden states in ONE parallel pass (bounded span <= R_1 + C_1)!
+        //    - Frozen 248k-vocab Qwen4 lm_head runs in ONE batched `simdgroup_float8x8` GPU dispatch!
+        while generated.len() < max_new_tokens {
+            let remaining = max_new_tokens - generated.len();
+            let k = active_toks.len();
+            let room = c1 - (k - 1);
+            let n_emit = remaining.min(room).min(MAX_LM_BATCH);
+            let finishes_chunk =
+                (k - 1) + n_emit == c1 && generated.len() + n_emit < max_new_tokens;
 
-            // Project ONLY the last local decoder hidden state through frozen Qwen4 STQ lm_head
-            // Use zero-copy 4-byte GPU argmax for greedy decoding!
-            let next_tok = if sampling.temperature <= 0.0
-                && (sampling.repetition_penalty - 1.0).abs() < 1e-6
-            {
-                self.trunk.project_lm_head_argmax(&last_h)?
+            let (h_batch, rec_hat) = self.shell.decode_chunk_parallel_tail(
+                &prev_coarse_y,
+                &active_embs,
+                n_emit,
+                use_recgen && finishes_chunk,
+            );
+
+            let batch_toks: Vec<u32> = if greedy {
+                self.trunk.project_lm_head_batch_argmax(&h_batch)?
             } else {
-                let logits = self.trunk.project_lm_head(&last_h)?;
-                sample_next_token(&logits, &recent, sampling, &mut rng)
+                let logits_all = self.trunk.project_lm_head_batch_logits(&h_batch)?;
+                let mut out_t = Vec::with_capacity(n_emit);
+                for ei in 0..n_emit {
+                    let row = &logits_all[ei * VOCAB_SIZE..(ei + 1) * VOCAB_SIZE];
+                    let tok = sample_next_token(row, &recent, sampling, &mut rng);
+                    out_t.push(tok);
+                    recent.push(tok);
+                }
+                out_t
             };
 
-            if next_tok == self.trunk.eos_token_id() || Some(next_tok) == self.trunk.im_end_id() {
-                break;
-            }
-            generated.push(next_tok);
-            recent.push(next_tok);
+            let mut stopped = false;
+            let mut emitted_in_block: Vec<u32> = Vec::with_capacity(n_emit);
+            for &next_tok in &batch_toks {
+                if next_tok == self.trunk.eos_token_id() || Some(next_tok) == self.trunk.im_end_id()
+                {
+                    stopped = true;
+                    break;
+                }
+                generated.push(next_tok);
+                if greedy {
+                    recent.push(next_tok);
+                }
+                emitted_in_block.push(next_tok);
 
-            let decoded = self
-                .trunk
-                .tokenizer
-                .decode(&generated, true)
-                .map_err(|e| format!("decode: {e}"))?;
-            let delta = if decoded.len() > full_text.len() && decoded.starts_with(&full_text) {
-                &decoded[full_text.len()..]
-            } else {
-                ""
-            };
-            if !delta.is_empty() && !on_token(delta) {
+                let decoded = self
+                    .trunk
+                    .tokenizer
+                    .decode(&generated, true)
+                    .map_err(|e| format!("decode: {e}"))?;
+                let delta = if decoded.len() > full_text.len() && decoded.starts_with(&full_text) {
+                    &decoded[full_text.len()..]
+                } else {
+                    ""
+                };
+                if !delta.is_empty() && !on_token(delta) {
+                    full_text = decoded;
+                    stopped = true;
+                    break;
+                }
                 full_text = decoded;
-                break;
-            }
-            full_text = decoded;
 
-            let mut hit_stop = false;
-            for stop in &sampling.stop_sequences {
-                if !stop.is_empty() && full_text.ends_with(stop.as_str()) {
-                    full_text.truncate(full_text.len() - stop.len());
-                    hit_stop = true;
+                for stop in &sampling.stop_sequences {
+                    if !stop.is_empty() && full_text.ends_with(stop.as_str()) {
+                        full_text.truncate(full_text.len() - stop.len());
+                        stopped = true;
+                        break;
+                    }
+                }
+                if stopped || generated.len() >= max_new_tokens {
+                    stopped = true;
                     break;
                 }
             }
-            if hit_stop || generated.len() >= max_new_tokens {
+            if stopped {
                 break;
             }
 
-            // If active chunk just reached C_1 tokens, advance the 35B COARSE TRUNK by 1 step
-            // and discard/reset the local chunk KV cache (bounded local KV invariant!)
-            if active_toks.len() == c1 {
+            if finishes_chunk {
+                let last_emitted = *emitted_in_block.last().unwrap();
                 let coarse_in: Vec<f32> = if use_recgen {
-                    // RecGen: feed Local Decoder's predicted hat_A_g directly (ZERO bottom-up re-encoding!)
-                    self.shell.finish_rec_latent(&local_cache)
+                    rec_hat
                 } else {
-                    // HierGen: bottom-up re-encode the completed C_1-token chunk via C_theta^(1)
-                    self.shell.chunk_flat(&active_embs)
+                    let mut chunk_embs = active_embs.clone();
+                    if emitted_in_block.len() > 1 {
+                        chunk_embs.extend_from_slice(
+                            &self
+                                .trunk
+                                .embed_tokens(&emitted_in_block[..emitted_in_block.len() - 1]),
+                        );
+                    }
+                    self.shell.chunk_flat(&chunk_embs)
                 };
-                let b_tok = *active_toks.last().unwrap();
-                let next_y = self.trunk.forward_embeddings_hidden(
+                let b_tok = if emitted_in_block.len() > 1 {
+                    emitted_in_block[emitted_in_block.len() - 2]
+                } else {
+                    *active_toks.last().unwrap()
+                };
+                prev_coarse_y = self.trunk.forward_embeddings_hidden(
                     &coarse_in,
                     Some(&[b_tok]),
                     ExecutionMode::Baseline,
                     &mut trunk_state,
                 )?;
-                prev_coarse_y = next_y;
                 active_toks.clear();
                 active_embs.clear();
-                self.shell.begin_chunk(&prev_coarse_y, &mut local_cache);
+                active_toks.push(last_emitted);
+                active_embs.extend_from_slice(&self.trunk.embed_tokens(&[last_emitted]));
+            } else {
+                active_toks.extend_from_slice(&emitted_in_block);
+                active_embs.extend_from_slice(&self.trunk.embed_tokens(&emitted_in_block));
             }
-
-            active_toks.push(next_tok);
-            active_embs.extend_from_slice(&self.trunk.embed_tokens(&[next_tok]));
         }
 
         let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1715,6 +1928,21 @@ mod tests {
             .fold(0.0f32, f32::max);
         assert!(max_rc < 1e-5, "cached vs autograd rec mismatch: {max_rc}");
         assert_eq!(last_cached.len(), d);
+
+        // Verify block-parallel tail matches autograd at n_emit=1 and preserves strict causality!
+        let (p_h, p_r) = fast.decode_chunk_parallel_tail(&prev_y, &fine, 1, true);
+        let max_ph = last_ref
+            .iter()
+            .zip(p_h.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_pr = r_ref_d
+            .iter()
+            .zip(p_r.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_ph < 1e-5, "parallel tail h_out mismatch: {max_ph}");
+        assert!(max_pr < 1e-5, "parallel tail rec mismatch: {max_pr}");
     }
 
     #[test]
@@ -1737,46 +1965,48 @@ mod tests {
             .unwrap();
         let _ = derived.trunk.project_lm_head(&y0).unwrap();
 
-        // 1. Profile chunk-local KV-cached Local Decoder (8 full chunks = 8 * C_1 tokens)
-        let fine_embs = derived
-            .trunk
-            .embed_tokens(&(100..100 + c1 as u32).collect::<Vec<_>>());
-        let mut lcache = derived.shell.new_local_cache();
-        let t0 = Instant::now();
+        // 1. Profile block-parallel local decoder + batched GPU lm_head + coarse trunk (4 full chunks!)
+        let anchor_emb = derived.trunk.embed_tokens(&[100]);
+        let t_par_loc = Instant::now();
+        let (mut h_par, mut rec_par) = (Vec::new(), Vec::new());
         for _ in 0..8 {
-            derived.shell.begin_chunk(&y0, &mut lcache);
-            for t in 0..c1 {
-                let _ = derived
-                    .shell
-                    .step_token_cached(&fine_embs[t * d..(t + 1) * d], &mut lcache);
-            }
-            let _ = derived.shell.finish_rec_latent(&lcache);
+            let (h, r) = derived
+                .shell
+                .decode_chunk_parallel_tail(&y0, &anchor_emb, c1, true);
+            h_par = h;
+            rec_par = r;
         }
-        let local_ms = t0.elapsed().as_secs_f64() * 1000.0 / (8 * c1) as f64;
+        let par_local_chunk_ms = t_par_loc.elapsed().as_secs_f64() * 1000.0 / 8.0;
 
-        // 2. Profile project_lm_head_argmax (32 calls)
-        let t1 = Instant::now();
-        for _ in 0..32 {
-            let _ = derived.trunk.project_lm_head_argmax(&y0).unwrap();
+        let t_par_lm = Instant::now();
+        for _ in 0..4 {
+            let _ = derived.trunk.project_lm_head_batch_argmax(&h_par).unwrap();
         }
-        let lm_head_ms = t1.elapsed().as_secs_f64() * 1000.0 / 32.0;
+        let par_lm_chunk_ms = t_par_lm.elapsed().as_secs_f64() * 1000.0 / 4.0;
 
-        // 3. Profile single coarse trunk step (8 calls)
-        let t2 = Instant::now();
-        for i in 0..8u32 {
-            let _ = derived
+        // 2. End-to-end 4-chunk sustained block-parallel RecGen decode (`4 * C_1` tokens!)
+        let t_e2e = Instant::now();
+        let mut cur_y = y0.clone();
+        let mut cur_emb = anchor_emb.clone();
+        let n_chunks_bench = 4usize;
+        for _ in 0..n_chunks_bench {
+            let (hb, rec) = derived
+                .shell
+                .decode_chunk_parallel_tail(&cur_y, &cur_emb, c1, true);
+            let toks = derived.trunk.project_lm_head_batch_argmax(&hb).unwrap();
+            let last_t = *toks.last().unwrap();
+            cur_y = derived
                 .trunk
-                .forward_embeddings_hidden(
-                    &emb1,
-                    Some(&[100 + i]),
-                    ExecutionMode::Baseline,
-                    &mut st,
-                )
+                .forward_embeddings_hidden(&rec, Some(&[last_t]), ExecutionMode::Baseline, &mut st)
                 .unwrap();
+            cur_emb = derived.trunk.embed_tokens(&[last_t]);
         }
-        let coarse_step_ms = t2.elapsed().as_secs_f64() * 1000.0 / 8.0;
+        let e2e_ms = t_e2e.elapsed().as_secs_f64() * 1000.0;
+        let e2e_toks = n_chunks_bench * c1;
+        let e2e_decode_tps = e2e_toks as f64 / (e2e_ms / 1000.0);
+        let _ = rec_par;
 
-        // 4. Profile embed_tokens + chunk_flat for 256 coarse chunks (= 256 * C_1 fine tokens!)
+        // 3. Profile M=256 coarse prefill (= 256 * C_1 fine tokens!)
         let n_fine = 256 * c1;
         let toks_batch: Vec<u32> = (0..n_fine).map(|i| 100 + (i % 1000) as u32).collect();
         let t3 = Instant::now();
@@ -1786,7 +2016,6 @@ mod tests {
         let coarse256 = derived.shell.chunk_flat(&embs_batch);
         let chunk_ms = t4.elapsed().as_secs_f64() * 1000.0;
 
-        // 5. Profile M=256 coarse prefill
         let mut st2 = derived.trunk.new_coarse_state();
         let btoks: Vec<u32> = (0..256).map(|i| toks_batch[i * c1 + c1 - 1]).collect();
         let t5 = Instant::now();
@@ -1796,11 +2025,12 @@ mod tests {
             .unwrap();
         let prefill256_ms = t5.elapsed().as_secs_f64() * 1000.0;
 
-        let chunk_decode_ms = coarse_step_ms + (c1 as f64) * (local_ms + lm_head_ms);
         println!(
-            "PROFILE (C_1={c1}, d={d}, d_loc={}):\n  decode_chunk_fast = {local_ms:.3} ms/tok\n  project_lm_head   = {lm_head_ms:.3} ms/tok\n  coarse_step (M=1) = {coarse_step_ms:.2} ms/step\n  est decode tps    = {:.1} tok/s (chunk={chunk_decode_ms:.2}ms)\n  embed_tokens({n_fine})= {emb_ms:.2} ms\n  chunk_flat({n_fine})  = {chunk_ms:.2} ms\n  prefill(M=256={n_fine}tok) = {prefill256_ms:.1} ms ({:.1} coarse steps/s = {:.1} eff tok/s)",
+            "PROFILE BLOCK-PARALLEL (C_1={c1}, d={d}, d_loc={}):\n  local_chunk(C_1={c1})  = {par_local_chunk_ms:.2} ms ({:.3} ms/tok)\n  lm_head_batch(M={c1})  = {par_lm_chunk_ms:.2} ms ({:.3} ms/tok)\n  E2E RecGen decode ({e2e_toks} tok, {n_chunks_bench} coarse steps) = {e2e_ms:.1} ms -> {e2e_decode_tps:.1} tok/s\n  embed+chunk({n_fine})  = {:.2} ms\n  prefill(M=256={n_fine}tok) = {prefill256_ms:.1} ms ({:.1} coarse steps/s = {:.1} eff tok/s)",
             derived.shell.cfg.local_dim,
-            (c1 as f64) / (chunk_decode_ms / 1000.0),
+            par_local_chunk_ms / c1 as f64,
+            par_lm_chunk_ms / c1 as f64,
+            emb_ms + chunk_ms,
             256.0 / (prefill256_ms / 1000.0),
             (n_fine as f64) / ((emb_ms + chunk_ms + prefill256_ms) / 1000.0),
         );

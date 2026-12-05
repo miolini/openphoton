@@ -1808,9 +1808,9 @@ kernel void moe_batch_scatter_hc_write(
 }
 
 // ============================================================================
-// 15. GPU 2-Stage Argmax over Logits (reads back 4 bytes instead of 1 MB!)
-//     Stage 1: Grid (256, 1, 1), TG (256, 1, 1) -> writes 256 (val, idx) partials
-//     Stage 2: Grid (1, 1, 1),   TG (256, 1, 1) -> writes 1 winning token_id (u32)
+// 15. GPU 2-Stage Batched Argmax over Logits [M, n] (reads back M * 4 bytes!)
+//     Stage 1: Grid (256, M, 1), TG (256, 1, 1) -> writes [M, 256] (val, idx) partials
+//     Stage 2: Grid (1, M, 1),   TG (256, 1, 1) -> writes [M] winning token_ids (u32)
 // ============================================================================
 kernel void argmax_stage1(
     device const float* logits [[buffer(0)]],
@@ -1820,12 +1820,14 @@ kernel void argmax_stage1(
     uint tid [[thread_index_in_threadgroup]],
     uint3 tgid [[threadgroup_position_in_grid]]
 ) {
+    uint m = tgid.y;
+    device const float* row = logits + m * n;
     uint stride = 256u * 256u;
     uint idx = tgid.x * 256u + tid;
     float best_v = -3.402823466e+38f;
     uint best_i = 0u;
     for (uint i = idx; i < n; i += stride) {
-        float v = logits[i];
+        float v = row[i];
         if (v > best_v) {
             best_v = v;
             best_i = i;
@@ -1846,8 +1848,8 @@ kernel void argmax_stage1(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (tid == 0u) {
-        part_vals[tgid.x] = sv[0];
-        part_idxs[tgid.x] = si[0];
+        part_vals[m * 256u + tgid.x] = sv[0];
+        part_idxs[m * 256u + tgid.x] = si[0];
     }
 }
 
@@ -1855,12 +1857,14 @@ kernel void argmax_stage2(
     device const float* part_vals [[buffer(0)]],
     device const uint* part_idxs [[buffer(1)]],
     device uint* out_idx [[buffer(2)]],
-    uint tid [[thread_index_in_threadgroup]]
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
 ) {
+    uint m = tgid.y;
     threadgroup float sv[256];
     threadgroup uint si[256];
-    sv[tid] = part_vals[tid];
-    si[tid] = part_idxs[tid];
+    sv[tid] = part_vals[m * 256u + tid];
+    si[tid] = part_idxs[m * 256u + tid];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint s = 128u; s > 0u; s >>= 1) {
         if (tid < s) {
@@ -1872,7 +1876,7 @@ kernel void argmax_stage2(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (tid == 0u) {
-        out_idx[0] = si[0];
+        out_idx[m] = si[0];
     }
 }
 
