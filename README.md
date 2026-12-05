@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/openphoton-banner.jpg" alt="OpenPhoton — Pure-Rust PHOTON Architecture & Transformer-to-PHOTON Conversion" width="100%" />
+</p>
+
 # OpenPhoton
 
 **OpenPhoton** is an open-source, **pure-Rust** end-to-end reimplementation of **PHOTON** (*Parallel Hierarchical Operation for Top-down Networks*) and **Transformer-to-PHOTON model conversion**.
