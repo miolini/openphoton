@@ -13,6 +13,17 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 - **Verification:**
   - Visually inspected generated minimalist monochrome banner for cleanliness and legibility.
 
+### [2026-12-05] Task 11: CLI Server Commands, Concurrent Agent Benchmark & Live `prime-agent` Verification
+- **Summary:**
+  - Wired `serve`, `prime-config` (defaulting to `localhost` for proxy-safe local access), and `agent-bench` into `openphoton-cli`.
+  - Verified live `prime-agent` coupling (`prime-agent --offline --provider openphoton --model <id> -p ...`) over SSE `/v1/chat/completions` against `openphoton serve`:
+    - `openphoton-baseline` (`prompt=2048, gen=128`): `466.24 ms`, peak KV `1,114,112 B`, KV reads `1,212,710,912 B`.
+    - `openphoton-recgen` (`prompt=2048, gen=128`, $L=2, C=[4,4]$): **`57.79 ms`** (**8.07× faster**), peak KV **`17,280 B`** (**64.5× smaller**), KV reads **`1,276,416 B`** (**950× fewer**), **~520× higher TPM**.
+  - Verified concurrent multi-agent benchmark (`openphoton agent-bench --concurrency 4 --prompt 1024 --gen 64 --chunk-sizes 4,4`): **4.47× speedup**, **64.96× smaller peak KV**, **886.19× fewer KV reads**, **290.10× TPM gain**.
+  - Updated `README.md` with live `prime-agent` and `agent-bench` results.
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all 18 tests passed, 0 warnings.
+
 ### [2026-12-05] Task 10: Pure-Rust OpenAI-Compatible Inference Server (`openphoton-serve`)
 - **Summary:**
   - Added `crates/openphoton-serve` (zero external dependencies, `unsafe_code = "forbid"`).

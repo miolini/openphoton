@@ -2,11 +2,16 @@
 
 use std::env;
 use std::fs;
+use std::thread;
 use std::time::Instant;
 
 use openphoton_convert::{convert_and_distill, ConversionStrategy, DistillConfig};
 use openphoton_core::Rng;
 use openphoton_model::{BaselineConfig, BaselineTransformer, PhotonConfig, PhotonModel};
+use openphoton_serve::{
+    http_request, prime_agent_models_json, serve_blocking, start_server, ModelBlueprint,
+    MODEL_BASELINE, MODEL_HIERGEN, MODEL_RECGEN,
+};
 use openphoton_train::{train_baseline, train_photon, ByteTokenizer, TrainConfig};
 
 const DEFAULT_CORPUS: &str = "OpenPhoton is a pure-Rust reimplementation of PHOTON: Parallel Hierarchical Operation for Top-down Networks. Instead of horizontal token-by-token scanning over an ever-growing KV cache, PHOTON compresses context hierarchically bottom-up and decodes top-down in bounded local windows with recursive generation (RecGen). ";
@@ -24,7 +29,12 @@ fn print_usage() {
            convert [--strategy h1|h1-multi|h2] [--corpus F] [--teacher-steps N] [--distill-steps N] [--out P]\n  \
                                                                 Train baseline Transformer and convert to PHOTON\n  \
            verify-recgen                                        Verify RecGen == HierGen exactness & KV reduction\n  \
-           bench [--prompt N] [--gen N]                         Benchmark Baseline vs HierGen vs RecGen\n",
+           bench [--prompt N] [--gen N]                         Benchmark Baseline vs HierGen vs RecGen\n  \
+           serve [--host H] [--port P] [--checkpoint F] [--chunk-sizes 4,4] [--max-context N]\n  \
+                                                                Start OpenAI-compatible inference server (prime-agent ready)\n  \
+           prime-config [--host H] [--port P] [--out F]         Generate prime-agent models.json provider config\n  \
+           agent-bench [--concurrency C] [--prompt N] [--gen N] [--chunk-sizes 4,4]\n  \
+                                                                Concurrent multi-agent HTTP benchmark with TPM telemetry\n",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -360,6 +370,139 @@ fn cmd_bench(prompt_len: usize, gen_len: usize) {
     );
 }
 
+fn parse_chunk_sizes(spec: &str) -> Vec<usize> {
+    let parsed: Vec<usize> = spec
+        .split(',')
+        .filter_map(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v >= 2)
+        .collect();
+    if parsed.is_empty() {
+        vec![4, 4]
+    } else {
+        parsed
+    }
+}
+
+fn build_server_blueprint(
+    checkpoint: &str,
+    chunk_sizes: Vec<usize>,
+    max_context: usize,
+) -> ModelBlueprint {
+    let mut rng = Rng::seed_from_u64(2026);
+    let photon = if !checkpoint.is_empty() {
+        PhotonModel::load_from_file(checkpoint)
+            .unwrap_or_else(|e| panic!("failed to load checkpoint '{checkpoint}': {e}"))
+    } else {
+        let l = chunk_sizes.len();
+        let cfg = PhotonConfig {
+            vocab_size: ByteTokenizer::VOCAB_SIZE,
+            hidden_dim: 32,
+            intermediate_dim: 64,
+            n_heads: 4,
+            n_kv_heads: 2,
+            chunk_sizes,
+            prefix_lens: vec![2; l],
+            enc_layers: vec![1; l],
+            dec_layers: vec![1; l],
+            encoder_rope_scales: vec![1.0; l],
+            rope_base: 10000.0,
+            rms_eps: 1e-5,
+        };
+        PhotonModel::new(cfg, &mut rng)
+    };
+    let total_layers: usize =
+        photon.cfg.enc_layers.iter().sum::<usize>() + photon.cfg.dec_layers.iter().sum::<usize>();
+    let base_cfg = BaselineConfig {
+        vocab_size: photon.cfg.vocab_size,
+        hidden_dim: photon.cfg.hidden_dim,
+        intermediate_dim: photon.cfg.intermediate_dim,
+        n_layers: total_layers.max(1),
+        n_heads: photon.cfg.n_heads,
+        n_kv_heads: photon.cfg.n_kv_heads,
+        rope_base: photon.cfg.rope_base,
+        rms_eps: photon.cfg.rms_eps,
+    };
+    let baseline = BaselineTransformer::new(base_cfg, &mut rng);
+    ModelBlueprint::from_models(&photon, &baseline, max_context)
+}
+
+fn cmd_serve(host: &str, port: u16, checkpoint: &str, chunk_sizes: Vec<usize>, max_context: usize) {
+    let bp = build_server_blueprint(checkpoint, chunk_sizes, max_context);
+    let bind_addr = format!("{host}:{port}");
+    println!(
+        "Loaded PHOTON L={} C={:?} (C_total={}) + Baseline ({}L) | max_context={max_context}",
+        bp.photon_cfg.levels(),
+        bp.photon_cfg.chunk_sizes,
+        bp.photon_cfg.total_compression(),
+        bp.baseline_cfg.n_layers
+    );
+    serve_blocking(&bind_addr, bp).expect("server failed");
+}
+
+fn cmd_prime_config(host: &str, port: u16, out_path: &str) {
+    let cfg = prime_agent_models_json(host, port);
+    if out_path.is_empty() {
+        println!("{cfg}");
+    } else {
+        fs::write(out_path, &cfg).expect("failed to write prime-agent config");
+        println!("Wrote prime-agent provider config -> {out_path}");
+    }
+}
+
+fn cmd_agent_bench(concurrency: usize, prompt_len: usize, gen_len: usize, chunk_sizes: Vec<usize>) {
+    let bp = build_server_blueprint("", chunk_sizes.clone(), prompt_len.max(1024));
+    let c_total = bp.photon_cfg.total_compression();
+    let handle = start_server("127.0.0.1:0", bp).expect("failed to start server");
+    let addr = handle.addr;
+
+    let mut prompt = String::with_capacity(prompt_len + 64);
+    while prompt.len() < prompt_len {
+        prompt.push_str(DEFAULT_CORPUS);
+    }
+    prompt.truncate(prompt_len);
+
+    println!(
+        "[agent-bench] concurrent_agents={concurrency} | prompt={prompt_len} tok | gen={gen_len} tok | C={chunk_sizes:?} (C_total={c_total})"
+    );
+
+    for model_id in [MODEL_BASELINE, MODEL_HIERGEN, MODEL_RECGEN] {
+        let t0 = Instant::now();
+        let mut joins = Vec::with_capacity(concurrency);
+        for _ in 0..concurrency {
+            let p = prompt.clone();
+            let mid = model_id.to_string();
+            joins.push(thread::spawn(move || {
+                let body = format!(
+                    "{{\"model\":\"{mid}\",\"max_tokens\":{gen_len},\"stream\":false,\"messages\":[{{\"role\":\"user\",\"content\":{}}}]}}",
+                    openphoton_serve::json::escape_json_str(&p)
+                );
+                let resp = http_request(addr, "POST", "/v1/chat/completions", &body)
+                    .expect("HTTP request failed");
+                assert!(resp.contains("\"choices\""), "unexpected response: {resp}");
+            }));
+        }
+        for j in joins {
+            j.join().unwrap();
+        }
+        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let snap = handle.metrics.lock().unwrap();
+        let m = snap.models.get(model_id).unwrap();
+        println!(
+            "  {:20} | wall={:7.2} ms | avg_lat={:6.2} ms | peak_kv={:7} B | kv_reads={:10} B | TPM={:8.2} tok/s/KB",
+            model_id,
+            wall_ms,
+            m.avg_latency_ms(),
+            m.max_peak_kv_bytes,
+            m.cumulative_kv_read_bytes,
+            m.tpm_tok_per_s_per_kb()
+        );
+    }
+
+    let metrics_json = http_request(addr, "GET", "/v1/metrics", "").unwrap();
+    println!("  live /v1/metrics: {metrics_json}");
+    handle.stop();
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -400,6 +543,27 @@ fn main() {
             let prompt = parse_usize_flag(&args[2..], "--prompt", 128);
             let gen = parse_usize_flag(&args[2..], "--gen", 64);
             cmd_bench(prompt, gen);
+        }
+        "serve" => {
+            let host = parse_str_flag(&args[2..], "--host", "127.0.0.1");
+            let port = parse_usize_flag(&args[2..], "--port", 8090) as u16;
+            let ckpt = parse_str_flag(&args[2..], "--checkpoint", "");
+            let cs = parse_chunk_sizes(parse_str_flag(&args[2..], "--chunk-sizes", "4,4"));
+            let max_ctx = parse_usize_flag(&args[2..], "--max-context", 1024);
+            cmd_serve(host, port, ckpt, cs, max_ctx);
+        }
+        "prime-config" => {
+            let host = parse_str_flag(&args[2..], "--host", "localhost");
+            let port = parse_usize_flag(&args[2..], "--port", 8090) as u16;
+            let out = parse_str_flag(&args[2..], "--out", "");
+            cmd_prime_config(host, port, out);
+        }
+        "agent-bench" => {
+            let conc = parse_usize_flag(&args[2..], "--concurrency", 4);
+            let prompt = parse_usize_flag(&args[2..], "--prompt", 512);
+            let gen = parse_usize_flag(&args[2..], "--gen", 64);
+            let cs = parse_chunk_sizes(parse_str_flag(&args[2..], "--chunk-sizes", "4,4"));
+            cmd_agent_bench(conc, prompt, gen, cs);
         }
         "demo" => {
             println!("=== OpenPhoton Pure-Rust End-to-End MVP Demo ===\n");
