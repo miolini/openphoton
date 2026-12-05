@@ -13,6 +13,14 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 - **Verification:**
   - Visually inspected generated single-path monochrome banner for cleanliness, legibility, and active-path accuracy.
 
+### [2026-12-05] Task 14: Pure-Rust STQ (`spec1-w15`, `pair1-w16-v1`) & MLX-8bit Affine Dequantizer (`openphoton-metal`)
+- **Summary:**
+  - Investigated the MIT-licensed `beamivalice/sushi` STQ trellis codec (`expert_exl3.zig`, `codebook_tables.zig`, `linear.zig`) and `Qwen4-35B-A3B-Sushi-STQ-3bpw` safetensors layout.
+  - Implemented bit-exact pure-Rust `stq.rs` (`unpack_tile`, `decode_tile`, `hadamard128`, `stq_decode_dense`, `rayon`-parallel zero-materialization `stq_matvec`, and `mlx_affine_8bit_row` / `mlx_affine_8bit_matvec`).
+  - Verified exact algebraic `max_abs_weight` ceilings (`3.98046875` for `spec1-w15` n=96, `2.734375` / `3.71875` for `pair1-w16-v1` n=24/64) and streaming `stq_matvec == dense_decode` equivalence (`< 1e-4`).
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all 20 tests passed, 0 warnings.
+
 ### [2026-12-05] Task 13: Upstream PHOTON Coupling with Looped `Qwen4-35B-A3B` (`sushi` `default_t3`)
 - **Summary:**
   - Added `InferenceBackend::Upstream` in `openphoton-serve/src/server.rs` and `--upstream` / `--upstream-model` flags in `openphoton serve`, streaming full OpenAI SSE + tool-calling requests through PHOTON hierarchical context compression (`openphoton-recgen` / `openphoton-hiergen`) vs. flat baseline (`openphoton-baseline`) with live `/v1/metrics` telemetry.
