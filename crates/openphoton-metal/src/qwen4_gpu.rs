@@ -1,0 +1,460 @@
+//! Resident Apple Silicon Metal GPU Arena, Pipelined Forward Pass, Sampling & Prefix Cache
+//! for Native Pure-Rust Looped `Qwen4-35B-A3B` (`default_t3`) + PHOTON.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use candle_metal_kernels::metal::Buffer;
+use half::bf16;
+use openphoton_core::Rng;
+
+use crate::metal_gpu::MetalGpuContext;
+
+pub const HIDDEN: usize = 2048;
+pub const HC_COUNT: usize = 4;
+pub const HC_DIM: usize = HIDDEN * HC_COUNT; // 8192
+pub const HC_LOWRANK: usize = 256;
+pub const NUM_LAYERS: usize = 40;
+pub const VOCAB_SIZE: usize = 248_320;
+pub const NUM_EXPERTS: usize = 256;
+pub const TOP_K: usize = 8;
+pub const EXPERT_INTER: usize = 512;
+pub const FULL_ATTN_HEADS: usize = 16;
+pub const FULL_KV_HEADS: usize = 2;
+pub const FULL_HEAD_DIM: usize = 256;
+pub const PARTIAL_ROPE_DIM: usize = 64;
+pub const ROPE_THETA: f32 = 10_000_000.0;
+pub const GDN_V_HEADS: usize = 32;
+pub const GDN_HEAD_DIM: usize = 128;
+pub const GDN_CONV_DIM: usize = 8192;
+pub const RMS_EPS: f32 = 1e-6;
+
+/// OpenAI-compatible sampling configuration.
+#[derive(Debug, Clone)]
+pub struct SamplingParams {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: usize,
+    pub repetition_penalty: f32,
+    pub seed: u64,
+    pub stop_sequences: Vec<String>,
+}
+
+impl Default for SamplingParams {
+    fn default() -> Self {
+        Self {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            repetition_penalty: 1.0,
+            seed: 42,
+            stop_sequences: Vec::new(),
+        }
+    }
+}
+
+/// Samples the next token ID from `logits` with optional repetition penalty, temperature, top-k, and top-p.
+pub fn sample_next_token(
+    logits: &[f32],
+    recent_tokens: &[u32],
+    params: &SamplingParams,
+    rng: &mut Rng,
+) -> u32 {
+    if params.temperature <= 1e-5 && (params.repetition_penalty - 1.0).abs() < 1e-5 {
+        let mut best_i = 0u32;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best_i = i as u32;
+            }
+        }
+        return best_i;
+    }
+
+    let mut adjusted = logits.to_vec();
+    if (params.repetition_penalty - 1.0).abs() > 1e-5 {
+        let window_start = recent_tokens.len().saturating_sub(64);
+        for &tok in &recent_tokens[window_start..] {
+            let idx = tok as usize;
+            if idx < adjusted.len() {
+                if adjusted[idx] > 0.0 {
+                    adjusted[idx] /= params.repetition_penalty;
+                } else {
+                    adjusted[idx] *= params.repetition_penalty;
+                }
+            }
+        }
+    }
+
+    if params.temperature <= 1e-5 {
+        let mut best_i = 0u32;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in adjusted.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best_i = i as u32;
+            }
+        }
+        return best_i;
+    }
+
+    let inv_t = 1.0 / params.temperature;
+    let k = if params.top_k > 0 {
+        params.top_k.min(adjusted.len())
+    } else {
+        128.min(adjusted.len())
+    };
+    let mut pairs: Vec<(u32, f32)> = adjusted
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (i as u32, v * inv_t))
+        .collect();
+    pairs.select_nth_unstable_by(k.saturating_sub(1), |a, b| b.1.total_cmp(&a.1));
+    pairs.truncate(k);
+    pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let max_l = pairs[0].1;
+    let mut probs: Vec<(u32, f32)> = pairs
+        .iter()
+        .map(|&(id, v)| (id, (v - max_l).exp()))
+        .collect();
+    let sum_p: f32 = probs.iter().map(|&(_, p)| p).sum::<f32>().max(1e-12);
+    for (_, p) in &mut probs {
+        *p /= sum_p;
+    }
+
+    // Nucleus (top-p) truncation
+    if params.top_p < 1.0 && params.top_p > 0.0 {
+        let mut cum = 0.0f32;
+        let mut cut = probs.len();
+        for (i, &(_, p)) in probs.iter().enumerate() {
+            cum += p;
+            if cum >= params.top_p {
+                cut = i + 1;
+                break;
+            }
+        }
+        probs.truncate(cut.max(1));
+        let renorm: f32 = probs.iter().map(|&(_, p)| p).sum::<f32>().max(1e-12);
+        for (_, p) in &mut probs {
+            *p /= renorm;
+        }
+    }
+
+    let u = rng.next_f32();
+    let mut acc = 0.0f32;
+    for &(id, p) in &probs {
+        acc += p;
+        if u <= acc {
+            return id;
+        }
+    }
+    probs[0].0
+}
+
+/// Safetensors file loaded directly into an Apple Silicon `StorageModeShared` Metal buffer.
+/// Zero duplicate host copy — both CPU and Metal GPU read the same unified memory pages.
+pub struct GpuShard {
+    pub buf: Buffer,
+    pub len: usize,
+    /// `tensor_name -> (abs_byte_offset_in_buf, shape)`
+    pub index: HashMap<String, (usize, Vec<usize>)>,
+}
+
+impl GpuShard {
+    pub fn load(gpu: &MetalGpuContext, path: &Path) -> Result<Self, String> {
+        let (buf, len) = gpu.load_file_shared(path)?;
+        let bytes = MetalGpuContext::buffer_bytes(&buf, len);
+        if bytes.len() < 8 {
+            return Err(format!("truncated safetensors {}", path.display()));
+        }
+        let hlen = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+        let data_base = 8 + hlen;
+        let hdr: serde_json::Value = serde_json::from_slice(&bytes[8..data_base])
+            .map_err(|e| format!("parse header {}: {e}", path.display()))?;
+        let obj = hdr.as_object().ok_or("safetensors header is not object")?;
+        let mut index = HashMap::with_capacity(obj.len());
+        for (k, v) in obj {
+            if k == "__metadata__" {
+                continue;
+            }
+            let off0 = v["data_offsets"][0]
+                .as_u64()
+                .ok_or_else(|| format!("bad offset for {k}"))? as usize;
+            let shape: Vec<usize> = v["shape"]
+                .as_array()
+                .ok_or_else(|| format!("bad shape for {k}"))?
+                .iter()
+                .map(|x| x.as_u64().unwrap_or(0) as usize)
+                .collect();
+            index.insert(k.clone(), (data_base + off0, shape));
+        }
+        Ok(Self { buf, len, index })
+    }
+
+    #[inline]
+    pub fn bytes(&self) -> &[u8] {
+        MetalGpuContext::buffer_bytes(&self.buf, self.len)
+    }
+
+    pub fn offset(&self, name: &str) -> Result<usize, String> {
+        self.index
+            .get(name)
+            .map(|(off, _)| *off)
+            .ok_or_else(|| format!("missing tensor {name}"))
+    }
+
+    pub fn info(&self, name: &str) -> Result<(usize, &[usize]), String> {
+        self.index
+            .get(name)
+            .map(|(off, sh)| (*off, sh.as_slice()))
+            .ok_or_else(|| format!("missing tensor {name}"))
+    }
+
+    pub fn read_bf16_vec(&self, off: usize, count: usize) -> Vec<f32> {
+        let b = &self.bytes()[off..off + count * 2];
+        b.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| bf16::from_bits(u16::from_le_bytes(c)).to_f32())
+            .collect()
+    }
+
+    pub fn read_f32_vec(&self, off: usize, count: usize) -> Vec<f32> {
+        let b = &self.bytes()[off..off + count * 4];
+        b.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect()
+    }
+
+    pub fn read_i64_vec(&self, off: usize, count: usize) -> Vec<i64> {
+        let b = &self.bytes()[off..off + count * 8];
+        b.as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| i64::from_le_bytes(c))
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct StqOff {
+    pub trellis: usize,
+    pub suh: usize,
+    pub svh: usize,
+    pub n: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct Mlx8Off {
+    pub weight: usize,
+    pub scales: usize,
+    pub biases: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct HcOff {
+    pub norm: usize,
+    pub down: Mlx8Off,
+    pub up: Mlx8Off,
+    pub inject: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+pub enum AttnOff {
+    Gdn {
+        qkv: StqOff,
+        z: StqOff,
+        a: Mlx8Off,
+        b: Mlx8Off,
+        conv_w: usize,
+        a_log: usize,
+        dt_bias: usize,
+        norm_w: usize,
+        out_proj: StqOff,
+    },
+    Full {
+        q_proj: StqOff,
+        k_proj: StqOff,
+        v_proj: StqOff,
+        q_norm: usize,
+        k_norm: usize,
+        o_proj: StqOff,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub struct ExpertGroupOff {
+    pub count: usize,
+    pub gate: StqOff,
+    pub up: StqOff,
+    pub down: StqOff,
+}
+
+pub struct LayerOff {
+    pub hc_attn: HcOff,
+    pub attn: AttnOff,
+    pub hc_mlp: HcOff,
+    pub router_w: usize,
+    pub sh_gate_w: usize,
+    pub sh_gate: StqOff,
+    pub sh_up: StqOff,
+    pub sh_down: StqOff,
+    pub expert_groups: Vec<ExpertGroupOff>,
+}
+
+impl LayerOff {
+    /// Maps global expert id `0..256` to `(group_ref, local_idx)`.
+    #[inline]
+    pub fn locate_expert(&self, expert_id: usize) -> (&ExpertGroupOff, usize) {
+        let mut off = 0;
+        for g in &self.expert_groups {
+            if expert_id < off + g.count {
+                return (g, expert_id - off);
+            }
+            off += g.count;
+        }
+        panic!("expert_id {expert_id} out of range");
+    }
+}
+
+pub fn resolve_stq(shard: &GpuShard, prefix: &str) -> Result<StqOff, String> {
+    let (trellis, sh) = shard.info(&format!("{prefix}.trellis"))?;
+    let n = *sh.last().ok_or("bad trellis shape")?;
+    let suh = shard.offset(&format!("{prefix}.suh"))?;
+    let svh = shard.offset(&format!("{prefix}.svh"))?;
+    Ok(StqOff {
+        trellis,
+        suh,
+        svh,
+        n,
+    })
+}
+
+pub fn resolve_mlx8(shard: &GpuShard, prefix: &str) -> Result<Mlx8Off, String> {
+    Ok(Mlx8Off {
+        weight: shard.offset(&format!("{prefix}.weight"))?,
+        scales: shard.offset(&format!("{prefix}.scales"))?,
+        biases: shard.offset(&format!("{prefix}.biases"))?,
+    })
+}
+
+pub fn resolve_hc(shard: &GpuShard, prefix: &str, with_inject: bool) -> Result<HcOff, String> {
+    let inject = if with_inject {
+        Some(shard.offset(&format!("{prefix}.block_inject_weight.weight"))?)
+    } else {
+        None
+    };
+    Ok(HcOff {
+        norm: shard.offset(&format!("{prefix}.hc_norm.weight"))?,
+        down: resolve_mlx8(shard, &format!("{prefix}.input_mix_weight_down"))?,
+        up: resolve_mlx8(shard, &format!("{prefix}.input_mix_weight_up"))?,
+        inject,
+    })
+}
+
+/// Persistent Metal GPU recurrent state for one `(pass, layer)` Gated-DeltaNet block.
+pub struct GpuGdnState {
+    pub conv_buf: Buffer, // [4, 8192] f32
+    pub state_s: Buffer,  // [32, 128, 128] f32
+}
+
+impl GpuGdnState {
+    pub fn new(gpu: &MetalGpuContext) -> Result<Self, String> {
+        let conv_buf = gpu.alloc_shared(4 * GDN_CONV_DIM * 4)?;
+        let state_s = gpu.alloc_shared(GDN_V_HEADS * GDN_HEAD_DIM * GDN_HEAD_DIM * 4)?;
+        MetalGpuContext::zero_bytes(&conv_buf, 4 * GDN_CONV_DIM * 4);
+        MetalGpuContext::zero_bytes(&state_s, GDN_V_HEADS * GDN_HEAD_DIM * GDN_HEAD_DIM * 4);
+        Ok(Self { conv_buf, state_s })
+    }
+
+    pub fn snapshot(&self) -> (Vec<f32>, Vec<f32>) {
+        (
+            MetalGpuContext::read_f32(&self.conv_buf, 4 * GDN_CONV_DIM),
+            MetalGpuContext::read_f32(&self.state_s, GDN_V_HEADS * GDN_HEAD_DIM * GDN_HEAD_DIM),
+        )
+    }
+
+    pub fn restore(&self, conv: &[f32], s: &[f32]) {
+        MetalGpuContext::write_f32(&self.conv_buf, conv);
+        MetalGpuContext::write_f32(&self.state_s, s);
+    }
+}
+
+/// Reusable pre-allocated GPU scratch buffers for single-token decode (and small batched ops).
+pub struct GpuScratch {
+    pub stream4: Buffer,   // [4 * 2048] GPU-resident 4-stream hyper-connection state!
+    pub hc_normed: Buffer, // [8192]
+    pub hc_down: Buffer,   // [256]
+    pub hc_up: Buffer,     // [8192]
+    pub hc_inj_raw: Buffer, // [4]
+    pub hc_inj: Buffer,    // [4]
+    pub x_in: Buffer,      // [4096] (holds 2048 or 4096)
+    pub sc: Buffer,        // [4096]
+    pub qkv: Buffer,       // [8192]
+    pub z: Buffer,         // [4096]
+    pub a: Buffer,         // [32]
+    pub b: Buffer,         // [32]
+    pub gdn_y: Buffer,     // [4096]
+    pub out_2048: Buffer,  // [2048]
+    pub k_512: Buffer,     // [512]
+    pub v_512: Buffer,     // [512]
+    pub router_256: Buffer, // [256]
+    pub top_ids: Buffer,   // [8] u32
+    pub top_weights: Buffer, // [8] f32
+    pub sh_gate_1: Buffer, // [1]
+    pub sh_gate: Buffer,   // [512]
+    pub sh_up: Buffer,     // [512]
+    pub sh_mid: Buffer,    // [512]
+    pub sh_out: Buffer,    // [2048]
+    pub exp_sc: Buffer,    // [8 * 2048]
+    pub exp_gate: Buffer,  // [8 * 512]
+    pub exp_up: Buffer,    // [8 * 512]
+    pub exp_mid: Buffer,   // [8 * 512]
+    pub exp_out: Buffer,   // [8 * 2048]
+    pub partials: Buffer,  // [16 * 8192]
+    pub exp_partials: Buffer, // [8 * 16 * 2048]
+    pub logits: Buffer,    // [248320]
+}
+
+impl GpuScratch {
+    pub fn new(gpu: &MetalGpuContext) -> Result<Self, String> {
+        Ok(Self {
+            stream4: gpu.alloc_shared(HC_DIM * 4)?,
+            hc_normed: gpu.alloc_shared(HC_DIM * 4)?,
+            hc_down: gpu.alloc_shared(HC_LOWRANK * 4)?,
+            hc_up: gpu.alloc_shared(HC_DIM * 4)?,
+            hc_inj_raw: gpu.alloc_shared(HC_COUNT * 4)?,
+            hc_inj: gpu.alloc_shared(HC_COUNT * 4)?,
+            x_in: gpu.alloc_shared(4096 * 4)?,
+            sc: gpu.alloc_shared(4096 * 4)?,
+            qkv: gpu.alloc_shared(GDN_CONV_DIM * 4)?,
+            z: gpu.alloc_shared(4096 * 4)?,
+            a: gpu.alloc_shared(GDN_V_HEADS * 4)?,
+            b: gpu.alloc_shared(GDN_V_HEADS * 4)?,
+            gdn_y: gpu.alloc_shared(4096 * 4)?,
+            out_2048: gpu.alloc_shared(HIDDEN * 4)?,
+            k_512: gpu.alloc_shared(512 * 4)?,
+            v_512: gpu.alloc_shared(512 * 4)?,
+            router_256: gpu.alloc_shared(NUM_EXPERTS * 4)?,
+            top_ids: gpu.alloc_shared(TOP_K * 4)?,
+            top_weights: gpu.alloc_shared(TOP_K * 4)?,
+            sh_gate_1: gpu.alloc_shared(16)?,
+            sh_gate: gpu.alloc_shared(EXPERT_INTER * 4)?,
+            sh_up: gpu.alloc_shared(EXPERT_INTER * 4)?,
+            sh_mid: gpu.alloc_shared(EXPERT_INTER * 4)?,
+            sh_out: gpu.alloc_shared(HIDDEN * 4)?,
+            exp_sc: gpu.alloc_shared(TOP_K * HIDDEN * 4)?,
+            exp_gate: gpu.alloc_shared(TOP_K * EXPERT_INTER * 4)?,
+            exp_up: gpu.alloc_shared(TOP_K * EXPERT_INTER * 4)?,
+            exp_mid: gpu.alloc_shared(TOP_K * EXPERT_INTER * 4)?,
+            exp_out: gpu.alloc_shared(TOP_K * HIDDEN * 4)?,
+            partials: gpu.alloc_shared(16 * GDN_CONV_DIM * 4)?,
+            exp_partials: gpu.alloc_shared(TOP_K * 16 * HIDDEN * 4)?,
+            logits: gpu.alloc_shared(VOCAB_SIZE * 4)?,
+        })
+    }
+}

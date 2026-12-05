@@ -6,6 +6,19 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 18: Full Apple Silicon Metal GPU Offload for Looped `Qwen4-35B-A3B` (`default_t3`) + Parallel 8-Expert MoE + Prefix State Cache
+- **Summary:**
+  - Replaced CPU-backed shards with zero-copy `StorageModeShared` Metal `GpuShard`s (`qwen4_gpu.rs`, 15.5 GB resident in Apple Silicon unified memory, loaded in 4.4s with zero duplicate host RAM).
+  - Upgraded `kernels.metal` with zero-barrier, register-only, K-split STQ (`spec1-w15` & `pair1-w16-v1`) compute shaders, fused GPU Hyper-Connection kernels (`hc_group_norm_f32`, `hc_mix_and_inj_f32`, `hc_write_f32`), GPU router top-8 softmax (`router_topk8_softmax`), and indirect truly-parallel 8-expert Switch-MoE shaders (`moe8_prerot`, `moe8_pair1_matmul`, `moe8_finish_ksplit`, `moe8_accum_and_hc_write`).
+  - Kept `stream4` GPU-resident across consecutive GDN layers, reducing CPU↔GPU syncs from ~378/token down to ~28/token.
+  - Added full OpenAI `SamplingParams` (`temperature`, `top_p`, `top_k`, `repetition_penalty`, `stop_sequences`, `seed`), live token-by-token streaming (`generate_stream`), and multi-turn Prefix State Caching (`GdnState` + `FullAttnCache` + `PleState`).
+  - **Measured Speedup on Apple M2 Pro (3-pass 72-layer Looped Qwen4-35B-A3B + PHOTON RecGen):**
+    - CPU baseline: ~2,800 ms/token (`0.35 tok/s`).
+    - Metal GPU warm steady-state: **~91 ms/token (`10.95 tok/s`) — 31× speedup** with bit-exact parity (`" Paris. The capital of Spain is Madrid. The capital of Germany is Berlin."`, `" Berlin. The capital of Italy is Rome"`).
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all 22 tests passed, 0 warnings.
+  - `cargo test --release -p openphoton-metal diag_qwen4_gpu_looped_benchmark -- --ignored --nocapture` — passed at `10.95 tok/s` warm.
+
 ### [2026-12-05] Task 17: Native Apple Silicon Metal GPU Compute Runtime & STQ/MLX-8bit/GDN Shaders (`openphoton-metal/src/metal_gpu.rs`, `kernels.metal`)
 - **Summary:**
   - Implemented `MetalGpuContext` on Apple Silicon Unified Memory (`MTLResourceStorageModeShared`) using `candle-metal-kernels` + `objc2-metal` with isolated, `// SAFETY:`-documented shared-buffer access helpers.

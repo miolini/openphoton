@@ -4,6 +4,7 @@ pub mod config;
 pub mod engine;
 pub mod metal_gpu;
 pub mod qwen4;
+pub mod qwen4_gpu;
 pub mod stq;
 
 pub use config::LlamaHfConfig;

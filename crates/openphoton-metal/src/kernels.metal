@@ -14,16 +14,6 @@ inline float half_sum_scaled(uint halves) {
     return float(s * half(4096.0h));
 }
 
-inline uint tc_perm(uint i) {
-    uint lane = i >> 3;
-    uint sub = i & 7u;
-    uint row0 = (lane & 3u) * 2u;
-    uint col0 = lane >> 2;
-    uint r = row0 + (sub & 1u) + ((sub & 2u) ? 8u : 0u);
-    uint c = col0 + ((sub & 4u) ? 8u : 0u);
-    return r * 16u + c;
-}
-
 inline uint word_u32(device const ushort* words, uint index) {
     return uint(words[index * 2u]) | (uint(words[index * 2u + 1u]) << 16);
 }
@@ -89,8 +79,11 @@ kernel void hadamard128_scale_in(
 }
 
 // ============================================================================
-// 2. STQ spec1-w15 Streaming MatMul (supports M=1 decode & batched M>1 prefill)
-//    Grid: (out_dim / 128, (M + 7) / 8, 1), Threadgroup: (128, 1, 1)
+// 2. Zero-Barrier Register-Only K-Split STQ spec1-w15 MatMul
+//    - 100% of 128 threads active on every FMA (zero idle threads, zero tile[256]!)
+//    - ZERO threadgroup_barriers inside the tk loop!
+//    - K-split saturates all Apple Silicon GPU cores even for small out_dim (512/2048).
+//    Grid: (out_dim / 128, ksplit, M), Threadgroup: (128, 1, 1)
 // ============================================================================
 struct StqSpec1Params {
     uint in_dim;
@@ -99,85 +92,127 @@ struct StqSpec1Params {
     uint M;
     uint mult;
     uint mask;
+    uint ksplit;
 };
 
 kernel void stq_spec1_matmul(
     device const float* sc [[buffer(0)]],
     device const ushort* trellis [[buffer(1)]],
     device const half* svh [[buffer(2)]],
-    device float* y [[buffer(3)]],
+    device float* out_buf [[buffer(3)]], // [M, out_dim] if ksplit==1 else [M * ksplit, out_dim]
     constant StqSpec1Params& p [[buffer(4)]],
     uint tid [[thread_index_in_threadgroup]],
     uint3 tgid [[threadgroup_position_in_grid]]
 ) {
     uint ob = tgid.x;
-    uint m0 = tgid.y * 8u;
-    uint m_cnt = min(8u, p.M - m0);
-    if (m0 >= p.M) return;
+    uint ks = tgid.y;
+    uint m = tgid.z;
+    if (m >= p.M) return;
 
     uint it = p.in_dim >> 4;
     uint ot = p.out_dim >> 4;
     uint tn_base = ob * 8u;
 
-    threadgroup float tile[256];
-    threadgroup float sc_cache[8][16];
+    uint tk_per = (it + p.ksplit - 1u) / p.ksplit;
+    uint tk0 = ks * tk_per;
+    uint tk1 = min(it, tk0 + tk_per);
 
-    // Each thread tid in 0..128 owns output column `tid` inside this 128-wide block:
-    // tn_rel = tid >> 4 (0..7), c = tid & 15 (0..15)
-    uint my_tn_rel = tid >> 4;
-    uint my_c = tid & 15u;
-    float acc[8];
-    for (uint bm = 0u; bm < 8u; ++bm) acc[bm] = 0.0f;
+    // Closed-form TC_PERM for thread `tid` (pair i0=2*tid, i1=2*tid+1):
+    // Both weights belong to the SAME column `c` and adjacent rows `r0` and `r0 + 1`!
+    uint lane = tid >> 2;
+    uint sub0 = (tid & 3u) << 1;
+    uint row0 = (lane & 3u) << 1;
+    uint col0 = lane >> 2;
+    uint r0 = row0 + ((sub0 & 2u) ? 8u : 0u);
+    uint c = col0 + ((sub0 & 4u) ? 8u : 0u);
+    uint r_slot = ((lane & 3u) << 1) | ((sub0 >> 1) & 1u); // unique 0..7 per column c
 
-    for (uint tk = 0u; tk < it; ++tk) {
-        // Cooperatively load sc for up to 8 rows x 16 cols (128 floats = 1 per thread!)
-        uint lm = tid >> 4;
-        uint lr = tid & 15u;
-        if (lm < m_cnt) {
-            sc_cache[lm][lr] = sc[(m0 + lm) * p.in_dim + tk * 16u + lr];
-        } else {
-            sc_cache[lm][lr] = 0.0f;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
 
-        // Process the 8 output tiles in this 128-wide block.
-        // All 128 threads cooperatively unpack & decode 1 tile, then the 16 threads owning that tile accumulate.
-        for (uint tn_rel = 0u; tn_rel < 8u; ++tn_rel) {
-            uint tn = tn_base + tn_rel;
-            device const ushort* words = trellis + ((tk * ot + tn) * p.n);
-            ushort cw0, cw1;
-            unpack_pair(words, p.n, tid, cw0, cw1);
-            float w0 = half_sum_scaled((uint(cw0 & 0x7FFFu) * p.mult) & p.mask);
-            float w1 = half_sum_scaled((uint(cw1 & 0x7FFFu) * p.mult) & p.mask);
-            tile[tc_perm(tid * 2u)] = w0;
-            tile[tc_perm(tid * 2u + 1u)] = w1;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+    device const float* sc_m = sc + m * p.in_dim;
 
-            if (my_tn_rel == tn_rel) {
-                for (uint r = 0u; r < 16u; ++r) {
-                    float tv = tile[r * 16u + my_c];
-                    for (uint bm = 0u; bm < m_cnt; ++bm) {
-                        acc[bm] = fma(sc_cache[bm][r], tv, acc[bm]);
-                    }
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
+    for (uint tk = tk0; tk < tk1; ++tk) {
+        float s0 = sc_m[tk * 16u + r0];
+        float s1 = sc_m[tk * 16u + r0 + 1u];
+        uint base_tile = (tk * ot + tn_base) * p.n;
+        ushort cw0, cw1;
+        float w0, w1;
+
+        unpack_pair(trellis + base_tile + 0u * p.n, p.n, tid, cw0, cw1);
+        w0 = half_sum_scaled((uint(cw0 & 0x7FFFu) * p.mult) & p.mask);
+        w1 = half_sum_scaled((uint(cw1 & 0x7FFFu) * p.mult) & p.mask);
+        acc0 = fma(s0, w0, fma(s1, w1, acc0));
+
+        unpack_pair(trellis + base_tile + 1u * p.n, p.n, tid, cw0, cw1);
+        w0 = half_sum_scaled((uint(cw0 & 0x7FFFu) * p.mult) & p.mask);
+        w1 = half_sum_scaled((uint(cw1 & 0x7FFFu) * p.mult) & p.mask);
+        acc1 = fma(s0, w0, fma(s1, w1, acc1));
+
+        unpack_pair(trellis + base_tile + 2u * p.n, p.n, tid, cw0, cw1);
+        w0 = half_sum_scaled((uint(cw0 & 0x7FFFu) * p.mult) & p.mask);
+        w1 = half_sum_scaled((uint(cw1 & 0x7FFFu) * p.mult) & p.mask);
+        acc2 = fma(s0, w0, fma(s1, w1, acc2));
+
+        unpack_pair(trellis + base_tile + 3u * p.n, p.n, tid, cw0, cw1);
+        w0 = half_sum_scaled((uint(cw0 & 0x7FFFu) * p.mult) & p.mask);
+        w1 = half_sum_scaled((uint(cw1 & 0x7FFFu) * p.mult) & p.mask);
+        acc3 = fma(s0, w0, fma(s1, w1, acc3));
+
+        unpack_pair(trellis + base_tile + 4u * p.n, p.n, tid, cw0, cw1);
+        w0 = half_sum_scaled((uint(cw0 & 0x7FFFu) * p.mult) & p.mask);
+        w1 = half_sum_scaled((uint(cw1 & 0x7FFFu) * p.mult) & p.mask);
+        acc4 = fma(s0, w0, fma(s1, w1, acc4));
+
+        unpack_pair(trellis + base_tile + 5u * p.n, p.n, tid, cw0, cw1);
+        w0 = half_sum_scaled((uint(cw0 & 0x7FFFu) * p.mult) & p.mask);
+        w1 = half_sum_scaled((uint(cw1 & 0x7FFFu) * p.mult) & p.mask);
+        acc5 = fma(s0, w0, fma(s1, w1, acc5));
+
+        unpack_pair(trellis + base_tile + 6u * p.n, p.n, tid, cw0, cw1);
+        w0 = half_sum_scaled((uint(cw0 & 0x7FFFu) * p.mult) & p.mask);
+        w1 = half_sum_scaled((uint(cw1 & 0x7FFFu) * p.mult) & p.mask);
+        acc6 = fma(s0, w0, fma(s1, w1, acc6));
+
+        unpack_pair(trellis + base_tile + 7u * p.n, p.n, tid, cw0, cw1);
+        w0 = half_sum_scaled((uint(cw0 & 0x7FFFu) * p.mult) & p.mask);
+        w1 = half_sum_scaled((uint(cw1 & 0x7FFFu) * p.mult) & p.mask);
+        acc7 = fma(s0, w0, fma(s1, w1, acc7));
     }
 
-    // Output post-rotation H128 + svh scale for each row in the batch
-    float sv = float(svh[ob * 128u + tid]);
-    threadgroup float y_blk[128];
-    for (uint bm = 0u; bm < m_cnt; ++bm) {
-        y_blk[tid] = acc[bm];
+    // Single reduction barrier for all 8 tiles (4 KB threadgroup memory)
+    threadgroup float red[8][128];
+    uint slot = c * 8u + r_slot;
+    red[0][slot] = acc0;
+    red[1][slot] = acc1;
+    red[2][slot] = acc2;
+    red[3][slot] = acc3;
+    red[4][slot] = acc4;
+    red[5][slot] = acc5;
+    red[6][slot] = acc6;
+    red[7][slot] = acc7;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint my_tn = tid >> 4;
+    uint my_c = tid & 15u;
+    float sum = 0.0f;
+    for (uint k = 0u; k < 8u; ++k) {
+        sum += red[my_tn][my_c * 8u + k];
+    }
+
+    if (p.ksplit == 1u) {
+        threadgroup float y_blk[128];
+        y_blk[tid] = sum;
         hadamard128_tg(y_blk, tid);
-        y[(m0 + bm) * p.out_dim + ob * 128u + tid] = y_blk[tid] * sv;
+        out_buf[m * p.out_dim + ob * 128u + tid] = y_blk[tid] * float(svh[ob * 128u + tid]);
+    } else {
+        out_buf[(m * p.ksplit + ks) * p.out_dim + ob * 128u + tid] = sum;
     }
 }
 
 // ============================================================================
-// 3. STQ pair1-w16-v1 Streaming MatMul (for Switch-MoE Experts)
-//    Grid: (out_dim / 128, (M + 7) / 8, 1), Threadgroup: (128, 1, 1)
+// 3. Zero-Barrier Register-Only K-Split STQ pair1-w16-v1 MatMul (Switch-MoE)
+//    Grid: (out_dim / 128, ksplit, M), Threadgroup: (128, 1, 1)
 // ============================================================================
 struct StqPair1Params {
     uint in_dim;
@@ -188,81 +223,135 @@ struct StqPair1Params {
     uint rot;
     uint mask0;
     uint mask1;
+    uint ksplit;
 };
 
 kernel void stq_pair1_matmul(
     device const float* sc [[buffer(0)]],
     device const ushort* trellis [[buffer(1)]],
     device const half* svh [[buffer(2)]],
-    device float* y [[buffer(3)]],
+    device float* out_buf [[buffer(3)]],
     constant StqPair1Params& p [[buffer(4)]],
     uint tid [[thread_index_in_threadgroup]],
     uint3 tgid [[threadgroup_position_in_grid]]
 ) {
     uint ob = tgid.x;
-    uint m0 = tgid.y * 8u;
-    uint m_cnt = min(8u, p.M - m0);
-    if (m0 >= p.M) return;
+    uint ks = tgid.y;
+    uint m = tgid.z;
+    if (m >= p.M) return;
 
     uint it = p.in_dim >> 4;
     uint ot = p.out_dim >> 4;
     uint tn_base = ob * 8u;
 
-    threadgroup float tile[256];
-    threadgroup float sc_cache[8][16];
+    uint tk_per = (it + p.ksplit - 1u) / p.ksplit;
+    uint tk0 = ks * tk_per;
+    uint tk1 = min(it, tk0 + tk_per);
 
-    uint my_tn_rel = tid >> 4;
-    uint my_c = tid & 15u;
-    float acc[8];
-    for (uint bm = 0u; bm < 8u; ++bm) acc[bm] = 0.0f;
+    uint lane = tid >> 2;
+    uint sub0 = (tid & 3u) << 1;
+    uint row0 = (lane & 3u) << 1;
+    uint col0 = lane >> 2;
+    uint r0 = row0 + ((sub0 & 2u) ? 8u : 0u);
+    uint c = col0 + ((sub0 & 4u) ? 8u : 0u);
+    uint r_slot = ((lane & 3u) << 1) | ((sub0 >> 1) & 1u);
 
-    for (uint tk = 0u; tk < it; ++tk) {
-        uint lm = tid >> 4;
-        uint lr = tid & 15u;
-        if (lm < m_cnt) {
-            sc_cache[lm][lr] = sc[(m0 + lm) * p.in_dim + tk * 16u + lr];
-        } else {
-            sc_cache[lm][lr] = 0.0f;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
 
-        for (uint tn_rel = 0u; tn_rel < 8u; ++tn_rel) {
-            uint tn = tn_base + tn_rel;
-            device const ushort* words = trellis + ((tk * ot + tn) * p.n);
-            ushort cw0, cw1;
-            unpack_pair(words, p.n, tid, cw0, cw1);
-            uint prod = uint(cw1) * p.mult;
-            uint rot_prod = (prod << p.rot) | (prod >> (32u - p.rot));
-            float w0 = half_sum_scaled(prod & p.mask0);
-            float w1 = half_sum_scaled(rot_prod & p.mask1);
-            tile[tc_perm(tid * 2u)] = w0;
-            tile[tc_perm(tid * 2u + 1u)] = w1;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+    device const float* sc_m = sc + m * p.in_dim;
 
-            if (my_tn_rel == tn_rel) {
-                for (uint r = 0u; r < 16u; ++r) {
-                    float tv = tile[r * 16u + my_c];
-                    for (uint bm = 0u; bm < m_cnt; ++bm) {
-                        acc[bm] = fma(sc_cache[bm][r], tv, acc[bm]);
-                    }
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
+    for (uint tk = tk0; tk < tk1; ++tk) {
+        float s0 = sc_m[tk * 16u + r0];
+        float s1 = sc_m[tk * 16u + r0 + 1u];
+        uint base_tile = (tk * ot + tn_base) * p.n;
+        ushort cw0, cw1;
+        uint prod, rot_prod;
+        float w0, w1;
+
+        #define PAIR1_TILE(IDX, ACC) \
+            unpack_pair(trellis + base_tile + (IDX) * p.n, p.n, tid, cw0, cw1); \
+            prod = uint(cw1) * p.mult; \
+            rot_prod = (prod << p.rot) | (prod >> (32u - p.rot)); \
+            w0 = half_sum_scaled(prod & p.mask0); \
+            w1 = half_sum_scaled(rot_prod & p.mask1); \
+            ACC = fma(s0, w0, fma(s1, w1, ACC));
+
+        PAIR1_TILE(0u, acc0)
+        PAIR1_TILE(1u, acc1)
+        PAIR1_TILE(2u, acc2)
+        PAIR1_TILE(3u, acc3)
+        PAIR1_TILE(4u, acc4)
+        PAIR1_TILE(5u, acc5)
+        PAIR1_TILE(6u, acc6)
+        PAIR1_TILE(7u, acc7)
+        #undef PAIR1_TILE
     }
 
-    float sv = float(svh[ob * 128u + tid]);
-    threadgroup float y_blk[128];
-    for (uint bm = 0u; bm < m_cnt; ++bm) {
-        y_blk[tid] = acc[bm];
+    threadgroup float red[8][128];
+    uint slot = c * 8u + r_slot;
+    red[0][slot] = acc0;
+    red[1][slot] = acc1;
+    red[2][slot] = acc2;
+    red[3][slot] = acc3;
+    red[4][slot] = acc4;
+    red[5][slot] = acc5;
+    red[6][slot] = acc6;
+    red[7][slot] = acc7;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint my_tn = tid >> 4;
+    uint my_c = tid & 15u;
+    float sum = 0.0f;
+    for (uint k = 0u; k < 8u; ++k) {
+        sum += red[my_tn][my_c * 8u + k];
+    }
+
+    if (p.ksplit == 1u) {
+        threadgroup float y_blk[128];
+        y_blk[tid] = sum;
         hadamard128_tg(y_blk, tid);
-        y[(m0 + bm) * p.out_dim + ob * 128u + tid] = y_blk[tid] * sv;
+        out_buf[m * p.out_dim + ob * 128u + tid] = y_blk[tid] * float(svh[ob * 128u + tid]);
+    } else {
+        out_buf[(m * p.ksplit + ks) * p.out_dim + ob * 128u + tid] = sum;
     }
 }
 
 // ============================================================================
+// 3b. K-Split Finish: sum `ksplit` partials -> H128 -> multiply by svh
+//     Grid: (out_dim / 128, M, 1), Threadgroup: (128, 1, 1)
+// ============================================================================
+struct KSplitFinishParams {
+    uint out_dim;
+    uint ksplit;
+    uint M;
+};
+
+kernel void stq_finish_ksplit(
+    device const float* partials [[buffer(0)]],
+    device const half* svh [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant KSplitFinishParams& p [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    uint ob = tgid.x;
+    uint m = tgid.y;
+    if (m >= p.M) return;
+
+    uint col = ob * 128u + tid;
+    float sum = 0.0f;
+    for (uint ks = 0u; ks < p.ksplit; ++ks) {
+        sum += partials[(m * p.ksplit + ks) * p.out_dim + col];
+    }
+    threadgroup float y_blk[128];
+    y_blk[tid] = sum;
+    hadamard128_tg(y_blk, tid);
+    y[m * p.out_dim + col] = y_blk[tid] * float(svh[col]);
+}
+
+// ============================================================================
 // 4. MLX 8-bit Affine MatMul (group_size = 64, BF16 scales/biases)
-//    y[m, r] = sum_k x[m, k] * W[r, k]
 //    Grid: (out_dim, M, 1), Threadgroup: (32, 1, 1)
 // ============================================================================
 struct MlxAffineParams {
@@ -356,8 +445,7 @@ kernel void bf16_matmul_tn(
 }
 
 // ============================================================================
-// 6. Elementwise SwiGLU: out[i] = silu(gate[i]) * up[i]
-//    Grid: ((N + 255) / 256, 1, 1), Threadgroup: (256, 1, 1)
+// 6. Elementwise SwiGLU & In-Place SiLU
 // ============================================================================
 kernel void swiglu_f32(
     device const float* gate [[buffer(0)]],
@@ -372,6 +460,16 @@ kernel void swiglu_f32(
     out[gid] = sg * up[gid];
 }
 
+kernel void silu_inplace_f32(
+    device float* x [[buffer(0)]],
+    constant uint& N [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= N) return;
+    float v = x[gid];
+    x[gid] = v / (1.0f + exp(-v));
+}
+
 // ============================================================================
 // 7. Gated-DeltaNet Single-Token Recurrence (32 V-heads in parallel on GPU!)
 //    Grid: (32, 1, 1), Threadgroup: (128, 1, 1)
@@ -381,23 +479,23 @@ struct GdnParams {
 };
 
 kernel void gdn_recurrence_step(
-    device const float* qkv_raw [[buffer(0)]],   // [8192]
-    device const float* z [[buffer(1)]],         // [4096]
-    device const float* a_in [[buffer(2)]],      // [32]
-    device const float* b_in [[buffer(3)]],      // [32]
-    device const ushort* conv_w [[buffer(4)]],   // [8192, 4] BF16
-    device const ushort* a_log [[buffer(5)]],    // [32] BF16
-    device const ushort* dt_bias [[buffer(6)]],  // [32] BF16
-    device const ushort* norm_w [[buffer(7)]],   // [128] BF16
-    device float* conv_buf [[buffer(8)]],        // [4, 8192] ring (0..3)
-    device float* state_s [[buffer(9)]],         // [32, 128, 128]
-    device float* y_out [[buffer(10)]],          // [4096]
+    device const float* qkv_raw [[buffer(0)]],
+    device const float* z [[buffer(1)]],
+    device const float* a_in [[buffer(2)]],
+    device const float* b_in [[buffer(3)]],
+    device const ushort* conv_w [[buffer(4)]],
+    device const ushort* a_log [[buffer(5)]],
+    device const ushort* dt_bias [[buffer(6)]],
+    device const ushort* norm_w [[buffer(7)]],
+    device float* conv_buf [[buffer(8)]],
+    device float* state_s [[buffer(9)]],
+    device float* y_out [[buffer(10)]],
     constant GdnParams& p [[buffer(11)]],
-    uint tid [[thread_index_in_threadgroup]],    // 0..127 (dv row / dim d)
-    uint3 tgid [[threadgroup_position_in_grid]]  // tgid.x = vh (0..31)
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
 ) {
     uint vh = tgid.x;
-    uint kh = vh >> 1; // 32 V-heads, 16 K-heads
+    uint kh = vh >> 1;
     uint d = tid;
 
     threadgroup float q_sh[128];
@@ -406,7 +504,6 @@ kernel void gdn_recurrence_step(
     threadgroup float y_sh[128];
     threadgroup float reduce_buf[128];
 
-    // 1. Conv1d + SiLU for Q(kh), K(kh), V(vh)
     uint q_ch = kh * 128u + d;
     uint k_ch = 2048u + kh * 128u + d;
     uint v_ch = 4096u + vh * 128u + d;
@@ -428,14 +525,13 @@ kernel void gdn_recurrence_step(
     float kv = k_acc / (1.0f + exp(-k_acc));
     float vv = v_acc / (1.0f + exp(-v_acc));
 
-    // L2 norm of Q and K
     reduce_buf[d] = qv * qv;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint s = 64u; s > 0u; s >>= 1) {
         if (d < s) reduce_buf[d] += reduce_buf[d + s];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    float q_inv = rsqrt(reduce_buf[0] + p.rms_eps) * 0.08838834764831845f; // * 1/sqrt(128)
+    float q_inv = rsqrt(reduce_buf[0] + p.rms_eps) * 0.08838834764831845f;
     q_sh[d] = qv * q_inv;
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -450,13 +546,11 @@ kernel void gdn_recurrence_step(
     v_sh[d] = vv;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Decay & beta for this V-head
     float apd = a_in[vh] + bf16_to_f32(dt_bias[vh]);
     float sp = log(1.0f + exp(apd));
     float decay = exp(-exp(bf16_to_f32(a_log[vh])) * sp);
     float beta = 1.0f / (1.0f + exp(-b_in[vh]));
 
-    // State update for row d of S[vh, 128, 128]
     device float* s_row = state_s + (vh * 128u + d) * 128u;
     float sk = 0.0f;
     for (uint c = 0u; c < 128u; ++c) {
@@ -472,7 +566,6 @@ kernel void gdn_recurrence_step(
         yv = fma(sv, q_sh[c], yv);
     }
 
-    // Per-head RMSNorm + sigmoid(z) gate
     y_sh[d] = yv;
     reduce_buf[d] = yv * yv;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -496,3 +589,323 @@ kernel void gdn_shift_conv(
     conv_buf[1u * 8192u + gid] = conv_buf[2u * 8192u + gid];
     conv_buf[2u * 8192u + gid] = qkv_raw[gid];
 }
+
+// ============================================================================
+// 8. Fused Hyper-Connection Kernels (100% GPU-resident stream4!)
+// ============================================================================
+kernel void hc_group_norm_f32(
+    device const float* stream4 [[buffer(0)]],   // [4 * 2048]
+    device const ushort* norm_w [[buffer(1)]],   // [4 * 2048] BF16
+    device float* normed [[buffer(2)]],          // [4 * 2048]
+    constant float& eps [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]],    // 0..255
+    uint3 tgid [[threadgroup_position_in_grid]]  // tgid.x = stream s (0..3)
+) {
+    uint s = tgid.x;
+    uint off = s * 2048u;
+    float sumsq = 0.0f;
+    for (uint j = tid; j < 2048u; j += 256u) {
+        float v = stream4[off + j];
+        sumsq = fma(v, v, sumsq);
+    }
+    threadgroup float red[256];
+    red[tid] = sumsq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint k = 128u; k > 0u; k >>= 1) {
+        if (tid < k) red[tid] += red[tid + k];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inv = rsqrt(red[0] / 2048.0f + eps);
+    for (uint j = tid; j < 2048u; j += 256u) {
+        normed[off + j] = stream4[off + j] * inv * bf16_to_f32(norm_w[off + j]);
+    }
+}
+
+kernel void hc_mix_and_inj_f32(
+    device const float* normed [[buffer(0)]],    // [4 * 2048]
+    device const float* up [[buffer(1)]],        // [4 * 2048]
+    device const float* inj_raw [[buffer(2)]],   // [4]
+    device float* mixed [[buffer(3)]],           // [2048]
+    device float* inj_out [[buffer(4)]],         // [4]
+    constant uint& with_inj [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]         // 0..2047
+) {
+    if (gid < 2048u) {
+        float acc = 0.0f;
+        for (uint s = 0u; s < 4u; ++s) {
+            uint idx = s * 2048u + gid;
+            float sig = 1.0f / (1.0f + exp(-up[idx]));
+            acc = fma(sig, normed[idx], acc);
+        }
+        mixed[gid] = acc * 0.25f;
+    }
+    if (with_inj != 0u && gid < 4u) {
+        inj_out[gid] = 2.0f / (1.0f + exp(-inj_raw[gid]));
+    }
+}
+
+kernel void hc_write_f32(
+    device float* stream4 [[buffer(0)]],         // [4 * 2048]
+    device const float* block_out [[buffer(1)]], // [2048]
+    device const float* inj [[buffer(2)]],       // [4]
+    uint gid [[thread_position_in_grid]]         // 0..2047
+) {
+    if (gid >= 2048u) return;
+    float v = block_out[gid];
+    stream4[0u * 2048u + gid] = fma(v, inj[0], stream4[0u * 2048u + gid]);
+    stream4[1u * 2048u + gid] = fma(v, inj[1], stream4[1u * 2048u + gid]);
+    stream4[2u * 2048u + gid] = fma(v, inj[2], stream4[2u * 2048u + gid]);
+    stream4[3u * 2048u + gid] = fma(v, inj[3], stream4[3u * 2048u + gid]);
+}
+
+// ============================================================================
+// 9. GPU Router Softmax Top-8 + Indirect Parallel 8-Expert Switch-MoE!
+//    Eliminates ALL CPU router syncs and runs all 8 experts truly in parallel!
+// ============================================================================
+kernel void router_topk8_softmax(
+    device const float* logits [[buffer(0)]],    // [256]
+    device uint* top_ids [[buffer(1)]],          // [8]
+    device float* top_weights [[buffer(2)]],     // [8]
+    uint tid [[thread_index_in_threadgroup]]     // 0..255
+) {
+    threadgroup float vals[256];
+    vals[tid] = logits[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float max_v = vals[0];
+        for (uint i = 1u; i < 256u; ++i) max_v = max(max_v, vals[i]);
+        float sum_e = 0.0f;
+        for (uint i = 0u; i < 256u; ++i) {
+            vals[i] = exp(vals[i] - max_v);
+            sum_e += vals[i];
+        }
+        float inv_s = 1.0f / sum_e;
+        for (uint i = 0u; i < 256u; ++i) vals[i] *= inv_s;
+
+        float top_sum = 0.0f;
+        for (uint k = 0u; k < 8u; ++k) {
+            uint best_i = 0u;
+            float best_v = -1.0f;
+            for (uint i = 0u; i < 256u; ++i) {
+                if (vals[i] > best_v) {
+                    best_v = vals[i];
+                    best_i = i;
+                }
+            }
+            top_ids[k] = best_i;
+            top_weights[k] = best_v;
+            top_sum += best_v;
+            vals[best_i] = -2.0f;
+        }
+        float inv_top = 1.0f / max(top_sum, 1e-9f);
+        for (uint k = 0u; k < 8u; ++k) top_weights[k] *= inv_top;
+    }
+}
+
+struct ExpertMeta {
+    ulong gate_tr_off;
+    ulong gate_suh_off;
+    ulong gate_svh_off;
+    uint gate_n;
+    uint gate_mult;
+    uint gate_rot;
+    uint gate_mask0;
+    uint gate_mask1;
+
+    ulong up_tr_off;
+    ulong up_suh_off;
+    ulong up_svh_off;
+    uint up_n;
+    uint up_mult;
+    uint up_rot;
+    uint up_mask0;
+    uint up_mask1;
+
+    ulong down_tr_off;
+    ulong down_suh_off;
+    ulong down_svh_off;
+    uint down_n;
+    uint down_mult;
+    uint down_rot;
+    uint down_mask0;
+    uint down_mask1;
+};
+
+struct MoeProjParams {
+    uint in_dim;
+    uint out_dim;
+    uint proj_kind; // 0 = gate, 1 = up, 2 = down
+    uint ksplit;
+};
+
+// Pre-rotation for all 8 active experts in parallel: Grid (in_dim / 128, 8, 1), TG (128, 1, 1)
+kernel void moe8_prerot(
+    device const float* x_in [[buffer(0)]],       // [in_dim] if proj<2 else [8, in_dim]
+    device const uchar* exp_raw [[buffer(1)]],    // layer-{l}.safetensors buffer
+    device const ExpertMeta* table [[buffer(2)]], // [256]
+    device const uint* top_ids [[buffer(3)]],     // [8]
+    device float* exp_sc [[buffer(4)]],           // [8, in_dim]
+    constant MoeProjParams& p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    uint blk = tgid.x;
+    uint slot = tgid.y;
+    uint eid = top_ids[slot];
+    ExpertMeta em = table[eid];
+    ulong suh_off = (p.proj_kind == 0u) ? em.gate_suh_off : ((p.proj_kind == 1u) ? em.up_suh_off : em.down_suh_off);
+    device const half* suh = (device const half*)(exp_raw + suh_off);
+    device const float* x_ptr = (p.proj_kind < 2u) ? x_in : (x_in + slot * p.in_dim);
+
+    uint idx = blk * 128u + tid;
+    threadgroup float s[128];
+    s[tid] = x_ptr[idx] * float(suh[idx]);
+    hadamard128_tg(s, tid);
+    exp_sc[slot * p.in_dim + idx] = s[tid];
+}
+
+// Parallel 8-expert Pair1-W16 STQ matmul: Grid (out_dim / 128, ksplit, 8), TG (128, 1, 1)
+kernel void moe8_pair1_matmul(
+    device const float* exp_sc [[buffer(0)]],     // [8, in_dim]
+    device const uchar* exp_raw [[buffer(1)]],    // layer-{l}.safetensors buffer
+    device const ExpertMeta* table [[buffer(2)]], // [256]
+    device const uint* top_ids [[buffer(3)]],     // [8]
+    device float* partials [[buffer(4)]],         // [8, ksplit, out_dim]
+    constant MoeProjParams& p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    uint ob = tgid.x;
+    uint ks = tgid.y;
+    uint slot = tgid.z;
+    uint eid = top_ids[slot];
+    ExpertMeta em = table[eid];
+
+    ulong tr_off = (p.proj_kind == 0u) ? em.gate_tr_off : ((p.proj_kind == 1u) ? em.up_tr_off : em.down_tr_off);
+    uint n = (p.proj_kind == 0u) ? em.gate_n : ((p.proj_kind == 1u) ? em.up_n : em.down_n);
+    uint mult = (p.proj_kind == 0u) ? em.gate_mult : ((p.proj_kind == 1u) ? em.up_mult : em.down_mult);
+    uint rot = (p.proj_kind == 0u) ? em.gate_rot : ((p.proj_kind == 1u) ? em.up_rot : em.down_rot);
+    uint mask0 = (p.proj_kind == 0u) ? em.gate_mask0 : ((p.proj_kind == 1u) ? em.up_mask0 : em.down_mask0);
+    uint mask1 = (p.proj_kind == 0u) ? em.gate_mask1 : ((p.proj_kind == 1u) ? em.up_mask1 : em.down_mask1);
+
+    device const ushort* trellis = (device const ushort*)(exp_raw + tr_off);
+    device const float* sc_m = exp_sc + slot * p.in_dim;
+
+    uint it = p.in_dim >> 4;
+    uint ot = p.out_dim >> 4;
+    uint tn_base = ob * 8u;
+    uint tk_per = (it + p.ksplit - 1u) / p.ksplit;
+    uint tk0 = ks * tk_per;
+    uint tk1 = min(it, tk0 + tk_per);
+
+    uint lane = tid >> 2;
+    uint sub0 = (tid & 3u) << 1;
+    uint row0 = (lane & 3u) << 1;
+    uint col0 = lane >> 2;
+    uint r0 = row0 + ((sub0 & 2u) ? 8u : 0u);
+    uint c = col0 + ((sub0 & 4u) ? 8u : 0u);
+    uint r_slot = ((lane & 3u) << 1) | ((sub0 >> 1) & 1u);
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+
+    for (uint tk = tk0; tk < tk1; ++tk) {
+        float s0 = sc_m[tk * 16u + r0];
+        float s1 = sc_m[tk * 16u + r0 + 1u];
+        uint base_tile = (tk * ot + tn_base) * n;
+        ushort cw0, cw1;
+        uint prod, rot_prod;
+        float w0, w1;
+
+        #define MOE_TILE(IDX, ACC) \
+            unpack_pair(trellis + base_tile + (IDX) * n, n, tid, cw0, cw1); \
+            prod = uint(cw1) * mult; \
+            rot_prod = (prod << rot) | (prod >> (32u - rot)); \
+            w0 = half_sum_scaled(prod & mask0); \
+            w1 = half_sum_scaled(rot_prod & mask1); \
+            ACC = fma(s0, w0, fma(s1, w1, ACC));
+
+        MOE_TILE(0u, acc0)
+        MOE_TILE(1u, acc1)
+        MOE_TILE(2u, acc2)
+        MOE_TILE(3u, acc3)
+        MOE_TILE(4u, acc4)
+        MOE_TILE(5u, acc5)
+        MOE_TILE(6u, acc6)
+        MOE_TILE(7u, acc7)
+        #undef MOE_TILE
+    }
+
+    threadgroup float red[8][128];
+    uint slot_idx = c * 8u + r_slot;
+    red[0][slot_idx] = acc0;
+    red[1][slot_idx] = acc1;
+    red[2][slot_idx] = acc2;
+    red[3][slot_idx] = acc3;
+    red[4][slot_idx] = acc4;
+    red[5][slot_idx] = acc5;
+    red[6][slot_idx] = acc6;
+    red[7][slot_idx] = acc7;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint my_tn = tid >> 4;
+    uint my_c = tid & 15u;
+    float sum = 0.0f;
+    for (uint k = 0u; k < 8u; ++k) sum += red[my_tn][my_c * 8u + k];
+
+    partials[(slot * p.ksplit + ks) * p.out_dim + ob * 128u + tid] = sum;
+}
+
+// Parallel 8-expert finish: Grid (out_dim / 128, 8, 1), TG (128, 1, 1)
+kernel void moe8_finish_ksplit(
+    device const float* partials [[buffer(0)]],   // [8, ksplit, out_dim]
+    device const uchar* exp_raw [[buffer(1)]],    // layer-{l}.safetensors buffer
+    device const ExpertMeta* table [[buffer(2)]], // [256]
+    device const uint* top_ids [[buffer(3)]],     // [8]
+    device float* y_out [[buffer(4)]],            // [8, out_dim]
+    constant MoeProjParams& p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    uint ob = tgid.x;
+    uint slot = tgid.y;
+    uint eid = top_ids[slot];
+    ExpertMeta em = table[eid];
+    ulong svh_off = (p.proj_kind == 0u) ? em.gate_svh_off : ((p.proj_kind == 1u) ? em.up_svh_off : em.down_svh_off);
+    device const half* svh = (device const half*)(exp_raw + svh_off);
+
+    uint col = ob * 128u + tid;
+    float sum = 0.0f;
+    for (uint ks = 0u; ks < p.ksplit; ++ks) {
+        sum += partials[(slot * p.ksplit + ks) * p.out_dim + col];
+    }
+    threadgroup float y_blk[128];
+    y_blk[tid] = sum;
+    hadamard128_tg(y_blk, tid);
+    y_out[slot * p.out_dim + col] = y_blk[tid] * float(svh[col]);
+}
+
+// Weighted accumulation of shared expert + 8 routed experts + hc_write directly into stream4!
+// Grid: (2048 / 256, 1, 1), TG: (256, 1, 1)
+kernel void moe8_accum_and_hc_write(
+    device float* stream4 [[buffer(0)]],          // [4 * 2048]
+    device const float* sh_out [[buffer(1)]],     // [2048]
+    device const float* sh_gate_1 [[buffer(2)]],  // [1]
+    device const float* exp_out [[buffer(3)]],    // [8 * 2048]
+    device const float* top_weights [[buffer(4)]],// [8]
+    device const float* inj [[buffer(5)]],        // [4]
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= 2048u) return;
+    float sg = 1.0f / (1.0f + exp(-sh_gate_1[0]));
+    float acc = sg * sh_out[gid];
+    for (uint s = 0u; s < 8u; ++s) {
+        acc = fma(top_weights[s], exp_out[s * 2048u + gid], acc);
+    }
+    stream4[0u * 2048u + gid] = fma(acc, inj[0], stream4[0u * 2048u + gid]);
+    stream4[1u * 2048u + gid] = fma(acc, inj[1], stream4[1u * 2048u + gid]);
+    stream4[2u * 2048u + gid] = fma(acc, inj[2], stream4[2u * 2048u + gid]);
+    stream4[3u * 2048u + gid] = fma(acc, inj[3], stream4[3u * 2048u + gid]);
+}
+
