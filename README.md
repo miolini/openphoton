@@ -54,21 +54,24 @@ OpenPhoton implements and benchmarks multiple conversion strategies to convert s
 # Run full workspace test suite (autograd grad checks, strict causality, RecGen exactness, H1-H4 conversion)
 cargo test --workspace
 
+# Install CLI
+cargo install --path crates/openphoton-cli
+
 # Run the end-to-end MVP demo (train PHOTON -> convert Baseline -> verify RecGen -> benchmark)
-cargo run --release --bin openphoton -- demo
+openphoton demo
 
 # Individual CLI commands
-cargo run --release --bin openphoton -- train --steps 120 --out photon.opht
-cargo run --release --bin openphoton -- generate --checkpoint photon.opht --prompt "OpenPhoton is a " --max-tokens 32 --mode recgen
-cargo run --release --bin openphoton -- convert --strategy h1-multi --out converted.opht
-cargo run --release --bin openphoton -- generate --checkpoint converted.opht --prompt "OpenPhoton is a " --max-tokens 32 --mode recgen
-cargo run --release --bin openphoton -- verify-recgen
-cargo run --release --bin openphoton -- bench --prompt 512 --gen 128
+openphoton train --steps 120 --out photon.opht
+openphoton generate --checkpoint photon.opht --prompt "OpenPhoton is a " --max-tokens 32 --mode recgen
+openphoton convert --strategy h1-multi --out converted.opht
+openphoton generate --checkpoint converted.opht --prompt "OpenPhoton is a " --max-tokens 32 --mode recgen
+openphoton verify-recgen
+openphoton bench --prompt 512 --gen 128
 
 # OpenAI-compatible inference server & prime-agent coupling
-cargo run --release --bin openphoton -- serve --port 8090 --chunk-sizes 4,4 --max-context 2048
-cargo run --release --bin openphoton -- prime-config --port 8090 --out prime-agent-models.json
-cargo run --release --bin openphoton -- agent-bench --concurrency 4 --prompt 1024 --gen 64 --chunk-sizes 4,4
+openphoton serve --port 8090 --chunk-sizes 4,4 --max-context 2048
+openphoton prime-config --port 8090 --out prime-agent-models.json
+openphoton agent-bench --concurrency 4 --prompt 1024 --gen 64 --chunk-sizes 4,4
 ```
 
 ### Live `prime-agent` + OpenPhoton Server Results (`prompt=2048`, `gen=128`, 4L Baseline vs. 4L PHOTON $L=2, C=[4,4]$)
