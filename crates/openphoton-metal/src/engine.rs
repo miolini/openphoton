@@ -350,8 +350,8 @@ impl MetalPhotonEngine {
         let t0 = Instant::now();
 
         // Prefill
-        let mut next_tok = self.forward_step(&prompt_ids, 0, &mut caches, mode)?;
         let mut generated: Vec<u32> = Vec::with_capacity(max_new_tokens);
+        let mut next_tok = self.forward_step(&prompt_ids, 0, &mut caches, mode, &generated)?;
 
         for pos in (prompt_len..).take(max_new_tokens) {
             if next_tok == self.cfg.eos_token_id || Some(next_tok) == self.im_end_id {
@@ -361,7 +361,7 @@ impl MetalPhotonEngine {
             if generated.len() >= max_new_tokens {
                 break;
             }
-            next_tok = self.forward_step(&[next_tok], pos, &mut caches, mode)?;
+            next_tok = self.forward_step(&[next_tok], pos, &mut caches, mode, &generated)?;
         }
 
         let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -393,6 +393,7 @@ impl MetalPhotonEngine {
         pos_offset: usize,
         caches: &mut [MetalLayerCache],
         mode: ExecutionMode,
+        recent_tokens: &[u32],
     ) -> Result<u32> {
         let seq_len = token_ids.len();
         let ids_t = Tensor::from_slice(token_ids, (seq_len,), &self.device)?;
@@ -405,8 +406,32 @@ impl MetalPhotonEngine {
         let x = self.norm.forward(&x)?;
         let last = x.i((0, seq_len - 1, ..))?.unsqueeze(0)?; // [1, D]
         let logits = last.matmul(&self.lm_head_weight.t()?)?.squeeze(0)?; // [V]
-        let next_tok = logits.argmax(0)?.to_scalar::<u32>()?;
-        Ok(next_tok)
+        if recent_tokens.is_empty() {
+            logits.argmax(0)?.to_scalar::<u32>()
+        } else {
+            // Apply mild repetition penalty (1.15) over the last 64 generated tokens
+            let mut vals: Vec<f32> = logits.to_vec1()?;
+            let start = recent_tokens.len().saturating_sub(64);
+            for &tok in &recent_tokens[start..] {
+                let idx = tok as usize;
+                if idx < vals.len() {
+                    if vals[idx] > 0.0 {
+                        vals[idx] /= 1.15;
+                    } else {
+                        vals[idx] *= 1.15;
+                    }
+                }
+            }
+            let mut best_i = 0u32;
+            let mut best_v = f32::NEG_INFINITY;
+            for (i, &v) in vals.iter().enumerate() {
+                if v > best_v {
+                    best_v = v;
+                    best_i = i as u32;
+                }
+            }
+            Ok(best_i)
+        }
     }
 
     fn forward_layer(
