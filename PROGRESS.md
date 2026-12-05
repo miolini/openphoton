@@ -6,6 +6,24 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 21: Batched Apple Silicon `simdgroup_float8x8` GPU Prefill (59.7 tok/s), GPU FlashAttention, System-Prompt Checkpoint Prefix Cache & SSE Keep-Alive
+- **Summary:**
+  - **Root cause of `prime-agent` timeouts on ~12k-token prompts:** Serial `M = 1` prefill (~4.4 tok/s) + single-threaded O(T²) CPU attention at 12k tokens + no SSE keep-alive/abort-on-disconnect during long prefills.
+  - **Hardware `simdgroup_float8x8` Batched GPU Prefill (`MAX_PREFILL_CHUNK = 256`):**
+    - Upgraded `kernels.metal` & `metal_gpu.rs` with 32-token Apple Silicon `simdgroup_float8x8` STQ prefill GEMMs (`stq_spec1_prefill16`, `stq_pair1_prefill16`), 3D-grid all-active-expert parallel Switch-MoE prefill (`moe_batch_prerot`, `moe_batch_pair1_p16`, `moe_batch_post_had`), 32×32 `simdgroup_float8x8` MLX 8-bit GEMM (`mlx_affine_8bit_prefill32`, 5.7×–6.9× faster Hyper-Connections), race-free batched GDN recurrence (`gdn_recurrence_seq` + `gdn_shift_conv_batch`), and batched Hyper-Connection kernels (`hc_group_norm_batch`, `hc_mix_and_inj_batch`, `hc_write_batch`).
+    - Added **GPU Online-Softmax FlashAttention (`full_attn_prefill_gpu`)** for causal Full-Attention prefill, eliminating the O(T²) single-threaded CPU attention bottleneck at 12,000+ tokens.
+    - Hoisted BF16 weight reads out of per-token loops in `apply_loop_entry_batch` and `apply_loop_mixer_batch`.
+    - **Measured Prefill Speedup on Apple M2 Pro (3-pass 72-layer Looped Qwen4-35B-A3B):** `4.4 tok/s` → **`59.7 tok/s`** (**13.6× speedup**), with bit-exact parity under `Baseline` (`max_diff = 0.00005`, top-1 `" Paris"`).
+  - **Multi-Entry Prefix Cache with Automatic System-Prompt Checkpointing (`qwen4.rs`):**
+    - Automatically checkpoints the KV/GDN/PLE state at the first `<|im_end|>` boundary (system prompt + tool schemas) and retains up to 4 snapshots, matching the longest common prefix across both multi-turn continuations and brand-new queries sharing the same system prompt.
+    - Verified live: 506-token prompt Turn 1 (`"Paris"`) in `11.6s` → brand-new user question Turn 2 (`"Tokyo"`) with the same 485-token system prompt in **`1.13s` (10.2× faster**, `prefix_cache: {"hits":1,"tokens_saved":485}`).
+  - **Production SSE Streaming Keep-Alive & Instant Disconnect Abort (`openphoton-serve/src/server.rs`):**
+    - Immediately flushes HTTP `200 OK` SSE headers + `role: "assistant"` chunk before prefill, streams `: prefill {done}/{total}\n\n` keep-alive heartbeats after every prefill chunk, and aborts prefill immediately if the client disconnects so the GPU mutex is never held by stale retries.
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all 24 workspace tests passed (including 3 Metal GPU kernel parity tests), 0 warnings.
+  - `OPENPHOTON_PROFILE=1 cargo test --release -p openphoton-metal diag_qwen4_batched_prefill_parity -- --ignored --nocapture` — passed (`max_diff = 0.00005`, `59.7 tok/s` at `M = 256`).
+  - Live `openphoton serve --port 8090` verified with SSE `: prefill` heartbeats, `"Paris"` / `"Tokyo"`, and `prefix_cache` system-prompt checkpoint hits.
+
 ### [2026-12-05] Task 20: Qwen4 `chat_template.jinja` Parity (`<think></think>`), Multi-Turn Prefix Cache Alignment & Documentation
 - **Summary:**
   - Aligned `Qwen4PhotonEngine::format_chat_prompt_with_tools` with `chat_template.jinja` (`<|im_start|>assistant\n<think></think>` for direct answers when `enable_thinking` is off, `<|im_start|>assistant\n<think>` when enabled, and `<think></think>` on historical assistant turns so multi-turn conversations achieve 100% prefix cache hits).

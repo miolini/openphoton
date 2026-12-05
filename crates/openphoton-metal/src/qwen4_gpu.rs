@@ -458,3 +458,88 @@ impl GpuScratch {
         })
     }
 }
+
+/// Maximum number of prompt tokens processed in a single batched GPU prefill chunk.
+/// 256 tokens gives 16x dense weight-read reduction and ~8x Switch-MoE expert reuse with ~105 MB scratch.
+pub const MAX_PREFILL_CHUNK: usize = 256;
+
+/// Pre-allocated Metal shared scratch buffers for batched GPU prompt prefill (`M <= MAX_PREFILL_CHUNK`).
+pub struct PrefillScratch {
+    pub stream4: Buffer,    // [M, 8192]
+    pub hc_normed: Buffer,  // [M, 8192]
+    pub hc_down: Buffer,    // [M, 256]
+    pub hc_up: Buffer,      // [M, 8192]
+    pub hc_inj_raw: Buffer, // [M, 4]
+    pub hc_inj: Buffer,     // [M, 4]
+    pub x_in: Buffer,       // [M, 4096]
+    pub sc: Buffer,         // [M, 4096]
+    pub y_raw: Buffer,      // [M, 8192]
+    pub qkv: Buffer,        // [M, 8192]
+    pub z: Buffer,          // [M, 4096]
+    pub a: Buffer,          // [M, 32]
+    pub b: Buffer,          // [M, 32]
+    pub gdn_y: Buffer,      // [M, 4096]
+    pub out_2048: Buffer,   // [M, 2048]
+    pub k_512: Buffer,      // [M, 512]
+    pub v_512: Buffer,      // [M, 512]
+    pub router_256: Buffer, // [M, 256]
+    pub sh_gate_1: Buffer,  // [M]
+    pub sh_gate: Buffer,    // [M, 512]
+    pub sh_up: Buffer,      // [M, 512]
+    pub sh_mid: Buffer,     // [M, 512]
+    pub sh_out: Buffer,     // [M, 2048]
+    /// Packed expert inputs sorted by expert_id (`[M * 8, 2048]`).
+    pub exp_x: Buffer,
+    /// Packed expert outputs sorted by expert_id (`[M * 8, 2048]`).
+    pub exp_out: Buffer,
+    /// Parallel all-expert scratch buffers (`[M * 8, 2048]` / `[M * 8, 512]`).
+    pub exp_sc: Buffer,
+    pub exp_y_raw: Buffer,
+    pub exp_gate: Buffer,
+    pub exp_up: Buffer,
+    pub exp_mid: Buffer,
+    /// Active expert descriptors (`[256]` of `ActiveExpert`) & slot-to-expert map (`[M * 8]` u32).
+    pub active_experts: Buffer,
+    pub slot_expert: Buffer,
+}
+
+impl PrefillScratch {
+    pub fn new(gpu: &MetalGpuContext) -> Result<Self, String> {
+        let m = MAX_PREFILL_CHUNK;
+        let slots = m * TOP_K;
+        Ok(Self {
+            stream4: gpu.alloc_shared(m * HC_DIM * 4)?,
+            hc_normed: gpu.alloc_shared(m * HC_DIM * 4)?,
+            hc_down: gpu.alloc_shared(m * HC_LOWRANK * 4)?,
+            hc_up: gpu.alloc_shared(m * HC_DIM * 4)?,
+            hc_inj_raw: gpu.alloc_shared(m * HC_COUNT * 4)?,
+            hc_inj: gpu.alloc_shared(m * HC_COUNT * 4)?,
+            x_in: gpu.alloc_shared(m * 4096 * 4)?,
+            sc: gpu.alloc_shared(m * 4096 * 4)?,
+            y_raw: gpu.alloc_shared(m * GDN_CONV_DIM * 4)?,
+            qkv: gpu.alloc_shared(m * GDN_CONV_DIM * 4)?,
+            z: gpu.alloc_shared(m * 4096 * 4)?,
+            a: gpu.alloc_shared(m * GDN_V_HEADS * 4)?,
+            b: gpu.alloc_shared(m * GDN_V_HEADS * 4)?,
+            gdn_y: gpu.alloc_shared(m * 4096 * 4)?,
+            out_2048: gpu.alloc_shared(m * HIDDEN * 4)?,
+            k_512: gpu.alloc_shared(m * 512 * 4)?,
+            v_512: gpu.alloc_shared(m * 512 * 4)?,
+            router_256: gpu.alloc_shared(m * NUM_EXPERTS * 4)?,
+            sh_gate_1: gpu.alloc_shared(m * 4)?,
+            sh_gate: gpu.alloc_shared(m * EXPERT_INTER * 4)?,
+            sh_up: gpu.alloc_shared(m * EXPERT_INTER * 4)?,
+            sh_mid: gpu.alloc_shared(m * EXPERT_INTER * 4)?,
+            sh_out: gpu.alloc_shared(m * HIDDEN * 4)?,
+            exp_x: gpu.alloc_shared(slots * HIDDEN * 4)?,
+            exp_out: gpu.alloc_shared(slots * HIDDEN * 4)?,
+            exp_sc: gpu.alloc_shared(slots * HIDDEN * 4)?,
+            exp_y_raw: gpu.alloc_shared(slots * HIDDEN * 4)?,
+            exp_gate: gpu.alloc_shared(slots * EXPERT_INTER * 4)?,
+            exp_up: gpu.alloc_shared(slots * EXPERT_INTER * 4)?,
+            exp_mid: gpu.alloc_shared(slots * EXPERT_INTER * 4)?,
+            active_experts: gpu.alloc_shared(NUM_EXPERTS * 16)?,
+            slot_expert: gpu.alloc_shared(slots * 4)?,
+        })
+    }
+}

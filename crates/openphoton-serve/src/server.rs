@@ -880,9 +880,8 @@ fn handle_chat_completions(
             raw_tools.as_deref(),
             enable_thinking,
         );
-        let eng = engine.lock().unwrap();
-
         if is_stream {
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
             let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
             stream.write_all(headers.as_bytes())?;
             let role_chunk = format!(
@@ -893,20 +892,32 @@ fn handle_chat_completions(
             stream.write_all(role_chunk.as_bytes())?;
             stream.flush()?;
 
+            let mut stream_hb = stream.try_clone()?;
+            let eng = engine.lock().unwrap();
             let has_tools = raw_tools.is_some();
-            let res = eng.generate_stream(&formatted, max_tokens, mode, &sampling, |delta| {
-                // If tool calling is active, buffer <tool_call> tags or stream non-tool text live.
-                if has_tools && delta.contains("<tool_call>") {
-                    return true;
-                }
-                let chunk = format!(
-                    "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
-                    escape_json_str(&id),
-                    escape_json_str(model_id),
-                    escape_json_str(delta),
-                );
-                stream.write_all(chunk.as_bytes()).is_ok() && stream.flush().is_ok()
-            });
+            let res = eng.generate_stream_with_progress(
+                &formatted,
+                max_tokens,
+                mode,
+                &sampling,
+                |done, total| {
+                    let hb = format!(": prefill {done}/{total}\n\n");
+                    stream_hb.write_all(hb.as_bytes()).is_ok() && stream_hb.flush().is_ok()
+                },
+                |delta| {
+                    // If tool calling is active, buffer <tool_call> tags or stream non-tool text live.
+                    if has_tools && delta.contains("<tool_call>") {
+                        return true;
+                    }
+                    let chunk = format!(
+                        "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
+                        escape_json_str(&id),
+                        escape_json_str(model_id),
+                        escape_json_str(delta),
+                    );
+                    stream.write_all(chunk.as_bytes()).is_ok() && stream.flush().is_ok()
+                },
+            );
 
             match res {
                 Ok(gen) => {
@@ -955,6 +966,7 @@ fn handle_chat_completions(
                 }
             }
         } else {
+            let eng = engine.lock().unwrap();
             match eng.generate_stream(&formatted, max_tokens, mode, &sampling, |_| true) {
                 Ok(gen) => {
                     metrics.lock().unwrap().record(

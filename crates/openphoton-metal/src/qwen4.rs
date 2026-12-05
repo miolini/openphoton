@@ -21,12 +21,13 @@ use serde::Deserialize;
 use tokenizers::Tokenizer;
 
 use crate::engine::{ExecutionMode, GenerationResult};
-use crate::metal_gpu::{ExpertMeta, MetalGpuContext};
+use crate::metal_gpu::{ActiveExpert, ExpertMeta, MetalGpuContext};
 use crate::qwen4_gpu::{
     resolve_hc, resolve_mlx8, resolve_stq, sample_next_token, AttnOff, ExpertGroupOff, GpuGdnState,
-    GpuScratch, GpuShard, HcOff, LayerOff, Mlx8Off, SamplingParams, StqOff, EXPERT_INTER,
-    FULL_ATTN_HEADS, FULL_HEAD_DIM, FULL_KV_HEADS, GDN_CONV_DIM, HC_COUNT, HC_DIM, HIDDEN,
-    NUM_EXPERTS, NUM_LAYERS, PARTIAL_ROPE_DIM, RMS_EPS, ROPE_THETA, VOCAB_SIZE,
+    GpuScratch, GpuShard, HcOff, LayerOff, Mlx8Off, PrefillScratch, SamplingParams, StqOff,
+    EXPERT_INTER, FULL_ATTN_HEADS, FULL_HEAD_DIM, FULL_KV_HEADS, GDN_CONV_DIM, HC_COUNT, HC_DIM,
+    HIDDEN, MAX_PREFILL_CHUNK, NUM_EXPERTS, NUM_LAYERS, PARTIAL_ROPE_DIM, RMS_EPS, ROPE_THETA,
+    TOP_K, VOCAB_SIZE,
 };
 use crate::stq::{mlx_affine_8bit_row, pair1_w16_params};
 
@@ -351,8 +352,10 @@ pub struct Qwen4PhotonEngine {
 
 struct RuntimeState {
     scratch: GpuScratch,
+    prefill: PrefillScratch,
     gdn_states: HashMap<(usize, usize), GpuGdnState>,
-    prefix_cache: Option<PrefixCacheEntry>,
+    /// Multi-entry prefix cache (keeps system-prompt checkpoint + recent turn snapshots, max 4).
+    prefix_caches: Vec<PrefixCacheEntry>,
     pub prefix_cache_hits: u64,
     pub prefix_cache_tokens_saved: u64,
 }
@@ -501,6 +504,7 @@ impl Qwen4PhotonEngine {
             }
         }
         let scratch = GpuScratch::new(&gpu)?;
+        let prefill = PrefillScratch::new(&gpu)?;
 
         Ok(Self {
             model_dir: dir,
@@ -521,8 +525,9 @@ impl Qwen4PhotonEngine {
             im_end_id,
             runtime: Mutex::new(RuntimeState {
                 scratch,
+                prefill,
                 gdn_states,
-                prefix_cache: None,
+                prefix_caches: Vec::new(),
                 prefix_cache_hits: 0,
                 prefix_cache_tokens_saved: 0,
             }),
@@ -617,10 +622,36 @@ impl Qwen4PhotonEngine {
         max_new_tokens: usize,
         mode: ExecutionMode,
         sampling: &SamplingParams,
+        on_token: F,
+    ) -> Result<GenerationResult, String>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        self.generate_stream_with_progress(
+            prompt,
+            max_new_tokens,
+            mode,
+            sampling,
+            |_, _| true,
+            on_token,
+        )
+    }
+
+    /// Runs Metal GPU-offloaded inference with **batched GPU prompt prefill**, prefill progress
+    /// callbacks (`on_progress(done, total) -> bool`, return `false` to abort immediately on
+    /// client disconnect), prefix-state caching, and live token-by-token streaming.
+    pub fn generate_stream_with_progress<F, P>(
+        &self,
+        prompt: &str,
+        max_new_tokens: usize,
+        mode: ExecutionMode,
+        sampling: &SamplingParams,
+        mut on_progress: P,
         mut on_token: F,
     ) -> Result<GenerationResult, String>
     where
         F: FnMut(&str) -> bool,
+        P: FnMut(usize, usize) -> bool,
     {
         let enc = self
             .tokenizer
@@ -644,28 +675,36 @@ impl Qwen4PhotonEngine {
         }
         let mut ple_state = PleState::new(self.eos_token_id);
 
-        // Check exact prefix cache hit (great for multi-turn prime-agent conversations!)
+        // Find longest matching prefix cache entry (hits BOTH multi-turn continuation AND system+tools checkpoint!)
         let mut start_pos = 0usize;
         let mut last_logits: Option<Vec<f32>> = None;
-        if let Some(ref cached) = rt.prefix_cache {
-            if cached.mode == mode
-                && prompt_ids.len() >= cached.prompt_ids.len()
-                && prompt_ids[..cached.prompt_ids.len()] == cached.prompt_ids[..]
-            {
-                ple_state = cached.ple_state.clone();
-                attn_caches = cached.attn_caches.clone();
-                for (key, (conv, s)) in &cached.gdn_snapshots {
-                    if let Some(gs) = rt.gdn_states.get(key) {
-                        gs.restore(conv, s);
-                    }
+        let best_match = rt
+            .prefix_caches
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                c.mode == mode
+                    && prompt_ids.len() >= c.prompt_ids.len()
+                    && prompt_ids[..c.prompt_ids.len()] == c.prompt_ids[..]
+                    && (c.prompt_ids.len() < prompt_ids.len() || !c.first_logits.is_empty())
+            })
+            .max_by_key(|(_, c)| c.prompt_ids.len())
+            .map(|(i, _)| i);
+        if let Some(idx) = best_match {
+            let cached = &rt.prefix_caches[idx];
+            ple_state = cached.ple_state.clone();
+            attn_caches = cached.attn_caches.clone();
+            for (key, (conv, s)) in &cached.gdn_snapshots {
+                if let Some(gs) = rt.gdn_states.get(key) {
+                    gs.restore(conv, s);
                 }
-                start_pos = cached.prompt_ids.len();
-                if start_pos == prompt_ids.len() {
-                    last_logits = Some(cached.first_logits.clone());
-                }
-                rt.prefix_cache_hits += 1;
-                rt.prefix_cache_tokens_saved += start_pos as u64;
             }
+            start_pos = cached.prompt_ids.len();
+            if start_pos == prompt_ids.len() {
+                last_logits = Some(cached.first_logits.clone());
+            }
+            rt.prefix_cache_hits += 1;
+            rt.prefix_cache_tokens_saved += start_pos as u64;
         }
 
         if start_pos == 0 {
@@ -675,46 +714,120 @@ impl Qwen4PhotonEngine {
             }
         }
 
+        // Locate system-prompt boundary (first `<|im_end|>`) so we checkpoint it for instant cross-session reuse!
+        let sys_checkpoint_pos = self.im_end_id.and_then(|im_end| {
+            prompt_ids
+                .iter()
+                .position(|&t| t == im_end)
+                .map(|i| i + 1)
+                .filter(|&p| p >= 64 && p < prompt_ids.len() && p > start_pos)
+        });
+        let mut sys_checkpoint_entry: Option<PrefixCacheEntry> = None;
+
         let t0 = Instant::now();
         let RuntimeState {
             ref scratch,
+            ref prefill,
             ref gdn_states,
             ..
         } = *rt;
 
-        // Prefill uncached prompt tokens
-        for (pos, &tok) in prompt_ids.iter().enumerate().skip(start_pos) {
-            let need_logits = pos + 1 == prompt_ids.len();
-            if let Some(logits) = self.step_token_gpu(
-                tok as usize,
-                pos,
-                need_logits,
-                mode,
-                scratch,
-                &mut ple_state,
-                gdn_states,
-                &mut attn_caches,
-            )? {
+        // Prefill uncached prompt tokens in 256-token GPU batches (hardware simdgroup_float8x8 + GPU FlashAttention!)
+        let mut pos = start_pos;
+        while pos < prompt_ids.len() {
+            let remaining = prompt_ids.len() - pos;
+            let mut chunk_len = remaining.min(MAX_PREFILL_CHUNK);
+            if let Some(cp) = sys_checkpoint_pos {
+                if pos < cp && pos + chunk_len > cp {
+                    chunk_len = cp - pos;
+                }
+            }
+            let need_logits = pos + chunk_len == prompt_ids.len();
+            let logits_opt = if chunk_len == 1 {
+                self.step_token_gpu(
+                    prompt_ids[pos] as usize,
+                    pos,
+                    need_logits,
+                    mode,
+                    scratch,
+                    &mut ple_state,
+                    gdn_states,
+                    &mut attn_caches,
+                )?
+            } else {
+                self.prefill_chunk_gpu(
+                    &prompt_ids[pos..pos + chunk_len],
+                    pos,
+                    need_logits,
+                    mode,
+                    scratch,
+                    prefill,
+                    &mut ple_state,
+                    gdn_states,
+                    &mut attn_caches,
+                )?
+            };
+            if let Some(logits) = logits_opt {
                 last_logits = Some(logits);
             }
-        }
-
-        // Snapshot prefix cache after prefill so subsequent turns skip the entire shared prompt!
-        if prompt_ids.len() >= 2 {
-            if let Some(ref logits_0) = last_logits {
+            pos += chunk_len;
+            if Some(pos) == sys_checkpoint_pos {
                 let mut gdn_snapshots = HashMap::with_capacity(gdn_states.len());
                 for (&k, gs) in gdn_states {
                     gdn_snapshots.insert(k, gs.snapshot());
                 }
-                rt.prefix_cache = Some(PrefixCacheEntry {
+                sys_checkpoint_entry = Some(PrefixCacheEntry {
+                    prompt_ids: prompt_ids[..pos].to_vec(),
+                    mode,
+                    ple_state: ple_state.clone(),
+                    gdn_snapshots,
+                    attn_caches: attn_caches.clone(),
+                    first_logits: Vec::new(),
+                });
+            }
+            if !on_progress(pos, prompt_ids.len()) {
+                // Even if client disconnected mid-prefill, keep any system checkpoint we already completed!
+                if let Some(cp_entry) = sys_checkpoint_entry.take() {
+                    rt.prefix_caches.push(cp_entry);
+                    if rt.prefix_caches.len() > 4 {
+                        rt.prefix_caches.remove(0);
+                    }
+                }
+                return Err("client disconnected during prefill".to_string());
+            }
+        }
+
+        // Snapshot full prompt before mutating `rt.prefix_caches`
+        let full_entry = if prompt_ids.len() >= 2 {
+            last_logits.as_ref().map(|logits_0| {
+                let mut gdn_snapshots = HashMap::with_capacity(gdn_states.len());
+                for (&k, gs) in gdn_states {
+                    gdn_snapshots.insert(k, gs.snapshot());
+                }
+                PrefixCacheEntry {
                     prompt_ids: prompt_ids.to_vec(),
                     mode,
                     ple_state: ple_state.clone(),
                     gdn_snapshots,
                     attn_caches: attn_caches.clone(),
                     first_logits: logits_0.clone(),
-                });
-            }
+                }
+            })
+        } else {
+            None
+        };
+        if let Some(cp_entry) = sys_checkpoint_entry {
+            rt.prefix_caches
+                .retain(|c| !(c.mode == mode && c.prompt_ids == cp_entry.prompt_ids));
+            rt.prefix_caches.push(cp_entry);
+        }
+        if let Some(entry) = full_entry {
+            rt.prefix_caches
+                .retain(|c| !(c.mode == mode && c.prompt_ids == entry.prompt_ids));
+            rt.prefix_caches.push(entry);
+        }
+        while rt.prefix_caches.len() > 4 {
+            rt.prefix_caches.remove(0);
         }
 
         let mut rng = Rng::seed_from_u64(sampling.seed);
@@ -1502,6 +1615,832 @@ impl Qwen4PhotonEngine {
         );
     }
 
+    /// Batched GPU prompt prefill for `M = token_ids.len()` (`2 <= M <= MAX_PREFILL_CHUNK`).
+    /// Shares every 16x16 STQ weight tile across up to 16 tokens in registers (16x less dense
+    /// weight bandwidth) and buckets Switch-MoE tokens by expert ID so each active expert is
+    /// read once per chunk instead of once per token.
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_chunk_gpu(
+        &self,
+        token_ids: &[u32],
+        start_pos: usize,
+        compute_last_logits: bool,
+        mode: ExecutionMode,
+        scratch: &GpuScratch,
+        pf: &PrefillScratch,
+        ple_state: &mut PleState,
+        gdn_states: &HashMap<(usize, usize), GpuGdnState>,
+        attn_caches: &mut HashMap<(usize, usize), FullAttnCache>,
+    ) -> Result<Option<Vec<f32>>, String> {
+        let m = token_ids.len();
+        debug_assert!(m > 0 && m <= MAX_PREFILL_CHUNK);
+
+        // 1. Embed all M tokens into GPU-resident 4-stream hyper-connection [M, 8192]
+        let mut stream4_init = vec![0.0f32; m * HC_DIM];
+        for (t, &tok) in token_ids.iter().enumerate() {
+            let emb = read_mlx_8bit_row_fast(&self.trunk, self.embed_off, tok as usize, HIDDEN);
+            let base = t * HC_DIM;
+            for s in 0..HC_COUNT {
+                stream4_init[base + s * HIDDEN..base + (s + 1) * HIDDEN].copy_from_slice(&emb);
+            }
+        }
+        MetalGpuContext::write_f32(&pf.stream4, &stream4_init);
+
+        let (core_start, core_end, num_passes) = match &self.loop_manifest {
+            Some(lm) => (lm.core_start, lm.core_end, lm.num_passes),
+            None => (NUM_LAYERS, NUM_LAYERS, 1),
+        };
+
+        let prof = std::env::var_os("OPENPHOTON_PROFILE").is_some();
+        let mut t_ple = 0.0f64;
+        let mut t_loop_mix = 0.0f64;
+        let mut t_loop_ent = 0.0f64;
+        let mut t_gdn = 0.0f64;
+        let mut t_full = 0.0f64;
+        let mut t_moe_gpu = 0.0f64;
+        let mut t_moe_cpu = 0.0f64;
+
+        let mut run_range = |pass: usize,
+                             range: std::ops::Range<usize>,
+                             ple_state: &mut PleState,
+                             attn_caches: &mut HashMap<(usize, usize), FullAttnCache>,
+                             prev_exit: Option<&[f32]>|
+         -> Result<(), String> {
+            for l in range {
+                // Pre-layer hooks: Layer 1 PLE (pass 0) or pass > 0 loop mixer
+                if pass == 0 && l == 1 {
+                    if let Some(ref ple) = self.ple_store {
+                        let tp = Instant::now();
+                        let mut s4_all = MetalGpuContext::read_f32(&pf.stream4, m * HC_DIM);
+                        for (t, &tok) in token_ids.iter().enumerate() {
+                            self.run_ple_step_gpu(
+                                ple,
+                                tok,
+                                ple_state,
+                                scratch,
+                                &mut s4_all[t * HC_DIM..(t + 1) * HC_DIM],
+                            )?;
+                        }
+                        MetalGpuContext::write_f32(&pf.stream4, &s4_all);
+                        t_ple += tp.elapsed().as_secs_f64() * 1000.0;
+                    }
+                }
+                if pass > 0 {
+                    if let (Some(ref ls), Some(ref lm), Some(pe)) =
+                        (&self.loop_shard, &self.loop_manifest, prev_exit)
+                    {
+                        if lm.mixer_layers.contains(&l) {
+                            let tp = Instant::now();
+                            let mut s4_all = MetalGpuContext::read_f32(&pf.stream4, m * HC_DIM);
+                            apply_loop_mixer_batch(&mut s4_all, pe, m, l, pass, ls)?;
+                            MetalGpuContext::write_f32(&pf.stream4, &s4_all);
+                            t_loop_mix += tp.elapsed().as_secs_f64() * 1000.0;
+                        }
+                    }
+                }
+
+                let layer = &self.layers[l];
+                match layer.attn {
+                    AttnOff::Gdn {
+                        qkv,
+                        z,
+                        a,
+                        b,
+                        conv_w,
+                        a_log,
+                        dt_bias,
+                        norm_w,
+                        out_proj,
+                    } => {
+                        let tp = Instant::now();
+                        let gs = gdn_states.get(&(pass, l)).unwrap();
+                        let cmd = self.gpu.new_command_buffer()?;
+                        let enc = cmd.compute_command_encoder_no_fence();
+                        self.encode_hc_read_batch_gpu(&enc, layer.hc_attn, pf, m);
+                        self.encode_gdn_core_batch_gpu(
+                            &enc, qkv, z, a, b, conv_w, a_log, dt_bias, norm_w, out_proj, gs, pf, m,
+                        );
+                        self.gpu.encode_hc_write_batch(
+                            &enc,
+                            &pf.stream4,
+                            &pf.out_2048,
+                            &pf.hc_inj,
+                            m,
+                        );
+                        self.encode_moe_shared_batch_gpu(&enc, layer, pf, m);
+                        enc.end_encoding();
+                        cmd.commit();
+                        cmd.wait_until_completed();
+                        t_gdn += tp.elapsed().as_secs_f64() * 1000.0;
+                    }
+                    AttnOff::Full {
+                        q_proj,
+                        k_proj,
+                        v_proj,
+                        q_norm,
+                        k_norm,
+                        o_proj,
+                    } => {
+                        let tp = Instant::now();
+                        let cmd = self.gpu.new_command_buffer()?;
+                        let enc = cmd.compute_command_encoder_no_fence();
+                        self.encode_hc_read_batch_gpu(&enc, layer.hc_attn, pf, m);
+                        self.gpu.encode_stq_spec1_prefill(
+                            &enc,
+                            &pf.x_in,
+                            &pf.sc,
+                            &self.trunk_stq.buf,
+                            q_proj.trellis,
+                            &self.trunk_stq.buf,
+                            q_proj.suh,
+                            &self.trunk_stq.buf,
+                            q_proj.svh,
+                            &pf.y_raw,
+                            &pf.qkv,
+                            HIDDEN,
+                            8192,
+                            q_proj.n,
+                            m,
+                        );
+                        self.gpu.encode_stq_spec1_prefill(
+                            &enc,
+                            &pf.x_in,
+                            &pf.sc,
+                            &self.trunk_stq.buf,
+                            k_proj.trellis,
+                            &self.trunk_stq.buf,
+                            k_proj.suh,
+                            &self.trunk_stq.buf,
+                            k_proj.svh,
+                            &pf.y_raw,
+                            &pf.k_512,
+                            HIDDEN,
+                            512,
+                            k_proj.n,
+                            m,
+                        );
+                        self.gpu.encode_stq_spec1_prefill(
+                            &enc,
+                            &pf.x_in,
+                            &pf.sc,
+                            &self.trunk_stq.buf,
+                            v_proj.trellis,
+                            &self.trunk_stq.buf,
+                            v_proj.suh,
+                            &self.trunk_stq.buf,
+                            v_proj.svh,
+                            &pf.y_raw,
+                            &pf.v_512,
+                            HIDDEN,
+                            512,
+                            v_proj.n,
+                            m,
+                        );
+                        enc.end_encoding();
+                        cmd.commit();
+                        cmd.wait_until_completed();
+
+                        // Causal PHOTON hierarchical KV-cache FlashAttention on Metal GPU!
+                        let cache = attn_caches.get_mut(&(pass, l)).unwrap();
+                        let (k_buf, v_buf, base_kv) = self.prepare_full_attn_kv_gpu(
+                            q_norm, k_norm, start_pos, m, mode, cache, pf,
+                        )?;
+
+                        let cmd2 = self.gpu.new_command_buffer()?;
+                        let enc2 = cmd2.compute_command_encoder_no_fence();
+                        self.gpu.encode_full_attn_prefill(
+                            &enc2,
+                            &pf.z,
+                            &pf.gdn_y,
+                            &k_buf,
+                            &v_buf,
+                            &pf.x_in,
+                            base_kv,
+                            m,
+                            1.0 / (FULL_HEAD_DIM as f32).sqrt(),
+                        );
+                        self.gpu.encode_stq_spec1_prefill(
+                            &enc2,
+                            &pf.x_in,
+                            &pf.sc,
+                            &self.trunk_stq.buf,
+                            o_proj.trellis,
+                            &self.trunk_stq.buf,
+                            o_proj.suh,
+                            &self.trunk_stq.buf,
+                            o_proj.svh,
+                            &pf.y_raw,
+                            &pf.out_2048,
+                            4096,
+                            HIDDEN,
+                            o_proj.n,
+                            m,
+                        );
+                        self.gpu.encode_hc_write_batch(
+                            &enc2,
+                            &pf.stream4,
+                            &pf.out_2048,
+                            &pf.hc_inj,
+                            m,
+                        );
+                        self.encode_moe_shared_batch_gpu(&enc2, layer, pf, m);
+                        enc2.end_encoding();
+                        cmd2.commit();
+                        cmd2.wait_until_completed();
+                        t_full += tp.elapsed().as_secs_f64() * 1000.0;
+                    }
+                }
+
+                let tp = Instant::now();
+                let gpu_ms = self.run_moe_experts_batch_gpu(l, layer, pf, m)?;
+                let tot_ms = tp.elapsed().as_secs_f64() * 1000.0;
+                t_moe_gpu += gpu_ms;
+                t_moe_cpu += tot_ms - gpu_ms;
+            }
+            Ok(())
+        };
+
+        run_range(
+            0,
+            0..core_start.min(NUM_LAYERS),
+            ple_state,
+            attn_caches,
+            None,
+        )?;
+
+        if core_start < core_end {
+            let anchor = MetalGpuContext::read_f32(&pf.stream4, m * HC_DIM);
+            let mut prev_exit = vec![0.0f32; m * HC_DIM];
+            for pass in 0..num_passes {
+                if pass > 0 {
+                    if let Some(ref ls) = self.loop_shard {
+                        let tp = Instant::now();
+                        let next_all = apply_loop_entry_batch(&prev_exit, &anchor, m, pass, ls)?;
+                        MetalGpuContext::write_f32(&pf.stream4, &next_all);
+                        t_loop_ent += tp.elapsed().as_secs_f64() * 1000.0;
+                    }
+                }
+                run_range(
+                    pass,
+                    core_start..core_end,
+                    ple_state,
+                    attn_caches,
+                    if pass > 0 { Some(&prev_exit) } else { None },
+                )?;
+                prev_exit = MetalGpuContext::read_f32(&pf.stream4, m * HC_DIM);
+            }
+        }
+
+        run_range(0, core_end..NUM_LAYERS, ple_state, attn_caches, None)?;
+
+        if prof {
+            eprintln!(
+                "[PROFILE M={m}] ple={t_ple:.1}ms loop_ent={t_loop_ent:.1}ms loop_mix={t_loop_mix:.1}ms gdn+sh={t_gdn:.1}ms full+sh={t_full:.1}ms moe_gpu={t_moe_gpu:.1}ms moe_cpu={t_moe_cpu:.1}ms"
+            );
+        }
+
+        if !compute_last_logits {
+            return Ok(None);
+        }
+
+        // Compute final_hc + lm_head on ONLY the last token in the chunk!
+        let all_s4 = MetalGpuContext::read_f32(&pf.stream4, m * HC_DIM);
+        MetalGpuContext::write_f32(&scratch.stream4, &all_s4[(m - 1) * HC_DIM..m * HC_DIM]);
+
+        let cmd = self.gpu.new_command_buffer()?;
+        let enc = cmd.compute_command_encoder_no_fence();
+        self.encode_hc_read_gpu(&enc, self.final_hc, scratch);
+        self.gpu.encode_stq_spec1(
+            &enc,
+            &scratch.x_in,
+            0,
+            &scratch.sc,
+            &self.trunk_stq.buf,
+            self.lm_head.trellis,
+            &self.trunk_stq.buf,
+            self.lm_head.suh,
+            &self.trunk_stq.buf,
+            self.lm_head.svh,
+            &scratch.logits,
+            0,
+            None,
+            HIDDEN,
+            VOCAB_SIZE,
+            self.lm_head.n,
+            1,
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+
+        Ok(Some(MetalGpuContext::read_f32(&scratch.logits, VOCAB_SIZE)))
+    }
+
+    fn encode_hc_read_batch_gpu(
+        &self,
+        enc: &ComputeCommandEncoder,
+        hc: HcOff,
+        pf: &PrefillScratch,
+        m: usize,
+    ) {
+        self.gpu.encode_hc_read_batch(
+            enc,
+            &pf.stream4,
+            &self.trunk.buf,
+            hc.norm,
+            hc.down.weight,
+            hc.down.scales,
+            hc.down.biases,
+            hc.up.weight,
+            hc.up.scales,
+            hc.up.biases,
+            hc.inject,
+            &pf.hc_normed,
+            &pf.hc_down,
+            &pf.hc_up,
+            &pf.hc_inj_raw,
+            &pf.x_in,
+            &pf.hc_inj,
+            m,
+            RMS_EPS,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_gdn_core_batch_gpu(
+        &self,
+        enc: &ComputeCommandEncoder,
+        qkv: StqOff,
+        z: StqOff,
+        a: Mlx8Off,
+        b: Mlx8Off,
+        conv_w: usize,
+        a_log: usize,
+        dt_bias: usize,
+        norm_w: usize,
+        out_proj: StqOff,
+        gs: &GpuGdnState,
+        pf: &PrefillScratch,
+        m: usize,
+    ) {
+        self.gpu.encode_stq_spec1_prefill(
+            enc,
+            &pf.x_in,
+            &pf.sc,
+            &self.trunk_stq.buf,
+            qkv.trellis,
+            &self.trunk_stq.buf,
+            qkv.suh,
+            &self.trunk_stq.buf,
+            qkv.svh,
+            &pf.y_raw,
+            &pf.qkv,
+            HIDDEN,
+            GDN_CONV_DIM,
+            qkv.n,
+            m,
+        );
+        self.gpu.encode_stq_spec1_prefill(
+            enc,
+            &pf.x_in,
+            &pf.sc,
+            &self.trunk_stq.buf,
+            z.trellis,
+            &self.trunk_stq.buf,
+            z.suh,
+            &self.trunk_stq.buf,
+            z.svh,
+            &pf.y_raw,
+            &pf.z,
+            HIDDEN,
+            4096,
+            z.n,
+            m,
+        );
+        self.gpu.encode_mlx_8bit(
+            enc,
+            &pf.x_in,
+            0,
+            &self.trunk.buf,
+            a.weight,
+            &self.trunk.buf,
+            a.scales,
+            &self.trunk.buf,
+            a.biases,
+            &pf.a,
+            0,
+            HIDDEN,
+            32,
+            m,
+            1.0,
+        );
+        self.gpu.encode_mlx_8bit(
+            enc,
+            &pf.x_in,
+            0,
+            &self.trunk.buf,
+            b.weight,
+            &self.trunk.buf,
+            b.scales,
+            &self.trunk.buf,
+            b.biases,
+            &pf.b,
+            0,
+            HIDDEN,
+            32,
+            m,
+            1.0,
+        );
+        self.gpu.encode_gdn_seq(
+            enc,
+            &pf.qkv,
+            &pf.z,
+            &pf.a,
+            &pf.b,
+            &self.trunk.buf,
+            conv_w,
+            a_log,
+            dt_bias,
+            norm_w,
+            &gs.conv_buf,
+            &gs.state_s,
+            &pf.gdn_y,
+            m,
+            RMS_EPS,
+        );
+        self.gpu.encode_stq_spec1_prefill(
+            enc,
+            &pf.gdn_y,
+            &pf.sc,
+            &self.trunk_stq.buf,
+            out_proj.trellis,
+            &self.trunk_stq.buf,
+            out_proj.suh,
+            &self.trunk_stq.buf,
+            out_proj.svh,
+            &pf.y_raw,
+            &pf.out_2048,
+            4096,
+            HIDDEN,
+            out_proj.n,
+            m,
+        );
+    }
+
+    fn encode_moe_shared_batch_gpu(
+        &self,
+        enc: &ComputeCommandEncoder,
+        layer: &LayerOff,
+        pf: &PrefillScratch,
+        m: usize,
+    ) {
+        self.encode_hc_read_batch_gpu(enc, layer.hc_mlp, pf, m);
+        self.gpu.encode_bf16_tn(
+            enc,
+            &pf.x_in,
+            0,
+            &self.trunk.buf,
+            layer.router_w,
+            &pf.router_256,
+            0,
+            HIDDEN,
+            NUM_EXPERTS,
+            m,
+            1.0,
+        );
+        self.gpu.encode_bf16_tn(
+            enc,
+            &pf.x_in,
+            0,
+            &self.trunk.buf,
+            layer.sh_gate_w,
+            &pf.sh_gate_1,
+            0,
+            HIDDEN,
+            1,
+            m,
+            1.0,
+        );
+        self.gpu.encode_stq_spec1_prefill(
+            enc,
+            &pf.x_in,
+            &pf.sc,
+            &self.trunk_stq.buf,
+            layer.sh_gate.trellis,
+            &self.trunk_stq.buf,
+            layer.sh_gate.suh,
+            &self.trunk_stq.buf,
+            layer.sh_gate.svh,
+            &pf.y_raw,
+            &pf.sh_gate,
+            HIDDEN,
+            EXPERT_INTER,
+            layer.sh_gate.n,
+            m,
+        );
+        self.gpu.encode_stq_spec1_prefill(
+            enc,
+            &pf.x_in,
+            &pf.sc,
+            &self.trunk_stq.buf,
+            layer.sh_up.trellis,
+            &self.trunk_stq.buf,
+            layer.sh_up.suh,
+            &self.trunk_stq.buf,
+            layer.sh_up.svh,
+            &pf.y_raw,
+            &pf.sh_up,
+            HIDDEN,
+            EXPERT_INTER,
+            layer.sh_up.n,
+            m,
+        );
+        self.gpu.encode_swiglu(
+            enc,
+            &pf.sh_gate,
+            0,
+            &pf.sh_up,
+            0,
+            &pf.sh_mid,
+            0,
+            m * EXPERT_INTER,
+        );
+        self.gpu.encode_stq_spec1_prefill(
+            enc,
+            &pf.sh_mid,
+            &pf.sc,
+            &self.trunk_stq.buf,
+            layer.sh_down.trellis,
+            &self.trunk_stq.buf,
+            layer.sh_down.suh,
+            &self.trunk_stq.buf,
+            layer.sh_down.svh,
+            &pf.y_raw,
+            &pf.sh_out,
+            EXPERT_INTER,
+            HIDDEN,
+            layer.sh_down.n,
+            m,
+        );
+    }
+
+    /// Prepares RMSNorm + partial RoPE Q/K/V and uploads flat KV cache for GPU FlashAttention.
+    /// Writes `q_roped` into `pf.z` and `gate` into `pf.gdn_y`, then updates `cache` with the M tokens.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_full_attn_kv_gpu(
+        &self,
+        q_norm_off: usize,
+        k_norm_off: usize,
+        start_pos: usize,
+        m: usize,
+        mode: ExecutionMode,
+        cache: &mut FullAttnCache,
+        pf: &PrefillScratch,
+    ) -> Result<(Buffer, Buffer, usize), String> {
+        let q_and_gate_all = MetalGpuContext::read_f32(&pf.qkv, m * 8192);
+        let k_raw_all = MetalGpuContext::read_f32(&pf.k_512, m * 512);
+        let v_raw_all = MetalGpuContext::read_f32(&pf.v_512, m * 512);
+        let q_norm_w = self.trunk.read_bf16_vec(q_norm_off, FULL_HEAD_DIM);
+        let k_norm_w = self.trunk.read_bf16_vec(k_norm_off, FULL_HEAD_DIM);
+
+        let base_kv = cache.sink_k.len() + cache.coarse_k.len() + cache.local_k.len();
+        let mut q_all = vec![0.0f32; m * FULL_ATTN_HEADS * FULL_HEAD_DIM];
+        let mut gate_all = vec![0.0f32; m * FULL_ATTN_HEADS * FULL_HEAD_DIM];
+        let mut k_flat = Vec::with_capacity((base_kv + m) * 512);
+        let mut v_flat = Vec::with_capacity((base_kv + m) * 512);
+        for (kc, vc) in cache.iter_kv() {
+            k_flat.extend_from_slice(kc);
+            v_flat.extend_from_slice(vc);
+        }
+
+        for t in 0..m {
+            let pos = start_pos + t;
+            let q_and_gate = &q_and_gate_all[t * 8192..(t + 1) * 8192];
+            let mut k = k_raw_all[t * 512..(t + 1) * 512].to_vec();
+            let v = v_raw_all[t * 512..(t + 1) * 512].to_vec();
+
+            let q_t = &mut q_all
+                [t * FULL_ATTN_HEADS * FULL_HEAD_DIM..(t + 1) * FULL_ATTN_HEADS * FULL_HEAD_DIM];
+            let g_t = &mut gate_all
+                [t * FULL_ATTN_HEADS * FULL_HEAD_DIM..(t + 1) * FULL_ATTN_HEADS * FULL_HEAD_DIM];
+            for h in 0..FULL_ATTN_HEADS {
+                let q_slice =
+                    &q_and_gate[h * 2 * FULL_HEAD_DIM..h * 2 * FULL_HEAD_DIM + FULL_HEAD_DIM];
+                let g_slice =
+                    &q_and_gate[h * 2 * FULL_HEAD_DIM + FULL_HEAD_DIM..(h + 1) * 2 * FULL_HEAD_DIM];
+                let qn = rms_norm_1d(q_slice, &q_norm_w, RMS_EPS);
+                q_t[h * FULL_HEAD_DIM..(h + 1) * FULL_HEAD_DIM].copy_from_slice(&qn);
+                g_t[h * FULL_HEAD_DIM..(h + 1) * FULL_HEAD_DIM].copy_from_slice(g_slice);
+                apply_partial_rope(&mut q_t[h * FULL_HEAD_DIM..(h + 1) * FULL_HEAD_DIM], pos);
+            }
+            for h in 0..FULL_KV_HEADS {
+                let kn = rms_norm_1d(
+                    &k[h * FULL_HEAD_DIM..(h + 1) * FULL_HEAD_DIM],
+                    &k_norm_w,
+                    RMS_EPS,
+                );
+                k[h * FULL_HEAD_DIM..(h + 1) * FULL_HEAD_DIM].copy_from_slice(&kn);
+                apply_partial_rope(&mut k[h * FULL_HEAD_DIM..(h + 1) * FULL_HEAD_DIM], pos);
+            }
+
+            k_flat.extend_from_slice(&k);
+            v_flat.extend_from_slice(&v);
+            cache.append(k, v, mode);
+        }
+
+        MetalGpuContext::write_f32(&pf.z, &q_all);
+        MetalGpuContext::write_f32(&pf.gdn_y, &gate_all);
+        let k_buf = self.gpu.upload_f32(&k_flat)?;
+        let v_buf = self.gpu.upload_f32(&v_flat)?;
+        Ok((k_buf, v_buf, base_kv))
+    }
+
+    fn run_moe_experts_batch_gpu(
+        &self,
+        layer_idx: usize,
+        layer: &LayerOff,
+        pf: &PrefillScratch,
+        m: usize,
+    ) -> Result<f64, String> {
+        let router_all = MetalGpuContext::read_f32(&pf.router_256, m * NUM_EXPERTS);
+        let x_all = MetalGpuContext::read_f32(&pf.x_in, m * HIDDEN);
+
+        // Route all M tokens (top-8 softmax, matching router_topk8_softmax) & bucket by expert_id
+        let mut buckets: Vec<Vec<(usize, f32)>> = vec![Vec::new(); NUM_EXPERTS];
+        for t in 0..m {
+            let logits = &router_all[t * NUM_EXPERTS..(t + 1) * NUM_EXPERTS];
+            let max_v = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut probs = [0.0f32; NUM_EXPERTS];
+            let mut sum_e = 0.0f32;
+            for i in 0..NUM_EXPERTS {
+                let e = (logits[i] - max_v).exp();
+                probs[i] = e;
+                sum_e += e;
+            }
+            let inv_sum = 1.0 / sum_e;
+            let mut top: [(usize, f32); TOP_K] = [(0, f32::NEG_INFINITY); TOP_K];
+            for (i, &p) in probs.iter().enumerate() {
+                let w = p * inv_sum;
+                if w > top[TOP_K - 1].1 {
+                    top[TOP_K - 1] = (i, w);
+                    let mut j = TOP_K - 1;
+                    while j > 0 && top[j].1 > top[j - 1].1 {
+                        top.swap(j, j - 1);
+                        j -= 1;
+                    }
+                }
+            }
+            let top_sum: f32 = top.iter().map(|&(_, w)| w).sum();
+            let inv_top = 1.0 / top_sum.max(1e-12);
+            for &(eid, w) in &top {
+                buckets[eid].push((t, w * inv_top));
+            }
+        }
+
+        // Pack expert inputs contiguously by expert_id + build GPU ActiveExpert & slot_expert tables
+        let total_slots = m * TOP_K;
+        let mut exp_x_host = vec![0.0f32; total_slots * HIDDEN];
+        let mut active: Vec<ActiveExpert> = Vec::with_capacity(NUM_EXPERTS);
+        let mut slot_expert: Vec<u32> = Vec::with_capacity(total_slots);
+        let mut scatter: Vec<(usize, f32, usize)> = Vec::with_capacity(total_slots);
+        let mut max_cnt = 1usize;
+        let mut slot = 0usize;
+        for (eid, items) in buckets.iter().enumerate() {
+            if items.is_empty() {
+                continue;
+            }
+            let slot_start = slot;
+            for &(t, w) in items {
+                exp_x_host[slot * HIDDEN..(slot + 1) * HIDDEN]
+                    .copy_from_slice(&x_all[t * HIDDEN..(t + 1) * HIDDEN]);
+                slot_expert.push(eid as u32);
+                scatter.push((t, w, slot));
+                slot += 1;
+            }
+            max_cnt = max_cnt.max(items.len());
+            active.push(ActiveExpert {
+                eid: eid as u32,
+                slot_start: slot_start as u32,
+                cnt: items.len() as u32,
+                _pad: 0,
+            });
+        }
+        MetalGpuContext::write_f32(&pf.exp_x, &exp_x_host);
+        MetalGpuContext::write_slice(&pf.active_experts, &active);
+        MetalGpuContext::write_slice(&pf.slot_expert, &slot_expert);
+
+        // Launch ALL active experts SIMULTANEOUSLY in 10 parallel dispatches (ZERO barriers between experts!)
+        let exp_buf = &self.expert_shards[layer_idx].buf;
+        let exp_tbl = &self.expert_tables[layer_idx];
+        let _ = layer;
+        let tg = Instant::now();
+        let cmd = self.gpu.new_command_buffer()?;
+        let enc = cmd.compute_command_encoder_no_fence();
+        self.gpu.encode_moe_batch_proj(
+            &enc,
+            &pf.exp_x,
+            exp_buf,
+            exp_tbl,
+            &pf.active_experts,
+            &pf.slot_expert,
+            &pf.exp_sc,
+            &pf.exp_y_raw,
+            &pf.exp_gate,
+            HIDDEN,
+            EXPERT_INTER,
+            total_slots,
+            active.len(),
+            max_cnt,
+            0,
+        );
+        self.gpu.encode_moe_batch_proj(
+            &enc,
+            &pf.exp_x,
+            exp_buf,
+            exp_tbl,
+            &pf.active_experts,
+            &pf.slot_expert,
+            &pf.exp_sc,
+            &pf.exp_y_raw,
+            &pf.exp_up,
+            HIDDEN,
+            EXPERT_INTER,
+            total_slots,
+            active.len(),
+            max_cnt,
+            1,
+        );
+        self.gpu.encode_swiglu(
+            &enc,
+            &pf.exp_gate,
+            0,
+            &pf.exp_up,
+            0,
+            &pf.exp_mid,
+            0,
+            total_slots * EXPERT_INTER,
+        );
+        self.gpu.encode_moe_batch_proj(
+            &enc,
+            &pf.exp_mid,
+            exp_buf,
+            exp_tbl,
+            &pf.active_experts,
+            &pf.slot_expert,
+            &pf.exp_sc,
+            &pf.exp_y_raw,
+            &pf.exp_out,
+            EXPERT_INTER,
+            HIDDEN,
+            total_slots,
+            active.len(),
+            max_cnt,
+            2,
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+        let gpu_ms = tg.elapsed().as_secs_f64() * 1000.0;
+
+        // Scatter-add weighted expert outputs + shared expert + HC write into pf.stream4
+        let exp_out_all = MetalGpuContext::read_f32(&pf.exp_out, total_slots * HIDDEN);
+        let sh_out_all = MetalGpuContext::read_f32(&pf.sh_out, m * HIDDEN);
+        let sh_gate_all = MetalGpuContext::read_f32(&pf.sh_gate_1, m);
+        let inj_all = MetalGpuContext::read_f32(&pf.hc_inj, m * HC_COUNT);
+        let mut s4_all = MetalGpuContext::read_f32(&pf.stream4, m * HC_DIM);
+
+        let mut mlp_out = vec![0.0f32; m * HIDDEN];
+        for t in 0..m {
+            let sg = 1.0 / (1.0 + (-sh_gate_all[t]).exp());
+            let sh = &sh_out_all[t * HIDDEN..(t + 1) * HIDDEN];
+            let mo = &mut mlp_out[t * HIDDEN..(t + 1) * HIDDEN];
+            for d in 0..HIDDEN {
+                mo[d] = sg * sh[d];
+            }
+        }
+        for &(t, w, s_idx) in &scatter {
+            let eo = &exp_out_all[s_idx * HIDDEN..(s_idx + 1) * HIDDEN];
+            let mo = &mut mlp_out[t * HIDDEN..(t + 1) * HIDDEN];
+            for d in 0..HIDDEN {
+                mo[d] += w * eo[d];
+            }
+        }
+        for t in 0..m {
+            let mo = &mlp_out[t * HIDDEN..(t + 1) * HIDDEN];
+            let inj = &inj_all[t * HC_COUNT..(t + 1) * HC_COUNT];
+            let s4 = &mut s4_all[t * HC_DIM..(t + 1) * HC_DIM];
+            for s in 0..HC_COUNT {
+                let w = inj[s];
+                let dst = &mut s4[s * HIDDEN..(s + 1) * HIDDEN];
+                for d in 0..HIDDEN {
+                    dst[d] += mo[d] * w;
+                }
+            }
+        }
+        MetalGpuContext::write_f32(&pf.stream4, &s4_all);
+        Ok(gpu_ms)
+    }
+
     fn run_ple_step_gpu(
         &self,
         ple: &PleNgramStore,
@@ -1771,6 +2710,158 @@ fn apply_loop_mixer(
     Ok(())
 }
 
+/// Batched loop entry across `M` tokens (reads BF16 weights ONCE per chunk instead of M times!).
+fn apply_loop_entry_batch(
+    prev_all: &[f32],
+    anchor_all: &[f32],
+    m: usize,
+    pass: usize,
+    ls: &GpuShard,
+) -> Result<Vec<f32>, String> {
+    let norm_s_w = ls.read_f32_vec(ls.offset("workspace_entry.norm_s.weight")?, HC_DIM);
+    let norm_a_w = ls.read_f32_vec(ls.offset("workspace_entry.norm_a.weight")?, HC_DIM);
+    let rank = 128;
+    let a_t = ls.read_bf16_vec(ls.offset("workspace_entry.entry_a_t")?, 2 * HC_DIM * rank);
+    let b_t = ls.read_bf16_vec(ls.offset("workspace_entry.entry_b_t")?, rank * HC_DIM);
+    let gs = ls.read_f32_vec(
+        ls.offset(&format!("pass.{pass}.workspace_entry.gs_tanh"))?,
+        HC_DIM,
+    );
+    let gm = ls.read_f32_vec(
+        ls.offset(&format!("pass.{pass}.workspace_entry.gm"))?,
+        HC_DIM,
+    );
+
+    let mut out_all = vec![0.0f32; m * HC_DIM];
+    let mut ns = vec![0.0f32; HC_DIM];
+    let mut cat = Vec::with_capacity(2 * HC_DIM);
+    let mut mid = vec![0.0f32; rank];
+    let mut delta = vec![0.0f32; HC_DIM];
+
+    for t in 0..m {
+        let prev_s = &prev_all[t * HC_DIM..(t + 1) * HC_DIM];
+        let anchor = &anchor_all[t * HC_DIM..(t + 1) * HC_DIM];
+        cat.clear();
+        for s in 0..HC_COUNT {
+            let off = s * HIDDEN;
+            let ns_s = rms_norm_one_plus(
+                &prev_s[off..off + HIDDEN],
+                &norm_s_w[off..off + HIDDEN],
+                RMS_EPS,
+            );
+            let na_s = rms_norm_one_plus(
+                &anchor[off..off + HIDDEN],
+                &norm_a_w[off..off + HIDDEN],
+                RMS_EPS,
+            );
+            ns[off..off + HIDDEN].copy_from_slice(&ns_s);
+            cat.extend_from_slice(&ns_s);
+            cat.extend_from_slice(&na_s);
+        }
+        mid.fill(0.0);
+        for (i, &cv) in cat.iter().enumerate() {
+            let row = &a_t[i * rank..(i + 1) * rank];
+            for r in 0..rank {
+                mid[r] += cv * row[r];
+            }
+        }
+        delta.fill(0.0);
+        for (r, &mv) in mid.iter().enumerate() {
+            let row = &b_t[r * HC_DIM..(r + 1) * HC_DIM];
+            for j in 0..HC_DIM {
+                delta[j] += mv * row[j];
+            }
+        }
+        let out = &mut out_all[t * HC_DIM..(t + 1) * HC_DIM];
+        for s in 0..HC_COUNT {
+            let off = s * HIDDEN;
+            let rms_a = rms_val(&anchor[off..off + HIDDEN], RMS_EPS);
+            let rms_ns = rms_val(&ns[off..off + HIDDEN], RMS_EPS);
+            let rms_d = rms_val(&delta[off..off + HIDDEN], RMS_EPS);
+            let s_scale = rms_a / rms_ns;
+            let d_scale = rms_a / rms_d;
+            for j in off..off + HIDDEN {
+                out[j] = anchor[j] + gs[j] * (ns[j] * s_scale) + gm[j] * (delta[j] * d_scale);
+            }
+        }
+    }
+    Ok(out_all)
+}
+
+/// Batched loop mixer across `M` tokens (reads BF16 weights ONCE per chunk instead of M times!).
+fn apply_loop_mixer_batch(
+    stream4_all: &mut [f32],
+    prev_exit_all: &[f32],
+    m: usize,
+    layer_idx: usize,
+    pass: usize,
+    ls: &GpuShard,
+) -> Result<(), String> {
+    let norm_w = ls.read_f32_vec(
+        ls.offset(&format!("mixer.{layer_idx}.norm.weight"))?,
+        HC_DIM,
+    );
+    let rank = 128;
+    let a_t = ls.read_bf16_vec(
+        ls.offset(&format!("mixer.{layer_idx}.mix_a_t"))?,
+        HC_DIM * rank,
+    );
+    let b_t = ls.read_bf16_vec(
+        ls.offset(&format!("mixer.{layer_idx}.mix_b_t"))?,
+        rank * HC_DIM,
+    );
+    let kappa = ls.read_f32_vec(
+        ls.offset(&format!("pass.{pass}.mixer.{layer_idx}.one_plus_dkappa"))?,
+        HC_DIM,
+    );
+    let gamma = ls.read_f32_vec(
+        ls.offset(&format!("pass.{pass}.mixer.{layer_idx}.gamma"))?,
+        HC_DIM,
+    );
+
+    let mut normed = vec![0.0f32; HC_DIM];
+    let mut mid = vec![0.0f32; rank];
+    let mut delta = vec![0.0f32; HC_DIM];
+
+    for t in 0..m {
+        let prev_exit = &prev_exit_all[t * HC_DIM..(t + 1) * HC_DIM];
+        let stream4 = &mut stream4_all[t * HC_DIM..(t + 1) * HC_DIM];
+        for s in 0..HC_COUNT {
+            let off = s * HIDDEN;
+            let ns = rms_norm_one_plus(
+                &prev_exit[off..off + HIDDEN],
+                &norm_w[off..off + HIDDEN],
+                RMS_EPS,
+            );
+            normed[off..off + HIDDEN].copy_from_slice(&ns);
+        }
+        mid.fill(0.0);
+        for (i, &nv) in normed.iter().enumerate() {
+            let row = &a_t[i * rank..(i + 1) * rank];
+            for r in 0..rank {
+                mid[r] += nv * row[r];
+            }
+        }
+        delta.fill(0.0);
+        for (r, &mv) in mid.iter().enumerate() {
+            let row = &b_t[r * HC_DIM..(r + 1) * HC_DIM];
+            for j in 0..HC_DIM {
+                delta[j] += mv * row[j];
+            }
+        }
+        for s in 0..HC_COUNT {
+            let off = s * HIDDEN;
+            let rms_cur = rms_val(&stream4[off..off + HIDDEN], RMS_EPS);
+            let rms_d = rms_val(&delta[off..off + HIDDEN], RMS_EPS);
+            let d_scale = rms_cur / rms_d;
+            for j in off..off + HIDDEN {
+                stream4[j] = kappa[j] * stream4[j] + gamma[j] * (delta[j] * d_scale);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn apply_partial_rope(head: &mut [f32], pos: usize) {
     let half = PARTIAL_ROPE_DIM / 2;
     for i in 0..half {
@@ -1865,5 +2956,170 @@ mod diag_tests {
             "expected 'Berlin', got {:?}",
             res2.text
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn diag_qwen4_batched_prefill_parity() {
+        let dir = PathBuf::from("/Users/mio/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw");
+        let loop_dir = PathBuf::from("/Users/mio/work/salami/qwen4-35b-loop/sushi/default_t3");
+        let eng = Qwen4PhotonEngine::load(&dir, Some(&loop_dir)).expect("load gpu looped qwen4");
+        let parity_mode = ExecutionMode::Baseline;
+        let mode = ExecutionMode::PhotonRecGen {
+            local_window: 16,
+            chunk_size: 4,
+            global_interval: 4,
+        };
+
+        let prompt = "In European geography, the capital city of Spain is Madrid, the capital city of Italy is Rome, and the capital city of France is";
+        let enc = eng.tokenizer.encode(prompt, true).expect("encode");
+        let ids = enc.get_ids();
+        assert!(ids.len() >= 20, "prompt too short: {}", ids.len());
+
+        // 1. Serial M=1 prefill reference
+        let num_passes = eng.loop_manifest.as_ref().map_or(1, |m| m.num_passes);
+        let rt = eng.runtime.lock().unwrap();
+        let RuntimeState {
+            ref scratch,
+            ref prefill,
+            ref gdn_states,
+            ..
+        } = *rt;
+
+        let mut attn_s = HashMap::new();
+        for pass in 0..num_passes {
+            for l in 0..NUM_LAYERS {
+                if is_full_attn(l) {
+                    attn_s.insert((pass, l), FullAttnCache::new());
+                }
+            }
+        }
+        let mut ple_s = PleState::new(eng.eos_token_id);
+        for gs in gdn_states.values() {
+            MetalGpuContext::zero_bytes(&gs.conv_buf, 4 * GDN_CONV_DIM * 4);
+            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 4);
+        }
+        let t_serial = Instant::now();
+        let mut logits_serial = Vec::new();
+        for (pos, &tok) in ids.iter().enumerate() {
+            if let Some(l) = eng
+                .step_token_gpu(
+                    tok as usize,
+                    pos,
+                    pos + 1 == ids.len(),
+                    parity_mode,
+                    scratch,
+                    &mut ple_s,
+                    gdn_states,
+                    &mut attn_s,
+                )
+                .expect("serial")
+            {
+                logits_serial = l;
+            }
+        }
+        let serial_ms = t_serial.elapsed().as_secs_f64() * 1000.0;
+
+        // 2. Batched prefill_chunk_gpu
+        let mut attn_b = HashMap::new();
+        for pass in 0..num_passes {
+            for l in 0..NUM_LAYERS {
+                if is_full_attn(l) {
+                    attn_b.insert((pass, l), FullAttnCache::new());
+                }
+            }
+        }
+        let mut ple_b = PleState::new(eng.eos_token_id);
+        for gs in gdn_states.values() {
+            MetalGpuContext::zero_bytes(&gs.conv_buf, 4 * GDN_CONV_DIM * 4);
+            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 4);
+        }
+        let t_batch = Instant::now();
+        let logits_batch = eng
+            .prefill_chunk_gpu(
+                ids,
+                0,
+                true,
+                parity_mode,
+                scratch,
+                prefill,
+                &mut ple_b,
+                gdn_states,
+                &mut attn_b,
+            )
+            .expect("batch")
+            .expect("batch logits");
+        let batch_ms = t_batch.elapsed().as_secs_f64() * 1000.0;
+
+        let argmax_s = logits_serial
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0;
+        let argmax_b = logits_batch
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0;
+        let max_diff = logits_serial
+            .iter()
+            .zip(logits_batch.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        println!(
+            "PARITY M={}: serial={:.1}ms ({:.1} tok/s) batch={:.1}ms ({:.1} tok/s) speedup={:.2}x | argmax_s={} ({:?}) argmax_b={} ({:?}) max_diff={:.5}",
+            ids.len(),
+            serial_ms,
+            ids.len() as f64 / (serial_ms / 1000.0),
+            batch_ms,
+            ids.len() as f64 / (batch_ms / 1000.0),
+            serial_ms / batch_ms,
+            argmax_s,
+            eng.tokenizer.decode(&[argmax_s as u32], true).unwrap(),
+            argmax_b,
+            eng.tokenizer.decode(&[argmax_b as u32], true).unwrap(),
+            max_diff,
+        );
+        assert_eq!(argmax_s, argmax_b, "top-1 token mismatch");
+        assert!(max_diff < 5e-2, "logits max_diff too high: {max_diff}");
+
+        // 3. Benchmark 256-token chunk prefill speed!
+        let ids256: Vec<u32> = ids.iter().copied().cycle().take(256).collect();
+        for gs in gdn_states.values() {
+            MetalGpuContext::zero_bytes(&gs.conv_buf, 4 * GDN_CONV_DIM * 4);
+            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 4);
+        }
+        let mut attn_256 = HashMap::new();
+        for pass in 0..num_passes {
+            for l in 0..NUM_LAYERS {
+                if is_full_attn(l) {
+                    attn_256.insert((pass, l), FullAttnCache::new());
+                }
+            }
+        }
+        let mut ple_256 = PleState::new(eng.eos_token_id);
+        let t256 = Instant::now();
+        eng.prefill_chunk_gpu(
+            &ids256,
+            0,
+            false,
+            mode,
+            scratch,
+            prefill,
+            &mut ple_256,
+            gdn_states,
+            &mut attn_256,
+        )
+        .expect("256 prefill");
+        let ms256 = t256.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "PREFILL M=256: {:.1}ms ({:.1} tok/s -> 12k tokens in {:.1}s)",
+            ms256,
+            256.0 / (ms256 / 1000.0),
+            12000.0 / (256.0 / (ms256 / 1000.0)),
+        );
+        drop(rt);
     }
 }
