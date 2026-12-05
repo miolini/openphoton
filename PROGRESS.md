@@ -98,7 +98,7 @@ All tasks are tracked chronologically. Every completed task is logged here and c
   - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all 17 tests passed, 0 warnings.
   - Verified full end-to-end release CLI pipeline (`train -> save -> generate`, `convert --strategy h1-multi -> save -> generate`).
 
-### [2026-12-05] Task 8: End-to-End CLI, Benchmarks & MVP Release (`openphoton-cli`)
+### [2026-12-05] Task 8: End-to-End CLI & Benchmarks (`openphoton-cli`)
 - **Summary:**
   - Implemented unified `openphoton` CLI with `demo`, `train`, `convert`, `verify-recgen`, and `bench` subcommands.
   - Executed release-mode end-to-end demo & benchmarks:

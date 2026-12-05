@@ -61,7 +61,7 @@ cargo test --workspace
 # Install CLI
 cargo install --path crates/openphoton-cli
 
-# Run the end-to-end MVP demo (train PHOTON -> convert Baseline -> verify RecGen -> benchmark)
+# Run the end-to-end demo (train PHOTON -> convert Baseline -> verify RecGen -> benchmark)
 openphoton demo
 
 # Individual CLI commands
@@ -111,4 +111,4 @@ Run live via `prime-agent --provider openphoton --model <id>` against `openphoto
 
 ## Status
 
-MVP complete! See [PROGRESS.md](PROGRESS.md) for the full task-by-task log.
+See [PROGRESS.md](PROGRESS.md) for the full task-by-task development log.

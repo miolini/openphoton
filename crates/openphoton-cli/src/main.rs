@@ -25,7 +25,7 @@ fn print_usage() {
          USAGE:\n  \
            openphoton <COMMAND> [OPTIONS]\n\n\
          COMMANDS:\n  \
-           demo                                                 Run full end-to-end MVP pipeline showcase\n  \
+           demo                                                 Run full end-to-end pipeline showcase\n  \
            train [--corpus F] [--steps N] [--out P]             Train a 2-level PHOTON model from scratch\n  \
            generate --checkpoint P --prompt S [--max-tokens N] [--mode recgen|hiergen]\n  \
                                                                 Load a saved .opht checkpoint and generate text\n  \
@@ -661,7 +661,7 @@ fn main() {
             cmd_agent_bench(conc, prompt, gen, cs);
         }
         "demo" => {
-            println!("=== OpenPhoton Pure-Rust End-to-End MVP Demo ===\n");
+            println!("=== OpenPhoton Pure-Rust End-to-End Demo ===\n");
             cmd_train("", 20, None);
             println!();
             cmd_convert("h1-multi", "", 25, 25, None);
