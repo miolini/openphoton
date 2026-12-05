@@ -9,7 +9,7 @@ use openphoton_model::{
 /// Pluggable Transformer-to-PHOTON structural conversion strategies.
 #[derive(Debug, Clone)]
 pub enum ConversionStrategy {
-    /// **H1 — U-Net Split & Graft:**
+    /// **H1 — U-Net Split & Graft (1-level or multi-level):**
     /// Partitions the source Transformer's `N` layers directly into PHOTON's coarse encoder(s)
     /// and local decoder(s), grafting manifold-preserving mean-pool chunkers and broadcast
     /// converters between partitions.
@@ -18,6 +18,15 @@ pub enum ConversionStrategy {
         prefix_len: usize,
         /// Number of trailing pretrained layers allocated to the local decoder `G^(1)`.
         dec_layers: usize,
+    },
+    /// **H1-Multi — Multi-Level U-Net Split & Graft (`L >= 2`):**
+    /// Distributes all `N` pretrained Transformer layers across `enc_layers[0..L]` and
+    /// `dec_layers[0..L]` (sum must equal `N`) with manifold-preserving bridges at every level.
+    H1MultiLevelSplitGraft {
+        chunk_sizes: Vec<usize>,
+        prefix_lens: Vec<usize>,
+        enc_layers: Vec<usize>,
+        dec_layers: Vec<usize>,
     },
     /// **H2 — Heavy Trunk + Thin Local Shell:**
     /// Keeps 100% of the source Transformer's `N` layers inside the coarse global trunk `F^(1)`
@@ -39,6 +48,80 @@ pub fn structural_convert(
     let tc = &teacher.cfg;
     let d = tc.hidden_dim;
     let n = teacher.layers.len();
+
+    if let ConversionStrategy::H1MultiLevelSplitGraft {
+        chunk_sizes,
+        prefix_lens,
+        enc_layers,
+        dec_layers,
+    } = strategy
+    {
+        let levels = chunk_sizes.len();
+        assert!(levels >= 1);
+        assert_eq!(prefix_lens.len(), levels);
+        assert_eq!(enc_layers.len(), levels);
+        assert_eq!(dec_layers.len(), levels);
+        let total_assigned: usize =
+            enc_layers.iter().sum::<usize>() + dec_layers.iter().sum::<usize>();
+        assert_eq!(
+            total_assigned, n,
+            "H1MultiLevelSplitGraft requires sum(enc_layers) + sum(dec_layers) == teacher.layers.len() ({n}), got {total_assigned}"
+        );
+
+        let mut cursor = 0;
+        let mut encoders = Vec::with_capacity(levels);
+        for l_idx in 0..levels {
+            let count = enc_layers[l_idx];
+            let blocks = teacher.layers[cursor..cursor + count]
+                .iter()
+                .map(|b| b.clone_weights())
+                .collect();
+            cursor += count;
+            encoders.push(EncoderLevel {
+                chunker: ContextChunker::new_mean_pool(chunk_sizes[l_idx], d),
+                blocks,
+                rope_scale: 1.0,
+            });
+        }
+        // Assign remaining layers top-down: dec[L-1] ... dec[0]
+        let mut decoders: Vec<Option<DecoderLevel>> = vec![None; levels];
+        for l_idx in (0..levels).rev() {
+            let count = dec_layers[l_idx];
+            let blocks = teacher.layers[cursor..cursor + count]
+                .iter()
+                .map(|b| b.clone_weights())
+                .collect();
+            cursor += count;
+            decoders[l_idx] = Some(DecoderLevel {
+                chunk_size: chunk_sizes[l_idx],
+                converter: ContextConverter::new_broadcast(prefix_lens[l_idx], d),
+                blocks,
+            });
+        }
+        let cfg = PhotonConfig {
+            vocab_size: tc.vocab_size,
+            hidden_dim: d,
+            intermediate_dim: tc.intermediate_dim,
+            n_heads: tc.n_heads,
+            n_kv_heads: tc.n_kv_heads,
+            chunk_sizes: chunk_sizes.clone(),
+            prefix_lens: prefix_lens.clone(),
+            enc_layers: enc_layers.clone(),
+            dec_layers: dec_layers.clone(),
+            encoder_rope_scales: vec![1.0; levels],
+            rope_base: tc.rope_base,
+            rms_eps: tc.rms_eps,
+        };
+        return PhotonModel {
+            cfg,
+            enc_embed: Tensor::param(teacher.embed.data(), teacher.embed.shape()),
+            encoders,
+            decoders: decoders.into_iter().map(|x| x.unwrap()).collect(),
+            dec_embed: Tensor::param(teacher.embed.data(), teacher.embed.shape()),
+            final_norm: Tensor::param(teacher.final_norm.data(), teacher.final_norm.shape()),
+            lm_head: Tensor::param(teacher.lm_head.data(), teacher.lm_head.shape()),
+        };
+    }
 
     let (chunk_size, prefix_len, enc_blocks, dec_blocks) = match *strategy {
         ConversionStrategy::H1UNetSplitGraft {
@@ -75,6 +158,7 @@ pub fn structural_convert(
                 .collect();
             (chunk_size, prefix_len, enc, dec)
         }
+        ConversionStrategy::H1MultiLevelSplitGraft { .. } => unreachable!(),
     };
 
     let cfg = PhotonConfig {

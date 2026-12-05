@@ -2,6 +2,7 @@
 
 pub mod baseline;
 pub mod block;
+pub mod io;
 pub mod photon;
 pub mod recgen;
 

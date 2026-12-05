@@ -6,6 +6,15 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 9: Self-Describing Checkpoints, Multi-Level H1 Conversion & `generate` CLI
+- **Summary:**
+  - Added self-describing `PhotonModel::save_to_file` and `PhotonModel::load_from_file` in `openphoton-model/src/io.rs` (embedding `PhotonConfig` header + weights in `.opht` files) with bit-exact round-trip unit test.
+  - Added `ConversionStrategy::H1MultiLevelSplitGraft` in `openphoton-convert` to convert an $N$-layer `BaselineTransformer` into an arbitrary $L$-level PHOTON hierarchy (e.g. $L=2, C=[2,2]$ achieving **17.45× smaller peak KV**).
+  - Added `openphoton generate --checkpoint <PATH> --prompt <TEXT> [--max-tokens N] [--mode recgen|hiergen]` and `--corpus <FILE>` / `--out <PATH>` flags to `openphoton-cli`.
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all 17 tests passed, 0 warnings.
+  - Verified full end-to-end release CLI pipeline (`train -> save -> generate`, `convert --strategy h1-multi -> save -> generate`).
+
 ### [2026-12-05] Task 8: End-to-End CLI, Benchmarks & MVP Release (`openphoton-cli`)
 - **Summary:**
   - Implemented unified `openphoton` CLI with `demo`, `train`, `convert`, `verify-recgen`, and `bench` subcommands.

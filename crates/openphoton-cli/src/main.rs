@@ -1,10 +1,11 @@
-//! OpenPhoton CLI: train, convert, verify-recgen, bench, and end-to-end demo.
+//! OpenPhoton CLI: train, generate, convert, verify-recgen, bench, and end-to-end demo.
 
 use std::env;
+use std::fs;
 use std::time::Instant;
 
 use openphoton_convert::{convert_and_distill, ConversionStrategy, DistillConfig};
-use openphoton_core::{save_checkpoint, Rng};
+use openphoton_core::Rng;
 use openphoton_model::{BaselineConfig, BaselineTransformer, PhotonConfig, PhotonModel};
 use openphoton_train::{train_baseline, train_photon, ByteTokenizer, TrainConfig};
 
@@ -16,11 +17,14 @@ fn print_usage() {
          USAGE:\n  \
            openphoton <COMMAND> [OPTIONS]\n\n\
          COMMANDS:\n  \
-           demo                          Run full end-to-end MVP pipeline showcase\n  \
-           train [--steps N] [--out P]   Train a 2-level PHOTON model from scratch\n  \
-           convert [--strategy h1|h2]    Train baseline Transformer and convert to PHOTON\n  \
-           verify-recgen                 Verify RecGen == HierGen exactness & KV reduction\n  \
-           bench [--prompt N] [--gen N]  Benchmark Baseline vs HierGen vs RecGen\n",
+           demo                                                 Run full end-to-end MVP pipeline showcase\n  \
+           train [--corpus F] [--steps N] [--out P]             Train a 2-level PHOTON model from scratch\n  \
+           generate --checkpoint P --prompt S [--max-tokens N] [--mode recgen|hiergen]\n  \
+                                                                Load a saved .opht checkpoint and generate text\n  \
+           convert [--strategy h1|h1-multi|h2] [--corpus F] [--teacher-steps N] [--distill-steps N] [--out P]\n  \
+                                                                Train baseline Transformer and convert to PHOTON\n  \
+           verify-recgen                                        Verify RecGen == HierGen exactness & KV reduction\n  \
+           bench [--prompt N] [--gen N]                         Benchmark Baseline vs HierGen vs RecGen\n",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -43,6 +47,15 @@ fn parse_str_flag<'a>(args: &'a [String], flag: &str, default: &'a str) -> &'a s
         }
     }
     default
+}
+
+fn load_corpus(path: &str) -> String {
+    if path.is_empty() {
+        DEFAULT_CORPUS.repeat(3)
+    } else {
+        fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("failed to read corpus file '{path}': {e}"))
+    }
 }
 
 fn default_photon_l2_cfg() -> PhotonConfig {
@@ -75,9 +88,9 @@ fn default_baseline_cfg(n_layers: usize) -> BaselineConfig {
     }
 }
 
-fn cmd_train(steps: usize, out_path: Option<&str>) {
+fn cmd_train(corpus_path: &str, steps: usize, out_path: Option<&str>) {
     let tok = ByteTokenizer::new();
-    let corpus = tok.encode(&DEFAULT_CORPUS.repeat(3));
+    let corpus = tok.encode(&load_corpus(corpus_path));
     let mut rng = Rng::seed_from_u64(42);
     let model = PhotonModel::new(default_photon_l2_cfg(), &mut rng);
 
@@ -113,7 +126,9 @@ fn cmd_train(steps: usize, out_path: Option<&str>) {
     );
 
     if let Some(path) = out_path {
-        save_checkpoint(path, &model.named_parameters()).expect("failed to save checkpoint");
+        model
+            .save_to_file(path)
+            .expect("failed to save self-describing PHOTON checkpoint");
         println!("  saved checkpoint -> {path}");
     }
 
@@ -126,9 +141,46 @@ fn cmd_train(steps: usize, out_path: Option<&str>) {
     );
 }
 
-fn cmd_convert(strategy_name: &str, teacher_steps: usize, distill_steps: usize) {
+fn cmd_generate(checkpoint: &str, prompt_str: &str, max_tokens: usize, mode: &str) {
+    assert!(
+        !checkpoint.is_empty(),
+        "generate requires --checkpoint <PATH>"
+    );
+    let model = PhotonModel::load_from_file(checkpoint)
+        .unwrap_or_else(|e| panic!("failed to load checkpoint '{checkpoint}': {e}"));
     let tok = ByteTokenizer::new();
-    let corpus = tok.encode(&DEFAULT_CORPUS.repeat(3));
+    let c_total = model.cfg.total_compression();
+    let prompt = tok.pad_to_multiple(&tok.encode(prompt_str), c_total);
+    let mut rng = Rng::seed_from_u64(0);
+
+    let t0 = Instant::now();
+    let (gen_toks, stats) = match mode {
+        "hiergen" => model.hiergen_generate(&prompt, max_tokens, true, &mut rng),
+        _ => model.recgen_generate(&prompt, max_tokens, true, &mut rng),
+    };
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "[generate] checkpoint={checkpoint} | mode={mode} | L={} C={:?} | elapsed={elapsed_ms:.2}ms",
+        model.cfg.levels(),
+        model.cfg.chunk_sizes
+    );
+    println!(
+        "  peak global KV = {} bytes | cumulative KV reads = {} bytes",
+        stats.peak_bytes(),
+        stats.cumulative_bytes_read()
+    );
+    println!("  output: {:?}", tok.decode(&gen_toks));
+}
+
+fn cmd_convert(
+    strategy_name: &str,
+    corpus_path: &str,
+    teacher_steps: usize,
+    distill_steps: usize,
+    out_path: Option<&str>,
+) {
+    let tok = ByteTokenizer::new();
+    let corpus = tok.encode(&load_corpus(corpus_path));
     let mut rng = Rng::seed_from_u64(7);
     let teacher = BaselineTransformer::new(default_baseline_cfg(4), &mut rng);
 
@@ -160,6 +212,12 @@ fn cmd_convert(strategy_name: &str, teacher_steps: usize, distill_steps: usize) 
             chunk_size: 4,
             prefix_len: 2,
             thin_dec_layers: 1,
+        },
+        "h1-multi" | "H1-multi" => ConversionStrategy::H1MultiLevelSplitGraft {
+            chunk_sizes: vec![2, 2],
+            prefix_lens: vec![2, 2],
+            enc_layers: vec![1, 1],
+            dec_layers: vec![1, 1],
         },
         _ => ConversionStrategy::H1UNetSplitGraft {
             chunk_size: 4,
@@ -199,6 +257,13 @@ fn cmd_convert(strategy_name: &str, teacher_steps: usize, distill_steps: usize) 
         "  token loss:       {:.4} -> {:.4} | final L_rec={:.4}",
         report.initial_token_loss, report.final_token_loss, report.final_rec_loss
     );
+
+    if let Some(path) = out_path {
+        photon
+            .save_to_file(path)
+            .expect("failed to save converted PHOTON checkpoint");
+        println!("  saved converted checkpoint -> {path}");
+    }
 
     let prompt = tok.pad_to_multiple(&tok.encode("OpenPhoton is a "), 4);
     let (_, base_kv) = teacher.generate(&prompt, 32, true, &mut rng);
@@ -304,15 +369,31 @@ fn main() {
 
     match args[1].as_str() {
         "train" => {
+            let corpus = parse_str_flag(&args[2..], "--corpus", "");
             let steps = parse_usize_flag(&args[2..], "--steps", 25);
             let out = parse_str_flag(&args[2..], "--out", "");
-            cmd_train(steps, if out.is_empty() { None } else { Some(out) });
+            cmd_train(corpus, steps, if out.is_empty() { None } else { Some(out) });
+        }
+        "generate" => {
+            let ckpt = parse_str_flag(&args[2..], "--checkpoint", "");
+            let prompt = parse_str_flag(&args[2..], "--prompt", "OpenPhoton is a ");
+            let max_tokens = parse_usize_flag(&args[2..], "--max-tokens", 32);
+            let mode = parse_str_flag(&args[2..], "--mode", "recgen");
+            cmd_generate(ckpt, prompt, max_tokens, mode);
         }
         "convert" => {
             let strat = parse_str_flag(&args[2..], "--strategy", "h1");
+            let corpus = parse_str_flag(&args[2..], "--corpus", "");
             let t_steps = parse_usize_flag(&args[2..], "--teacher-steps", 25);
             let d_steps = parse_usize_flag(&args[2..], "--distill-steps", 25);
-            cmd_convert(strat, t_steps, d_steps);
+            let out = parse_str_flag(&args[2..], "--out", "");
+            cmd_convert(
+                strat,
+                corpus,
+                t_steps,
+                d_steps,
+                if out.is_empty() { None } else { Some(out) },
+            );
         }
         "verify-recgen" => cmd_verify_recgen(),
         "bench" => {
@@ -322,9 +403,9 @@ fn main() {
         }
         "demo" => {
             println!("=== OpenPhoton Pure-Rust End-to-End MVP Demo ===\n");
-            cmd_train(20, None);
+            cmd_train("", 20, None);
             println!();
-            cmd_convert("h1", 25, 25);
+            cmd_convert("h1-multi", "", 25, 25, None);
             println!();
             cmd_verify_recgen();
             println!();

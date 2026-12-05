@@ -54,9 +54,10 @@ cargo test --workspace
 cargo run --release --bin openphoton -- demo
 
 # Individual CLI commands
-cargo run --release --bin openphoton -- train --steps 50 --out photon.opht
-cargo run --release --bin openphoton -- convert --strategy h1
-cargo run --release --bin openphoton -- convert --strategy h2
+cargo run --release --bin openphoton -- train --steps 120 --out photon.opht
+cargo run --release --bin openphoton -- generate --checkpoint photon.opht --prompt "OpenPhoton is a " --max-tokens 32 --mode recgen
+cargo run --release --bin openphoton -- convert --strategy h1-multi --out converted.opht
+cargo run --release --bin openphoton -- generate --checkpoint converted.opht --prompt "OpenPhoton is a " --max-tokens 32 --mode recgen
 cargo run --release --bin openphoton -- verify-recgen
 cargo run --release --bin openphoton -- bench --prompt 512 --gen 128
 ```

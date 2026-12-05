@@ -92,6 +92,9 @@ pub fn convert_and_distill(
 
     let strategy_name = match strategy {
         ConversionStrategy::H1UNetSplitGraft { .. } => "H1: U-Net Split & Graft".to_string(),
+        ConversionStrategy::H1MultiLevelSplitGraft { .. } => {
+            "H1-Multi: Multi-Level U-Net Split & Graft".to_string()
+        }
         ConversionStrategy::H2HeavyTrunkThinShell { .. } => {
             "H2: Heavy Trunk + Thin Local Shell".to_string()
         }
@@ -124,7 +127,11 @@ pub fn convert_and_distill(
             ..Default::default()
         },
     );
-    let split_layer_idx = student.encoders[0].blocks.len().saturating_sub(1);
+    let levels = student.cfg.levels();
+    let total_enc_layers: usize = student.encoders.iter().map(|e| e.blocks.len()).sum();
+    let split_layer_idx = total_enc_layers
+        .saturating_sub(1)
+        .min(teacher.layers.len() - 1);
 
     for _ in 0..cfg.stage1_steps {
         let (inputs, _) = sample_window(corpus, cfg.seq_len, &mut rng);
@@ -135,7 +142,7 @@ pub fn convert_and_distill(
         opt1.zero_grad();
         let out = student.forward(&inputs);
         let l_kl = Tensor::kl_divergence_loss(&out.logits, &t_logits, cfg.kl_temp);
-        let l_hid = Tensor::mse_loss(&out.encoder_streams[1], &t_pooled);
+        let l_hid = Tensor::mse_loss(&out.encoder_streams[levels], &t_pooled);
         let loss = l_kl.add(&l_hid.scale(cfg.hidden_weight));
         loss.backward();
         opt1.step();
