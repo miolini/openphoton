@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod engine;
+pub mod metal_gpu;
 pub mod qwen4;
 pub mod stq;
 

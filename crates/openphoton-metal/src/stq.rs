@@ -226,6 +226,17 @@ fn half_sum_scaled(halves: u32) -> f32 {
 }
 
 #[inline]
+pub fn spec1_w15_params(n: usize) -> (u32, u32) {
+    SPEC1_W15_ROWS[(n - 16) / 2]
+}
+
+#[inline]
+pub fn pair1_w16_params(n: usize) -> (u32, u32, u32, u32) {
+    let p = PAIR1_W16_ROWS[(n - 24) / 2];
+    (p.mult, p.rot, p.mask0, p.mask1)
+}
+
+#[inline]
 pub fn decode_spec1_w15(cw: u16, n: usize) -> f32 {
     let (mult, mask) = SPEC1_W15_ROWS[(n - 16) / 2];
     let masked_cw = (cw & 0x7FFF) as u32; // window = 15 bits

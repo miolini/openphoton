@@ -6,6 +6,14 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 17: Native Apple Silicon Metal GPU Compute Runtime & STQ/MLX-8bit/GDN Shaders (`openphoton-metal/src/metal_gpu.rs`, `kernels.metal`)
+- **Summary:**
+  - Implemented `MetalGpuContext` on Apple Silicon Unified Memory (`MTLResourceStorageModeShared`) using `candle-metal-kernels` + `objc2-metal` with isolated, `// SAFETY:`-documented shared-buffer access helpers.
+  - Authored native Metal compute shaders in `kernels.metal`: `hadamard128_scale_in`, `stq_spec1_matmul`, `stq_pair1_matmul` (supporting both `M=1` decode and `BM=8` batched prefill tile sharing), `mlx_affine_8bit_matmul`, `bf16_matmul_tn`, `swiglu_f32`, `gdn_recurrence_step`, and `gdn_shift_conv`.
+  - Added GPU vs CPU numerical parity unit tests verifying `STQ spec1-w15`, `STQ pair1-w16-v1`, and `MLX 8-bit affine` match CPU reference to `< 1e-3` across batched inputs (`M=5`).
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all 22 tests passed (including 2 new live Apple Metal GPU parity tests), 0 warnings.
+
 ### [2026-12-05] Task 16: Full Numerical Parity for Native Pure-Rust Looped `Qwen4-35B-A3B` (`default_t3`) + Layer 1 PLE + Zero-Copy STQ
 - **Summary:**
   - Audited every Qwen4-35B-A3B kernel against upstream `beamivalice/sushi` (`qwen4_config.zig`, `qwen4_hc.zig`, `qwen4_gdn.zig`, `gdn_decode.zig`, `qwen4_attn.zig`, `qwen4_forward.zig`, `qwen4_exp.zig`, `ngram_store.zig`).
