@@ -8,10 +8,10 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ### [2026-12-05] Task 10: README Infographic Banner
 - **Summary:**
-  - Generated widescreen dark-mode technical infographic banner (`assets/openphoton-banner.jpg`) illustrating the Flat Transformer $O(T)$ KV bottleneck, H1–H4 conversion, PHOTON U-Net hierarchy, and `RecGen` top-level recursive loop.
+  - Generated strictly monochrome widescreen technical infographic banner (`assets/openphoton-banner.jpg`) illustrating the Flat Transformer $O(T)$ KV bottleneck, H1–H4 conversion, PHOTON U-Net hierarchy, and `RecGen` top-level recursive loop.
   - Embedded the banner at the top of `README.md`.
 - **Verification:**
-  - Visually inspected generated banner for text legibility and layout.
+  - Visually inspected generated monochrome banner for text legibility and layout.
 
 ### [2026-12-05] Task 9: Self-Describing Checkpoints, Multi-Level H1 Conversion & `generate` CLI
 - **Summary:**
