@@ -6,6 +6,14 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 20: Qwen4 `chat_template.jinja` Parity (`<think></think>`), Multi-Turn Prefix Cache Alignment & Documentation
+- **Summary:**
+  - Aligned `Qwen4PhotonEngine::format_chat_prompt_with_tools` with `chat_template.jinja` (`<|im_start|>assistant\n<think></think>` for direct answers when `enable_thinking` is off, `<|im_start|>assistant\n<think>` when enabled, and `<think></think>` on historical assistant turns so multi-turn conversations achieve 100% prefix cache hits).
+  - Updated `README.md` with the native Metal GPU Looped Qwen4-35B-A3B production serving command and measured M2 Pro benchmarks.
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all 23 tests passed, 0 warnings.
+  - Verified live `/v1/chat/completions` (`"Tokyo."`, `"The capital of Germany is Berlin."`), live token-by-token SSE streaming, and comparative `openphoton-recgen` vs `openphoton-baseline` metrics (`1.72×` peak KV reduction, `1.90×` KV read reduction, `1.73×` TPM uplift).
+
 ### [2026-12-05] Task 19: Production OpenAI Streaming, Sampling, Tool-Calling & Prefix-Cache Telemetry (`openphoton-serve`)
 - **Summary:**
   - Upgraded `openphoton-serve` (`server.rs`, `json.rs`) for production `prime-agent` & multi-agent serving on native GPU-offloaded `Qwen4Native`:

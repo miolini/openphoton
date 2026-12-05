@@ -103,9 +103,23 @@ Run live via `prime-agent --provider openphoton --model <id>` against `openphoto
 - `crates/openphoton-model` — `TransformerBlock`, `BaselineTransformer`, multi-level `PhotonModel` (`ContextChunker`, `ContextEncoder`, `ContextConverter`, `ContextDecoder`), `HierGen`, and `RecGen` with exactness verification.
 - `crates/openphoton-train` — `ByteTokenizer`, `AdamW` with cosine LR warmup & grad clipping, and training loops for `BaselineTransformer` and `PhotonModel` ($`\mathcal{L}_{\text{token}} + \alpha \mathcal{L}_{\text{rec}}`$).
 - `crates/openphoton-convert` — Pretrained Transformer-to-PHOTON conversion (H1–H4) and two-stage KL + hidden + $`\mathcal{L}_{\text{rec}}`$ distillation.
-- `crates/openphoton-metal` — Apple Silicon Metal GPU engine (`candle-core` + `safetensors` + `tokenizers`) loading real HuggingFace Llama-architecture models (`SmolLM2-135M-Instruct`) with PHOTON hierarchical KV compression + attention sinks.
-- `crates/openphoton-serve` — Pure-Rust OpenAI-compatible HTTP/1.1 + SSE inference server (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/metrics`) with live TPM telemetry and `prime-agent` provider config generation.
+- `crates/openphoton-metal` — Apple Silicon Metal GPU engine (`candle-metal-kernels` + `objc2-metal` + `safetensors` + `tokenizers`) running both HuggingFace Llama models (`SmolLM2-135M-Instruct`) and native pure-Rust **Looped `Qwen4-35B-A3B` (`STQ spec1-w15` + `pair1-w16-v1` + `MLX-8bit` + 51B Layer-1 PLE n-grams + 4-stream Hyper-Connections + 30 GDN + 10 Full-Attention with PHOTON KV compression + parallel 8-expert Switch-MoE + 3-pass `loop_adapter_mlx`)** with zero external servers.
+- `crates/openphoton-serve` — Pure-Rust OpenAI-compatible HTTP/1.1 + live token-by-token SSE inference server (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/metrics`) with OpenAI sampling, Qwen4 tool-calling, multi-turn prefix state caching, live TPM telemetry, and `prime-agent` provider config generation.
 - `crates/openphoton-cli` — Unified CLI (`demo`, `train`, `generate`, `convert`, `verify-recgen`, `bench`, `serve`, `prime-config`, `agent-bench`).
+
+### Native Metal GPU Production Serving (`Looped Qwen4-35B-A3B` + PHOTON)
+
+```bash
+cargo build --release -p openphoton-cli
+./target/release/openphoton serve \
+  --port 8090 \
+  --qwen4-dir ~/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw \
+  --loop-dir ~/work/salami/qwen4-35b-loop/sushi/default_t3
+```
+
+- **Zero external servers:** loads all 15.5 GB of STQ/MLX-8bit shards directly into Apple Silicon `StorageModeShared` Metal GPU memory in ~4.4s (zero duplicate host RAM).
+- **31× GPU speedup over CPU** on Apple M2 Pro: ~91 ms/token (`~11 tok/s` warm steady-state across 72 layer visits for 3-pass Looped 35B MoE) via zero-barrier, register-only, K-split Metal STQ shaders, fused GPU Hyper-Connections, GPU router top-8 softmax, and truly parallel 8-expert Switch-MoE.
+- **Production `prime-agent` integration:** live token-by-token SSE streaming, OpenAI sampling (`temperature`, `top_p`, `top_k`, `repetition_penalty`, `stop`), Qwen4 `<tool_call>` parsing, `<think></think>` direct/reasoning template parity, and multi-turn prefix KV+GDN+PLE state caching.
 
 ---
 

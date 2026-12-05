@@ -867,8 +867,19 @@ fn handle_chat_completions(
             MODEL_HIERGEN => ExecutionMode::default_hiergen(),
             _ => ExecutionMode::default_recgen(),
         };
-        let formatted =
-            Qwen4PhotonEngine::format_chat_prompt_with_tools(&msgs, raw_tools.as_deref());
+        let enable_thinking = req
+            .get("enable_thinking")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| {
+                req.get("reasoning_effort")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|e| e != "none" && e != "off")
+            });
+        let formatted = Qwen4PhotonEngine::format_chat_prompt_with_tools(
+            &msgs,
+            raw_tools.as_deref(),
+            enable_thinking,
+        );
         let eng = engine.lock().unwrap();
 
         if is_stream {

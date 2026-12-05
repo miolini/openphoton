@@ -530,22 +530,14 @@ impl Qwen4PhotonEngine {
     }
 
     pub fn format_chat_prompt(messages: &[(String, String)]) -> String {
-        let mut out = String::new();
-        for (role, content) in messages {
-            out.push_str("<|im_start|>");
-            out.push_str(role);
-            out.push('\n');
-            out.push_str(content);
-            out.push_str("<|im_end|>\n");
-        }
-        out.push_str("<|im_start|>assistant\n");
-        out
+        Self::format_chat_prompt_with_tools(messages, None, false)
     }
 
-    /// Formats OpenAI chat messages + optional tool definitions into Qwen4 chat template.
+    /// Formats OpenAI chat messages + optional tool definitions into Qwen4's exact chat template.
     pub fn format_chat_prompt_with_tools(
         messages: &[(String, String)],
         tools_json: Option<&str>,
+        enable_thinking: bool,
     ) -> String {
         let mut out = String::new();
         let has_system = messages.first().is_some_and(|(r, _)| r == "system");
@@ -569,13 +561,30 @@ impl Qwen4PhotonEngine {
                 out.push_str("<|im_start|>");
                 out.push_str(role);
                 out.push('\n');
+                if role == "assistant" {
+                    out.push_str("<think></think>");
+                }
                 out.push_str(content);
                 out.push_str("<|im_end|>\n");
             }
-            out.push_str("<|im_start|>assistant\n");
-            return out;
+        } else {
+            for (role, content) in messages {
+                out.push_str("<|im_start|>");
+                out.push_str(role);
+                out.push('\n');
+                if role == "assistant" {
+                    out.push_str("<think></think>");
+                }
+                out.push_str(content);
+                out.push_str("<|im_end|>\n");
+            }
         }
-        Self::format_chat_prompt(messages)
+        if enable_thinking {
+            out.push_str("<|im_start|>assistant\n<think>");
+        } else {
+            out.push_str("<|im_start|>assistant\n<think></think>");
+        }
+        out
     }
 
     /// Returns `(prefix_cache_hits, prefix_cache_tokens_saved)` telemetry.
