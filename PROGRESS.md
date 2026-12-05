@@ -13,6 +13,14 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 - **Verification:**
   - Visually inspected generated minimalist monochrome banner for cleanliness and legibility.
 
+### [2026-12-05] Task 10: Pure-Rust OpenAI-Compatible Inference Server (`openphoton-serve`)
+- **Summary:**
+  - Added `crates/openphoton-serve` (zero external dependencies, `unsafe_code = "forbid"`).
+  - Implemented pure-Rust JSON parser/serializer (`json.rs`), thread-safe per-model resource & Throughput-Per-unit-Memory (TPM) telemetry aggregator (`metrics.rs`), and multi-threaded HTTP/1.1 server (`server.rs`) supporting `/health`, `/v1/models`, `/v1/chat/completions` (both SSE streaming and JSON), `/v1/completions`, `/v1/metrics`, and `/v1/metrics/reset`.
+  - Added `prime_agent_models_json` generator for `prime-agent` (`openai-completions` provider) and end-to-end HTTP integration test.
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all 18 tests passed, 0 warnings.
+
 ### [2026-12-05] Task 9: Self-Describing Checkpoints, Multi-Level H1 Conversion & `generate` CLI
 - **Summary:**
   - Added self-describing `PhotonModel::save_to_file` and `PhotonModel::load_from_file` in `openphoton-model/src/io.rs` (embedding `PhotonConfig` header + weights in `.opht` files) with bit-exact round-trip unit test.

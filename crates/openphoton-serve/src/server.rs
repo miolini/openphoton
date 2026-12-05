@@ -1,0 +1,643 @@
+//! Pure-Rust OpenAI-compatible HTTP/1.1 inference server (`openai-completions`)
+//! designed for live coupling with `prime-agent` and concurrent multi-agent benchmarks.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use openphoton_core::{KvStats, Rng};
+use openphoton_model::{BaselineConfig, BaselineTransformer, PhotonConfig, PhotonModel};
+use openphoton_train::ByteTokenizer;
+
+use crate::json::{escape_json_str, parse_json, JsonValue};
+use crate::metrics::ServerMetrics;
+
+pub const MODEL_RECGEN: &str = "openphoton-recgen";
+pub const MODEL_HIERGEN: &str = "openphoton-hiergen";
+pub const MODEL_BASELINE: &str = "openphoton-baseline";
+
+/// Read-only snapshot of model weights so each concurrent worker thread can instantiate
+/// its own local `Tensor` graph (`Rc`-based) with zero lock contention during inference!
+#[derive(Clone)]
+pub struct ModelBlueprint {
+    pub photon_cfg: PhotonConfig,
+    pub photon_weights: Vec<(String, Vec<f32>)>,
+    pub baseline_cfg: BaselineConfig,
+    pub baseline_weights: Vec<(String, Vec<f32>)>,
+    pub max_context_tokens: usize,
+}
+
+impl ModelBlueprint {
+    pub fn from_models(
+        photon: &PhotonModel,
+        baseline: &BaselineTransformer,
+        max_context_tokens: usize,
+    ) -> Self {
+        let photon_weights = photon
+            .named_parameters()
+            .into_iter()
+            .map(|(k, t)| (k, t.data()))
+            .collect();
+        let baseline_weights = baseline
+            .named_parameters()
+            .into_iter()
+            .map(|(k, t)| (k, t.data()))
+            .collect();
+        Self {
+            photon_cfg: photon.cfg.clone(),
+            photon_weights,
+            baseline_cfg: baseline.cfg.clone(),
+            baseline_weights,
+            max_context_tokens,
+        }
+    }
+
+    pub fn build_photon(&self) -> PhotonModel {
+        let mut rng = Rng::seed_from_u64(0);
+        let model = PhotonModel::new(self.photon_cfg.clone(), &mut rng);
+        for ((_, dst), (_, src)) in model
+            .named_parameters()
+            .into_iter()
+            .zip(self.photon_weights.iter())
+        {
+            dst.set_data(src.clone());
+        }
+        model
+    }
+
+    pub fn build_baseline(&self) -> BaselineTransformer {
+        let mut rng = Rng::seed_from_u64(0);
+        let model = BaselineTransformer::new(self.baseline_cfg.clone(), &mut rng);
+        for ((_, dst), (_, src)) in model
+            .named_parameters()
+            .into_iter()
+            .zip(self.baseline_weights.iter())
+        {
+            dst.set_data(src.clone());
+        }
+        model
+    }
+}
+
+pub struct ServerHandle {
+    pub addr: SocketAddr,
+    pub metrics: Arc<Mutex<ServerMetrics>>,
+    shutdown: Arc<AtomicBool>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl ServerHandle {
+    pub fn stop(mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(h) = self.join.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Generates the `prime-agent` `models.json` provider snippet for this OpenPhoton server.
+pub fn prime_agent_models_json(host: &str, port: u16) -> String {
+    format!(
+        r#"{{
+  "providers": {{
+    "openphoton": {{
+      "name": "OpenPhoton Local Server ({host}:{port})",
+      "baseUrl": "http://{host}:{port}/v1",
+      "api": "openai-completions",
+      "apiKey": "openphoton-local",
+      "models": [
+        {{
+          "id": "{MODEL_RECGEN}",
+          "name": "OpenPhoton PHOTON RecGen (Hierarchical L=2)",
+          "reasoning": false,
+          "input": ["text"],
+          "contextWindow": 65536,
+          "maxTokens": 4096,
+          "cost": {{ "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }}
+        }},
+        {{
+          "id": "{MODEL_HIERGEN}",
+          "name": "OpenPhoton PHOTON HierGen (Hierarchical L=2)",
+          "reasoning": false,
+          "input": ["text"],
+          "contextWindow": 65536,
+          "maxTokens": 4096,
+          "cost": {{ "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }}
+        }},
+        {{
+          "id": "{MODEL_BASELINE}",
+          "name": "OpenPhoton Baseline Transformer (Flat KV)",
+          "reasoning": false,
+          "input": ["text"],
+          "contextWindow": 65536,
+          "maxTokens": 4096,
+          "cost": {{ "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }}
+        }}
+      ]
+    }}
+  }}
+}}"#
+    )
+}
+
+/// Starts the multi-threaded OpenPhoton inference server in a background thread.
+pub fn start_server(bind_addr: &str, blueprint: ModelBlueprint) -> std::io::Result<ServerHandle> {
+    let listener = TcpListener::bind(bind_addr)?;
+    let addr = listener.local_addr()?;
+    listener.set_nonblocking(false)?;
+
+    let metrics = Arc::new(Mutex::new(ServerMetrics::default()));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let bp = Arc::new(blueprint);
+
+    let metrics_c = Arc::clone(&metrics);
+    let shutdown_c = Arc::clone(&shutdown);
+    let join = thread::spawn(move || {
+        for stream in listener.incoming() {
+            if shutdown_c.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Ok(stream) = stream {
+                let bp_t = Arc::clone(&bp);
+                let m_t = Arc::clone(&metrics_c);
+                thread::spawn(move || {
+                    let _ = handle_connection(stream, &bp_t, &m_t);
+                });
+            }
+        }
+    });
+
+    Ok(ServerHandle {
+        addr,
+        metrics,
+        shutdown,
+        join: Some(join),
+    })
+}
+
+/// Runs the server in the foreground until interrupted.
+pub fn serve_blocking(bind_addr: &str, blueprint: ModelBlueprint) -> std::io::Result<()> {
+    let handle = start_server(bind_addr, blueprint)?;
+    println!(
+        "OpenPhoton Inference Server listening on http://{}",
+        handle.addr
+    );
+    println!("  OpenAI endpoints: GET /v1/models, POST /v1/chat/completions, POST /v1/completions");
+    println!("  Telemetry:        GET /v1/metrics, POST /v1/metrics/reset, GET /health");
+    loop {
+        thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+fn handle_connection(
+    mut stream: TcpStream,
+    bp: &ModelBlueprint,
+    metrics: &Arc<Mutex<ServerMetrics>>,
+) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line)? == 0 {
+        return Ok(());
+    }
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return write_json(&mut stream, 400, "{\"error\":\"malformed request\"}");
+    }
+    let method = parts[0];
+    let path = parts[1].split('?').next().unwrap_or(parts[1]);
+
+    let mut content_length: usize = 0;
+    let mut is_chunked = false;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let vl = v.trim();
+            if kl == "content-length" {
+                content_length = vl.parse().unwrap_or(0);
+            } else if kl == "transfer-encoding" && vl.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+            }
+        }
+    }
+
+    let body = if is_chunked {
+        read_chunked_body(&mut reader)?
+    } else if content_length > 0 {
+        let mut buf = vec![0u8; content_length];
+        reader.read_exact(&mut buf)?;
+        String::from_utf8_lossy(&buf).into_owned()
+    } else {
+        String::new()
+    };
+
+    match (method, path) {
+        ("GET", "/health") => write_json(
+            &mut stream,
+            200,
+            &format!(
+                "{{\"status\":\"ok\",\"models\":[\"{MODEL_RECGEN}\",\"{MODEL_HIERGEN}\",\"{MODEL_BASELINE}\"]}}"
+            ),
+        ),
+        ("GET", "/v1/models") => {
+            let ts = unix_ts();
+            let resp = format!(
+                "{{\"object\":\"list\",\"data\":[\
+                 {{\"id\":\"{MODEL_RECGEN}\",\"object\":\"model\",\"created\":{ts},\"owned_by\":\"openphoton\"}},\
+                 {{\"id\":\"{MODEL_HIERGEN}\",\"object\":\"model\",\"created\":{ts},\"owned_by\":\"openphoton\"}},\
+                 {{\"id\":\"{MODEL_BASELINE}\",\"object\":\"model\",\"created\":{ts},\"owned_by\":\"openphoton\"}}\
+                 ]}}"
+            );
+            write_json(&mut stream, 200, &resp)
+        }
+        ("GET", "/v1/metrics") => {
+            let json = metrics.lock().unwrap().to_json();
+            write_json(&mut stream, 200, &json)
+        }
+        ("POST", "/v1/metrics/reset") => {
+            metrics.lock().unwrap().reset();
+            write_json(&mut stream, 200, "{\"status\":\"reset\"}")
+        }
+        ("POST", "/v1/chat/completions") => {
+            handle_chat_completions(&mut stream, &body, bp, metrics)
+        }
+        ("POST", "/v1/completions") => handle_completions(&mut stream, &body, bp, metrics),
+        _ => write_json(&mut stream, 404, "{\"error\":\"not found\"}"),
+    }
+}
+
+fn read_chunked_body<R: BufRead>(reader: &mut R) -> std::io::Result<String> {
+    let mut out = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        reader.read_line(&mut size_line)?;
+        let hex = size_line.trim().split(';').next().unwrap_or("0");
+        let sz = usize::from_str_radix(hex, 16).unwrap_or(0);
+        if sz == 0 {
+            let mut trailer = String::new();
+            let _ = reader.read_line(&mut trailer);
+            break;
+        }
+        let mut chunk = vec![0u8; sz];
+        reader.read_exact(&mut chunk)?;
+        out.extend_from_slice(&chunk);
+        let mut crlf = [0u8; 2];
+        let _ = reader.read_exact(&mut crlf);
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn extract_prompt_from_messages(req: &JsonValue) -> String {
+    let mut combined = String::new();
+    if let Some(msgs) = req.get("messages").and_then(|v| v.as_array()) {
+        for m in msgs {
+            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+            if let Some(content) = m.get("content") {
+                if let Some(s) = content.as_str() {
+                    combined.push_str(role);
+                    combined.push_str(": ");
+                    combined.push_str(s);
+                    combined.push('\n');
+                } else if let Some(parts) = content.as_array() {
+                    for p in parts {
+                        if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                            combined.push_str(t);
+                            combined.push('\n');
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if combined.is_empty() {
+        combined.push_str("OpenPhoton ");
+    }
+    combined
+}
+
+fn run_inference(
+    bp: &ModelBlueprint,
+    model_id: &str,
+    prompt_text: &str,
+    max_tokens: usize,
+) -> (String, usize, usize, KvStats, f64) {
+    let tok = ByteTokenizer::new();
+    let mut prompt_ids = tok.encode(prompt_text);
+    if prompt_ids.len() > bp.max_context_tokens {
+        let start = prompt_ids.len() - bp.max_context_tokens;
+        prompt_ids = prompt_ids[start..].to_vec();
+    }
+    let c_total = bp.photon_cfg.total_compression();
+    let padded_prompt = tok.pad_to_multiple(&prompt_ids, c_total);
+    let prompt_len = padded_prompt.len();
+    let gen_len = max_tokens.clamp(1, 256);
+    let mut rng = Rng::seed_from_u64(42);
+
+    let t0 = Instant::now();
+    let (full_tokens, kv_stats) = match model_id {
+        MODEL_BASELINE => {
+            let m = bp.build_baseline();
+            m.generate(&padded_prompt, gen_len, true, &mut rng)
+        }
+        MODEL_HIERGEN => {
+            let m = bp.build_photon();
+            m.hiergen_generate(&padded_prompt, gen_len, true, &mut rng)
+        }
+        _ => {
+            let m = bp.build_photon();
+            m.recgen_generate(&padded_prompt, gen_len, true, &mut rng)
+        }
+    };
+    let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let new_tokens = &full_tokens[prompt_len..];
+    let raw_text = tok.decode(new_tokens);
+    let clean_text: String = raw_text
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' || c == '\n' {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let completion_text = format!(
+        "[OpenPhoton:{model_id} | prompt={prompt_len} tok | gen={} tok | {:.2} ms | peak_kv={} B | kv_reads={} B]\n{}",
+        new_tokens.len(),
+        latency_ms,
+        kv_stats.peak_bytes(),
+        kv_stats.cumulative_bytes_read(),
+        clean_text.trim()
+    );
+    (
+        completion_text,
+        prompt_len,
+        new_tokens.len(),
+        kv_stats,
+        latency_ms,
+    )
+}
+
+fn handle_chat_completions(
+    stream: &mut TcpStream,
+    body: &str,
+    bp: &ModelBlueprint,
+    metrics: &Arc<Mutex<ServerMetrics>>,
+) -> std::io::Result<()> {
+    let req = match parse_json(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return write_json(
+                stream,
+                400,
+                &format!("{{\"error\":{}}}", escape_json_str(&e)),
+            )
+        }
+    };
+    let model_id = req
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or(MODEL_RECGEN);
+    let max_tokens = req
+        .get("max_completion_tokens")
+        .or_else(|| req.get("max_tokens"))
+        .and_then(|v| v.as_usize())
+        .unwrap_or(32)
+        .min(128);
+    let is_stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let prompt_text = extract_prompt_from_messages(&req);
+
+    let (text, prompt_len, gen_len, kv_stats, latency_ms) =
+        run_inference(bp, model_id, &prompt_text, max_tokens);
+    metrics.lock().unwrap().record(
+        model_id,
+        prompt_len,
+        gen_len,
+        latency_ms,
+        kv_stats.peak_bytes(),
+        kv_stats.cumulative_bytes_read(),
+    );
+
+    let ts = unix_ts();
+    let id = format!("chatcmpl-opht-{ts}");
+
+    if is_stream {
+        let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+        stream.write_all(headers.as_bytes())?;
+
+        let chunk1 = format!(
+            "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
+            escape_json_str(&id),
+            escape_json_str(model_id),
+            escape_json_str(&text)
+        );
+        let chunk2 = format!(
+            "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{prompt_len},\"completion_tokens\":{gen_len},\"total_tokens\":{}}}}}\n\ndata: [DONE]\n\n",
+            escape_json_str(&id),
+            escape_json_str(model_id),
+            prompt_len + gen_len
+        );
+        stream.write_all(chunk1.as_bytes())?;
+        stream.write_all(chunk2.as_bytes())?;
+        stream.flush()
+    } else {
+        let resp = format!(
+            "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{prompt_len},\"completion_tokens\":{gen_len},\"total_tokens\":{}}},\"openphoton_telemetry\":{{\"latency_ms\":{:.3},\"peak_kv_bytes\":{},\"cumulative_kv_read_bytes\":{}}}}}",
+            escape_json_str(&id),
+            escape_json_str(model_id),
+            escape_json_str(&text),
+            prompt_len + gen_len,
+            latency_ms,
+            kv_stats.peak_bytes(),
+            kv_stats.cumulative_bytes_read()
+        );
+        write_json(stream, 200, &resp)
+    }
+}
+
+fn handle_completions(
+    stream: &mut TcpStream,
+    body: &str,
+    bp: &ModelBlueprint,
+    metrics: &Arc<Mutex<ServerMetrics>>,
+) -> std::io::Result<()> {
+    let req = match parse_json(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return write_json(
+                stream,
+                400,
+                &format!("{{\"error\":{}}}", escape_json_str(&e)),
+            )
+        }
+    };
+    let model_id = req
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or(MODEL_RECGEN);
+    let max_tokens = req
+        .get("max_tokens")
+        .and_then(|v| v.as_usize())
+        .unwrap_or(32)
+        .min(128);
+    let prompt_text = req
+        .get("prompt")
+        .and_then(|v| v.as_str())
+        .unwrap_or("OpenPhoton ");
+
+    let (text, prompt_len, gen_len, kv_stats, latency_ms) =
+        run_inference(bp, model_id, prompt_text, max_tokens);
+    metrics.lock().unwrap().record(
+        model_id,
+        prompt_len,
+        gen_len,
+        latency_ms,
+        kv_stats.peak_bytes(),
+        kv_stats.cumulative_bytes_read(),
+    );
+
+    let ts = unix_ts();
+    let resp = format!(
+        "{{\"id\":\"cmpl-opht-{ts}\",\"object\":\"text_completion\",\"created\":{ts},\"model\":{},\"choices\":[{{\"text\":{},\"index\":0,\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{prompt_len},\"completion_tokens\":{gen_len},\"total_tokens\":{}}},\"openphoton_telemetry\":{{\"latency_ms\":{:.3},\"peak_kv_bytes\":{},\"cumulative_kv_read_bytes\":{}}}}}",
+        escape_json_str(model_id),
+        escape_json_str(&text),
+        prompt_len + gen_len,
+        latency_ms,
+        kv_stats.peak_bytes(),
+        kv_stats.cumulative_bytes_read()
+    );
+    write_json(stream, 200, &resp)
+}
+
+fn write_json(stream: &mut TcpStream, status: u16, body: &str) -> std::io::Result<()> {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        _ => "Error",
+    };
+    let resp = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(resp.as_bytes())?;
+    stream.flush()
+}
+
+fn unix_ts() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Minimal pure-Rust HTTP POST/GET helper for in-process benchmarks and tests.
+pub fn http_request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> std::io::Result<String> {
+    let mut stream = TcpStream::connect(addr)?;
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes())?;
+    stream.flush()?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw)?;
+    Ok(raw
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap_or(raw))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_blueprint() -> ModelBlueprint {
+        let mut rng = Rng::seed_from_u64(9);
+        let pcfg = PhotonConfig {
+            vocab_size: ByteTokenizer::VOCAB_SIZE,
+            hidden_dim: 16,
+            intermediate_dim: 32,
+            n_heads: 4,
+            n_kv_heads: 2,
+            chunk_sizes: vec![2, 2],
+            prefix_lens: vec![2, 2],
+            enc_layers: vec![1, 1],
+            dec_layers: vec![1, 1],
+            encoder_rope_scales: vec![1.0, 1.0],
+            rope_base: 10000.0,
+            rms_eps: 1e-5,
+        };
+        let bcfg = BaselineConfig {
+            vocab_size: ByteTokenizer::VOCAB_SIZE,
+            hidden_dim: 16,
+            intermediate_dim: 32,
+            n_layers: 4,
+            n_heads: 4,
+            n_kv_heads: 2,
+            rope_base: 10000.0,
+            rms_eps: 1e-5,
+        };
+        let photon = PhotonModel::new(pcfg, &mut rng);
+        let baseline = BaselineTransformer::new(bcfg, &mut rng);
+        ModelBlueprint::from_models(&photon, &baseline, 512)
+    }
+
+    #[test]
+    fn server_handles_openai_chat_streaming_and_metrics() {
+        let handle = start_server("127.0.0.1:0", test_blueprint()).unwrap();
+        let addr = handle.addr;
+
+        let health = http_request(addr, "GET", "/health", "").unwrap();
+        assert!(health.contains("\"status\":\"ok\""));
+
+        let models = http_request(addr, "GET", "/v1/models", "").unwrap();
+        assert!(models.contains(MODEL_RECGEN));
+        assert!(models.contains(MODEL_BASELINE));
+
+        let long_prompt = "agent context log entry for openphoton benchmark. ".repeat(4);
+        let body_rec = format!(
+            "{{\"model\":\"{MODEL_RECGEN}\",\"max_tokens\":16,\"stream\":false,\"messages\":[{{\"role\":\"user\",\"content\":{}}}]}}",
+            escape_json_str(&long_prompt)
+        );
+        let r_rec = http_request(addr, "POST", "/v1/chat/completions", &body_rec).unwrap();
+        assert!(r_rec.contains("\"openphoton_telemetry\""));
+
+        // Streaming SSE mode (used by prime-agent)
+        let body_stream = format!(
+            "{{\"model\":\"{MODEL_RECGEN}\",\"max_tokens\":8,\"stream\":true,\"messages\":[{{\"role\":\"user\",\"content\":\"hello\"}}]}}"
+        );
+        let r_sse = http_request(addr, "POST", "/v1/chat/completions", &body_stream).unwrap();
+        assert!(r_sse.contains("data: [DONE]"));
+
+        // Baseline request for comparative telemetry
+        let body_base = format!(
+            "{{\"model\":\"{MODEL_BASELINE}\",\"max_tokens\":16,\"stream\":false,\"messages\":[{{\"role\":\"user\",\"content\":{}}}]}}",
+            escape_json_str(&long_prompt)
+        );
+        let _ = http_request(addr, "POST", "/v1/chat/completions", &body_base).unwrap();
+
+        let metrics_json = http_request(addr, "GET", "/v1/metrics", "").unwrap();
+        assert!(metrics_json.contains("\"recgen_vs_baseline\""));
+        assert!(metrics_json.contains("\"tpm_gain_x\""));
+
+        handle.stop();
+    }
+}
