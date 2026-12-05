@@ -6,6 +6,8 @@
 //! directly to Qwen4's 10 `full_attention` layers.
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -17,7 +19,7 @@ use serde::Deserialize;
 use tokenizers::Tokenizer;
 
 use crate::engine::{ExecutionMode, GenerationResult};
-use crate::stq::{mlx_affine_8bit_matvec, mlx_affine_8bit_row, stq_matvec, StqCodebook};
+use crate::stq::{mlx_affine_8bit_matvec, mlx_affine_8bit_row, stq_matvec_bytes, StqCodebook};
 
 const HIDDEN: usize = 2048;
 const HC_COUNT: usize = 4;
@@ -114,6 +116,186 @@ impl LayerPath {
     }
 }
 
+/// On-disk BF16 n-gram embedding table for Layer 1 PLE (`ngram-00000..00010.safetensors`).
+/// Reads only 16 × 128 BF16 = 4 KB per token via `File::seek` with zero RAM overhead.
+struct PleNgramStore {
+    files: Vec<PathBuf>,
+    /// `(file_idx, data_byte_offset)` for each of the 128 shards.
+    shards: Vec<(usize, u64)>,
+    rows_per_shard: u64,
+    dim: usize,
+    multipliers: [i64; 3],
+    vocab_sizes: [i64; 16],
+    offsets: [i64; 16],
+}
+
+impl PleNgramStore {
+    fn open(dir: &Path, trunk: &SafeTensors<'_>) -> Result<Option<Self>, String> {
+        let idx_path = dir.join("model.safetensors.index.json");
+        if !idx_path.exists() {
+            return Ok(None);
+        }
+        let idx_str = std::fs::read_to_string(&idx_path).map_err(|e| e.to_string())?;
+        let idx_json: serde_json::Value =
+            serde_json::from_str(&idx_str).map_err(|e| e.to_string())?;
+        let Some(wm) = idx_json.get("weight_map").and_then(|v| v.as_object()) else {
+            return Ok(None);
+        };
+
+        let mut shard_files: HashMap<usize, String> = HashMap::new();
+        for (k, v) in wm {
+            if let Some(rest) = k.strip_prefix(
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_",
+            ) {
+                if let Some(num_s) = rest.strip_suffix(".weight") {
+                    if let (Ok(sid), Some(fname)) = (num_s.parse::<usize>(), v.as_str()) {
+                        shard_files.insert(sid, fname.to_string());
+                    }
+                }
+            }
+        }
+        if shard_files.is_empty() {
+            return Ok(None);
+        }
+        let num_shards = shard_files.len();
+        let mut files: Vec<PathBuf> = Vec::new();
+        let mut file_map: HashMap<String, usize> = HashMap::new();
+        let mut headers: Vec<(u64, serde_json::Value)> = Vec::new();
+        let mut shards = vec![(0usize, 0u64); num_shards];
+        let mut rows_per_shard = 0u64;
+        let mut dim = 0usize;
+
+        for (sid, shard_slot) in shards.iter_mut().enumerate().take(num_shards) {
+            let fname = shard_files
+                .get(&sid)
+                .ok_or_else(|| format!("missing ngram shard {sid}"))?;
+            let fidx = if let Some(&i) = file_map.get(fname) {
+                i
+            } else {
+                let p = dir.join(fname);
+                let mut f = File::open(&p).map_err(|e| format!("open {}: {e}", p.display()))?;
+                let mut len_b = [0u8; 8];
+                f.read_exact(&mut len_b).map_err(|e| e.to_string())?;
+                let hlen = u64::from_le_bytes(len_b);
+                let mut hbuf = vec![0u8; hlen as usize];
+                f.read_exact(&mut hbuf).map_err(|e| e.to_string())?;
+                let hdr: serde_json::Value =
+                    serde_json::from_slice(&hbuf).map_err(|e| e.to_string())?;
+                let i = files.len();
+                files.push(p);
+                file_map.insert(fname.clone(), i);
+                headers.push((8 + hlen, hdr));
+                i
+            };
+            let (base_off, ref hdr) = headers[fidx];
+            let key = format!(
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{sid}.weight"
+            );
+            let info = hdr.get(&key).ok_or_else(|| format!("missing {key}"))?;
+            let start = info["data_offsets"][0].as_u64().ok_or("bad offset")?;
+            if sid == 0 {
+                rows_per_shard = info["shape"][0].as_u64().ok_or("bad shape")?;
+                dim = info["shape"][1].as_u64().ok_or("bad shape")? as usize;
+            }
+            *shard_slot = (fidx, base_off + start);
+        }
+
+        let mult_v = read_i64_vec(
+            trunk,
+            "language_model.model.layers.1.ple.ple_embedding.layer_multipliers",
+        )?;
+        let vocab_v = read_i64_vec(
+            trunk,
+            "language_model.model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes",
+        )?;
+        let off_v = read_i64_vec(
+            trunk,
+            "language_model.model.layers.1.ple.ple_embedding.ngram_heads_offsets",
+        )?;
+        let mut multipliers = [0i64; 3];
+        multipliers.copy_from_slice(&mult_v[..3]);
+        let mut vocab_sizes = [0i64; 16];
+        vocab_sizes.copy_from_slice(&vocab_v[..16]);
+        let mut offsets = [0i64; 16];
+        offsets.copy_from_slice(&off_v[..16]);
+
+        Ok(Some(Self {
+            files,
+            shards,
+            rows_per_shard,
+            dim,
+            multipliers,
+            vocab_sizes,
+            offsets,
+        }))
+    }
+
+    fn gather_token(&self, tok: u32, eos: u32, state: &mut PleState) -> Result<Vec<f32>, String> {
+        let mut mixed = (tok as i64).wrapping_mul(self.multipliers[0]);
+        let t1 = if state.seg_pos >= 1 {
+            state.prev[1]
+        } else {
+            eos
+        };
+        mixed ^= (t1 as i64).wrapping_mul(self.multipliers[1]);
+        let mut row_ids = [0i64; 16];
+        for h in 0..8 {
+            row_ids[h] = mixed.rem_euclid(self.vocab_sizes[h]) + self.offsets[h];
+        }
+        let t2 = if state.seg_pos >= 2 {
+            state.prev[0]
+        } else {
+            eos
+        };
+        mixed ^= (t2 as i64).wrapping_mul(self.multipliers[2]);
+        for h in 8..16 {
+            row_ids[h] = mixed.rem_euclid(self.vocab_sizes[h]) + self.offsets[h];
+        }
+        state.prev = [state.prev[1], tok];
+        if tok == eos {
+            state.seg_pos = 0;
+        } else {
+            state.seg_pos += 1;
+        }
+
+        let row_bytes = self.dim * 2;
+        let mut out = vec![0.0f32; 16 * self.dim];
+        let mut raw = vec![0u8; row_bytes];
+        for (h, &rid) in row_ids.iter().enumerate() {
+            let row = rid as u64;
+            let sid = (row / self.rows_per_shard) as usize;
+            let local = row % self.rows_per_shard;
+            let (fidx, base) = self.shards[sid];
+            let mut f = File::open(&self.files[fidx]).map_err(|e| e.to_string())?;
+            f.seek(SeekFrom::Start(base + local * row_bytes as u64))
+                .map_err(|e| e.to_string())?;
+            f.read_exact(&mut raw).map_err(|e| e.to_string())?;
+            let dst = &mut out[h * self.dim..(h + 1) * self.dim];
+            for (d, chunk) in raw.as_chunks::<2>().0.iter().enumerate() {
+                dst[d] = bf16::from_bits(u16::from_le_bytes(*chunk)).to_f32();
+            }
+        }
+        Ok(out)
+    }
+}
+
+struct PleState {
+    prev: [u32; 2],
+    seg_pos: usize,
+    /// Dilated causal conv1d history: `(kernel - 1) * dilation = 3 * 3 = 9` frames of `[8192]`.
+    conv_buf: Vec<Vec<f32>>,
+}
+
+impl PleState {
+    fn new(eos: u32) -> Self {
+        Self {
+            prev: [eos, eos],
+            seg_pos: 0,
+            conv_buf: vec![vec![0.0f32; HC_DIM]; 9],
+        }
+    }
+}
+
 /// Native pure-Rust Qwen4-35B-A3B + Loop-Adapter + PHOTON engine.
 pub struct Qwen4PhotonEngine {
     pub model_dir: PathBuf,
@@ -121,6 +303,7 @@ pub struct Qwen4PhotonEngine {
     trunk: Shard,
     trunk_stq: Shard,
     expert_layers: Vec<LayerPath>,
+    ple_store: Option<PleNgramStore>,
     loop_manifest: Option<LoopManifest>,
     loop_shard: Option<Shard>,
     eos_token_id: u32,
@@ -242,6 +425,10 @@ impl Qwen4PhotonEngine {
 
         let trunk = Shard::load(&dir.join("model-trunk.safetensors"))?;
         let trunk_stq = Shard::load(&dir.join("trunk-stq.safetensors"))?;
+        let ple_store = {
+            let trunk_st = trunk.tensors()?;
+            PleNgramStore::open(&dir, &trunk_st)?
+        };
 
         let mut expert_layers = Vec::with_capacity(NUM_LAYERS);
         for i in 0..NUM_LAYERS {
@@ -266,6 +453,7 @@ impl Qwen4PhotonEngine {
             trunk,
             trunk_stq,
             expert_layers,
+            ple_store,
             loop_manifest,
             loop_shard,
             eos_token_id: 248_044,
@@ -309,13 +497,17 @@ impl Qwen4PhotonEngine {
             None => None,
         };
 
-        let mut gdn_states: HashMap<usize, GdnState> = HashMap::new();
-        let mut attn_caches: HashMap<usize, FullAttnCache> = HashMap::new();
-        for l in 0..NUM_LAYERS {
-            if is_full_attn(l) {
-                attn_caches.insert(l, FullAttnCache::new());
-            } else {
-                gdn_states.insert(l, GdnState::new());
+        let mut gdn_states: HashMap<(usize, usize), GdnState> = HashMap::new();
+        let mut attn_caches: HashMap<(usize, usize), FullAttnCache> = HashMap::new();
+        let mut ple_state = PleState::new(self.eos_token_id);
+        let num_passes = self.loop_manifest.as_ref().map_or(1, |m| m.num_passes);
+        for pass in 0..num_passes {
+            for l in 0..NUM_LAYERS {
+                if is_full_attn(l) {
+                    attn_caches.insert((pass, l), FullAttnCache::new());
+                } else {
+                    gdn_states.insert((pass, l), GdnState::new());
+                }
             }
         }
 
@@ -331,6 +523,7 @@ impl Qwen4PhotonEngine {
                 &trunk_st,
                 &stq_st,
                 loop_st.as_ref(),
+                &mut ple_state,
                 &mut gdn_states,
                 &mut attn_caches,
             )? {
@@ -355,6 +548,7 @@ impl Qwen4PhotonEngine {
                 &trunk_st,
                 &stq_st,
                 loop_st.as_ref(),
+                &mut ple_state,
                 &mut gdn_states,
                 &mut attn_caches,
             )? {
@@ -395,8 +589,9 @@ impl Qwen4PhotonEngine {
         trunk: &SafeTensors<'_>,
         stq: &SafeTensors<'_>,
         loop_st: Option<&SafeTensors<'_>>,
-        gdn_states: &mut HashMap<usize, GdnState>,
-        attn_caches: &mut HashMap<usize, FullAttnCache>,
+        ple_state: &mut PleState,
+        gdn_states: &mut HashMap<(usize, usize), GdnState>,
+        attn_caches: &mut HashMap<(usize, usize), FullAttnCache>,
     ) -> Result<Option<u32>, String> {
         // 1. Token embedding (MLX 8-bit affine) -> tile into 4-stream hyper-connection [8192]
         let emb = read_mlx_8bit_row(trunk, "language_model.model.embed_tokens", token_id, HIDDEN)?;
@@ -412,7 +607,20 @@ impl Qwen4PhotonEngine {
 
         // Pre-core layers: 0..core_start
         for l in 0..core_start.min(NUM_LAYERS) {
+            if l == 1 {
+                if let Some(ple) = &self.ple_store {
+                    run_ple_step(
+                        trunk,
+                        ple,
+                        token_id as u32,
+                        self.eos_token_id,
+                        ple_state,
+                        &mut stream4,
+                    )?;
+                }
+            }
             self.run_layer(
+                0,
                 l,
                 pos,
                 mode,
@@ -435,7 +643,16 @@ impl Qwen4PhotonEngine {
                     }
                 }
                 for l in core_start..core_end {
+                    // Pre-visit cross-pass mixer hook (`loopBeforeVisit` in upstream spec)
+                    if pass > 0 {
+                        if let (Some(ls), Some(lm)) = (loop_st, &self.loop_manifest) {
+                            if lm.mixer_layers.contains(&l) {
+                                apply_loop_mixer(&mut stream4, &prev_exit, l, pass, ls)?;
+                            }
+                        }
+                    }
                     self.run_layer(
+                        pass,
                         l,
                         pos,
                         mode,
@@ -445,13 +662,6 @@ impl Qwen4PhotonEngine {
                         attn_caches,
                         &mut stream4,
                     )?;
-                    if pass > 0 {
-                        if let (Some(ls), Some(lm)) = (loop_st, &self.loop_manifest) {
-                            if lm.mixer_layers.contains(&l) {
-                                apply_loop_mixer(&mut stream4, &prev_exit, l, pass, ls)?;
-                            }
-                        }
-                    }
                 }
                 prev_exit = stream4.clone();
             }
@@ -460,6 +670,7 @@ impl Qwen4PhotonEngine {
         // Coda layers: core_end..NUM_LAYERS
         for l in core_end..NUM_LAYERS {
             self.run_layer(
+                0,
                 l,
                 pos,
                 mode,
@@ -504,13 +715,14 @@ impl Qwen4PhotonEngine {
     #[allow(clippy::too_many_arguments)]
     fn run_layer(
         &self,
+        pass: usize,
         l: usize,
         pos: usize,
         mode: ExecutionMode,
         trunk: &SafeTensors<'_>,
         stq: &SafeTensors<'_>,
-        gdn_states: &mut HashMap<usize, GdnState>,
-        attn_caches: &mut HashMap<usize, FullAttnCache>,
+        gdn_states: &mut HashMap<(usize, usize), GdnState>,
+        attn_caches: &mut HashMap<(usize, usize), FullAttnCache>,
         stream4: &mut [f32],
     ) -> Result<(), String> {
         let lp = format!("language_model.model.layers.{l}");
@@ -519,10 +731,10 @@ impl Qwen4PhotonEngine {
         let (x_attn, inj_attn) =
             hc_read(trunk, &format!("{lp}.attn_hyper_connection"), stream4, true)?;
         let attn_out = if is_full_attn(l) {
-            let cache = attn_caches.get_mut(&l).unwrap();
+            let cache = attn_caches.get_mut(&(pass, l)).unwrap();
             run_full_attention(trunk, stq, &lp, &x_attn, pos, mode, cache)?
         } else {
-            let state = gdn_states.get_mut(&l).unwrap();
+            let state = gdn_states.get_mut(&(pass, l)).unwrap();
             run_gdn_step(trunk, stq, &lp, &x_attn, state)?
         };
         hc_write(stream4, &attn_out, &inj_attn);
@@ -1085,7 +1297,8 @@ fn run_gdn_step(
         let yn = rms_norm_1d(&y_h, &norm_w, RMS_EPS);
         let z_h = &z[vh * GDN_HEAD_DIM..(vh + 1) * GDN_HEAD_DIM];
         for d in 0..GDN_HEAD_DIM {
-            let zg = z_h[d] / (1.0 + (-z_h[d]).exp());
+            // Qwen4-35B-A3B config.json sets `"output_gate_type": "sigmoid"` (not SiLU).
+            let zg = 1.0 / (1.0 + (-z_h[d]).exp());
             y_all[vh * GDN_HEAD_DIM + d] = yn[d] * zg;
         }
     }
@@ -1128,6 +1341,85 @@ fn read_bf16_vec(st: &SafeTensors<'_>, name: &str) -> Result<Vec<f32>, String> {
         .collect())
 }
 
+fn read_i64_vec(st: &SafeTensors<'_>, name: &str) -> Result<Vec<i64>, String> {
+    let tv = st
+        .tensor(name)
+        .map_err(|e| format!("missing {name}: {e}"))?;
+    Ok(tv
+        .data()
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|&c| i64::from_le_bytes(c))
+        .collect())
+}
+
+fn hc_group_norm(x: &[f32], w: &[f32]) -> Vec<f32> {
+    let mut out = vec![0.0f32; HC_DIM];
+    for s in 0..HC_COUNT {
+        let off = s * HIDDEN;
+        let ns = rms_norm_1d(&x[off..off + HIDDEN], &w[off..off + HIDDEN], RMS_EPS);
+        out[off..off + HIDDEN].copy_from_slice(&ns);
+    }
+    out
+}
+
+fn run_ple_step(
+    trunk: &SafeTensors<'_>,
+    ple: &PleNgramStore,
+    tok: u32,
+    eos: u32,
+    state: &mut PleState,
+    stream4: &mut [f32],
+) -> Result<(), String> {
+    let p = "language_model.model.layers.1.ple";
+    let emb = ple.gather_token(tok, eos, state)?;
+    let key_raw = run_mlx_8bit_proj(trunk, &format!("{p}.key_proj"), &emb, HC_DIM, HIDDEN)?;
+    let value = run_mlx_8bit_proj(trunk, &format!("{p}.value_proj"), &emb, HIDDEN, HIDDEN)?;
+
+    let norm_key_w = read_bf16_vec(trunk, &format!("{p}.norm_key.weight"))?;
+    let norm_query_w = read_bf16_vec(trunk, &format!("{p}.norm_query.weight"))?;
+    let norm_conv_w = read_bf16_vec(trunk, &format!("{p}.norm_conv.weight"))?;
+    let conv_w = read_bf16_vec(trunk, &format!("{p}.conv1d.weight"))?;
+
+    let key4 = hc_group_norm(&key_raw, &norm_key_w);
+    let query4 = hc_group_norm(stream4, &norm_query_w);
+
+    let inv_sqrt_h = 1.0 / (HIDDEN as f32).sqrt();
+    let mut gv = vec![0.0f32; HC_DIM];
+    for s in 0..HC_COUNT {
+        let off = s * HIDDEN;
+        let mut dot = 0.0f32;
+        for j in 0..HIDDEN {
+            dot += key4[off + j] * query4[off + j];
+        }
+        let gs = dot * inv_sqrt_h;
+        let signed_sqrt = gs.abs().max(1e-6).sqrt() * gs.signum();
+        let g_sig = 1.0 / (1.0 + (-signed_sqrt).exp());
+        for j in 0..HIDDEN {
+            gv[off + j] = g_sig * value[j];
+        }
+    }
+
+    let gvn = hc_group_norm(&gv, &norm_conv_w);
+    // Dilated depthwise causal conv1d: kernel=4, dilation=3 -> taps at t-9 (0), t-6 (3), t-3 (6), t (gvn)
+    let mut conv_act = vec![0.0f32; HC_DIM];
+    for ch in 0..HC_DIM {
+        let acc = state.conv_buf[0][ch] * conv_w[ch * 4]
+            + state.conv_buf[3][ch] * conv_w[ch * 4 + 1]
+            + state.conv_buf[6][ch] * conv_w[ch * 4 + 2]
+            + gvn[ch] * conv_w[ch * 4 + 3];
+        conv_act[ch] = acc / (1.0 + (-acc).exp());
+    }
+    state.conv_buf.rotate_left(1);
+    state.conv_buf[8].copy_from_slice(&gvn);
+
+    for i in 0..HC_DIM {
+        stream4[i] += gv[i] + conv_act[i];
+    }
+    Ok(())
+}
+
 fn read_f32_vec(st: &SafeTensors<'_>, name: &str) -> Result<Vec<f32>, String> {
     let tv = st
         .tensor(name)
@@ -1147,22 +1439,24 @@ fn read_mlx_8bit_row(
     row: usize,
     cols: usize,
 ) -> Result<Vec<f32>, String> {
-    let w = bytes_to_u32_vec(
-        st.tensor(&format!("{prefix}.weight"))
-            .map_err(|e| e.to_string())?
-            .data(),
-    );
-    let s = bytes_to_u16_vec(
-        st.tensor(&format!("{prefix}.scales"))
-            .map_err(|e| e.to_string())?
-            .data(),
-    );
-    let b = bytes_to_u16_vec(
-        st.tensor(&format!("{prefix}.biases"))
-            .map_err(|e| e.to_string())?
-            .data(),
-    );
-    Ok(mlx_affine_8bit_row(&w, &s, &b, row, cols))
+    let words_per_row = cols / 4;
+    let groups_per_row = cols / 64;
+    let w_bytes = st
+        .tensor(&format!("{prefix}.weight"))
+        .map_err(|e| e.to_string())?
+        .data();
+    let s_bytes = st
+        .tensor(&format!("{prefix}.scales"))
+        .map_err(|e| e.to_string())?
+        .data();
+    let b_bytes = st
+        .tensor(&format!("{prefix}.biases"))
+        .map_err(|e| e.to_string())?
+        .data();
+    let w = bytes_to_u32_vec(&w_bytes[row * words_per_row * 4..(row + 1) * words_per_row * 4]);
+    let s = bytes_to_u16_vec(&s_bytes[row * groups_per_row * 2..(row + 1) * groups_per_row * 2]);
+    let b = bytes_to_u16_vec(&b_bytes[row * groups_per_row * 2..(row + 1) * groups_per_row * 2]);
+    Ok(mlx_affine_8bit_row(&w, &s, &b, 0, cols))
 }
 
 fn run_mlx_8bit_proj(
@@ -1201,22 +1495,19 @@ fn run_stq_proj(
         .tensor(&format!("{prefix}.trellis"))
         .map_err(|e| format!("missing {prefix}.trellis: {e}"))?;
     let n = *tr_tv.shape().last().ok_or("bad trellis shape")?;
-    let trellis = bytes_to_u16_vec(tr_tv.data());
-    let suh = bytes_to_u16_vec(
-        st.tensor(&format!("{prefix}.suh"))
-            .map_err(|e| e.to_string())?
-            .data(),
-    );
-    let svh = bytes_to_u16_vec(
-        st.tensor(&format!("{prefix}.svh"))
-            .map_err(|e| e.to_string())?
-            .data(),
-    );
-    Ok(stq_matvec(
+    let suh = st
+        .tensor(&format!("{prefix}.suh"))
+        .map_err(|e| e.to_string())?
+        .data();
+    let svh = st
+        .tensor(&format!("{prefix}.svh"))
+        .map_err(|e| e.to_string())?
+        .data();
+    Ok(stq_matvec_bytes(
         x,
-        &trellis,
-        &suh,
-        &svh,
+        tr_tv.data(),
+        suh,
+        svh,
         in_dim,
         out_dim,
         n,
@@ -1238,28 +1529,201 @@ fn run_expert_proj(
         .map_err(|e| e.to_string())?
         .data();
     let per_tr = (in_dim / 16) * (out_dim / 16) * n * 2;
-    let trellis = bytes_to_u16_vec(&tr_bytes[local_idx * per_tr..(local_idx + 1) * per_tr]);
+    let trellis = &tr_bytes[local_idx * per_tr..(local_idx + 1) * per_tr];
 
     let suh_bytes = st
         .tensor(&format!("{prefix}.suh"))
         .map_err(|e| e.to_string())?
         .data();
-    let suh = bytes_to_u16_vec(&suh_bytes[local_idx * in_dim * 2..(local_idx + 1) * in_dim * 2]);
+    let suh = &suh_bytes[local_idx * in_dim * 2..(local_idx + 1) * in_dim * 2];
 
     let svh_bytes = st
         .tensor(&format!("{prefix}.svh"))
         .map_err(|e| e.to_string())?
         .data();
-    let svh = bytes_to_u16_vec(&svh_bytes[local_idx * out_dim * 2..(local_idx + 1) * out_dim * 2]);
+    let svh = &svh_bytes[local_idx * out_dim * 2..(local_idx + 1) * out_dim * 2];
 
-    Ok(stq_matvec(
+    Ok(stq_matvec_bytes(
         x,
-        &trellis,
-        &suh,
-        &svh,
+        trellis,
+        suh,
+        svh,
         in_dim,
         out_dim,
         n,
         StqCodebook::Pair1W16,
     ))
+}
+
+#[cfg(test)]
+mod diag_tests {
+    use super::*;
+
+    fn stats(v: &[f32]) -> (f32, f32, f32) {
+        let rms = (v.iter().map(|&x| x * x).sum::<f32>() / v.len() as f32).sqrt();
+        let min = v.iter().copied().fold(f32::INFINITY, f32::min);
+        let max = v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        (rms, min, max)
+    }
+
+    #[test]
+    #[ignore]
+    fn diag_qwen4_single_token_trace() {
+        let dir = PathBuf::from("/Users/mio/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw");
+        let eng = Qwen4PhotonEngine::load(&dir, None).expect("load");
+        let trunk = eng.trunk.tensors().unwrap();
+        let stq = eng.trunk_stq.tensors().unwrap();
+        let enc = eng
+            .tokenizer
+            .encode("The capital of France is", true)
+            .unwrap();
+        let ids = enc.get_ids();
+        println!("prompt_ids = {ids:?}");
+
+        let mut gdn_states: HashMap<usize, GdnState> = HashMap::new();
+        let mut attn_caches: HashMap<usize, FullAttnCache> = HashMap::new();
+        let mut ple_state = PleState::new(eng.eos_token_id);
+        for l in 0..NUM_LAYERS {
+            if is_full_attn(l) {
+                attn_caches.insert(l, FullAttnCache::new());
+            } else {
+                gdn_states.insert(l, GdnState::new());
+            }
+        }
+
+        for (pos, &tok) in ids.iter().enumerate() {
+            let emb = read_mlx_8bit_row(
+                &trunk,
+                "language_model.model.embed_tokens",
+                tok as usize,
+                HIDDEN,
+            )
+            .unwrap();
+            let mut stream4 = vec![0.0f32; HC_DIM];
+            for s in 0..HC_COUNT {
+                stream4[s * HIDDEN..(s + 1) * HIDDEN].copy_from_slice(&emb);
+            }
+            if pos == ids.len() - 1 {
+                println!(
+                    "pos={pos} tok={tok} emb stats={:?} first4={:?}",
+                    stats(&emb),
+                    &emb[..4]
+                );
+            }
+            for l in 0..NUM_LAYERS {
+                if l == 1 {
+                    if let Some(ple) = &eng.ple_store {
+                        run_ple_step(
+                            &trunk,
+                            ple,
+                            tok,
+                            eng.eos_token_id,
+                            &mut ple_state,
+                            &mut stream4,
+                        )
+                        .unwrap();
+                    }
+                }
+                let lp = format!("language_model.model.layers.{l}");
+                let (x_attn, inj_attn) = hc_read(
+                    &trunk,
+                    &format!("{lp}.attn_hyper_connection"),
+                    &stream4,
+                    true,
+                )
+                .unwrap();
+                let attn_out = if is_full_attn(l) {
+                    run_full_attention(
+                        &trunk,
+                        &stq,
+                        &lp,
+                        &x_attn,
+                        pos,
+                        ExecutionMode::Baseline,
+                        attn_caches.get_mut(&l).unwrap(),
+                    )
+                    .unwrap()
+                } else {
+                    run_gdn_step(&trunk, &stq, &lp, &x_attn, gdn_states.get_mut(&l).unwrap())
+                        .unwrap()
+                };
+                hc_write(&mut stream4, &attn_out, &inj_attn);
+                let (x_mlp, inj_mlp) = hc_read(
+                    &trunk,
+                    &format!("{lp}.mlp_hyper_connection"),
+                    &stream4,
+                    true,
+                )
+                .unwrap();
+                let mlp_out = eng.run_moe(&trunk, &stq, l, &lp, &x_mlp).unwrap();
+                hc_write(&mut stream4, &mlp_out, &inj_mlp);
+                if pos == ids.len() - 1 && (l < 5 || l == 19 || l == 39) {
+                    println!(
+                        "L{l:02}: x_attn={:?} inj_a={:?} attn_out={:?} mlp_out={:?} stream={:?}",
+                        stats(&x_attn).0,
+                        inj_attn,
+                        stats(&attn_out).0,
+                        stats(&mlp_out).0,
+                        stats(&stream4).0
+                    );
+                }
+            }
+            if pos == ids.len() - 1 {
+                let (collapsed, _) = hc_read(
+                    &trunk,
+                    "language_model.model.hyper_connection_mixer",
+                    &stream4,
+                    false,
+                )
+                .unwrap();
+                println!("collapsed stats={:?}", stats(&collapsed));
+                let logits = run_stq_proj(
+                    &stq,
+                    "language_model.lm_head",
+                    &collapsed,
+                    HIDDEN,
+                    VOCAB_SIZE,
+                )
+                .unwrap();
+                println!("logits stats={:?}", stats(&logits));
+                let mut pairs: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
+                pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+                for &(id, val) in pairs.iter().take(10) {
+                    let s = eng
+                        .tokenizer
+                        .decode(&[id as u32], false)
+                        .unwrap_or_default();
+                    println!("  top tok {id:6} ({val:8.3}): {s:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn diag_qwen4_looped_generation() {
+        let dir = PathBuf::from("/Users/mio/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw");
+        let loop_dir = PathBuf::from("/Users/mio/work/salami/qwen4-35b-loop/sushi/default_t3");
+        let eng = Qwen4PhotonEngine::load(&dir, Some(&loop_dir)).expect("load looped qwen4");
+        let res = eng
+            .generate(
+                "The capital of France is",
+                12,
+                ExecutionMode::PhotonRecGen {
+                    local_window: 16,
+                    chunk_size: 4,
+                    global_interval: 4,
+                },
+            )
+            .expect("generate");
+        println!(
+            "LOOPED PHOTON OUTPUT ({:.1} ms, {} tok): {:?}",
+            res.latency_ms, res.completion_tokens, res.text
+        );
+        assert!(
+            res.text.contains("Paris"),
+            "expected 'Paris' in output, got: {:?}",
+            res.text
+        );
+    }
 }

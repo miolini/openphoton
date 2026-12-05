@@ -6,6 +6,23 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 16: Full Numerical Parity for Native Pure-Rust Looped `Qwen4-35B-A3B` (`default_t3`) + Layer 1 PLE + Zero-Copy STQ
+- **Summary:**
+  - Audited every Qwen4-35B-A3B kernel against upstream `beamivalice/sushi` (`qwen4_config.zig`, `qwen4_hc.zig`, `qwen4_gdn.zig`, `gdn_decode.zig`, `qwen4_attn.zig`, `qwen4_forward.zig`, `qwen4_exp.zig`, `ngram_store.zig`).
+  - **Fixed GDN output gate (`run_gdn_step`):** Qwen4-35B-A3B sets `"output_gate_type": "sigmoid"` (not SiLU), fixing activation blow-up across all 30 Gated-DeltaNet layers.
+  - **Implemented Layer 1 PLE (`PleNgramStore` + `run_ple_step`):** On-demand pure-Rust `File::seek` BF16 lookup across all 128 n-gram shards (`ngram-00000..00010.safetensors`, 4 KB/token, 0 extra RAM), signed-sqrt gate, `hcGroupNorm`, and dilated depthwise causal `conv1d` (`kernel=4, dilation=3`).
+  - **Fixed 3-pass loop adapter state isolation:** Keyed `GdnState` and `FullAttnCache` by `(pass, layer_idx)` and moved `apply_loop_mixer` to pre-visit order (`loopBeforeVisit`).
+  - **Zero-copy STQ & single-row embedding reads:** Added `stq_matvec_bytes` (eliminating ~700 MB/token of `u16` copies) and single-row slicing in `read_mlx_8bit_row` (eliminating 508 MB/token of `embed_tokens` copies).
+  - **Verified coherent live output** (100% pure Rust, zero `sushi` server):
+    - Base Qwen4-35B-A3B trace on `"The capital of France is"`: top-1 token `" Paris"` (logit `17.023`).
+    - 3-pass Looped Qwen4-35B-A3B (`default_t3`) + `PhotonRecGen`: `" Paris. The capital of Spain is Madrid. The capital of"`.
+    - Live `/v1/chat/completions` on `http://localhost:8090` (`openphoton-recgen`): `"The user asks a simple factual question and wants a one-sentence answer."`.
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all 20 tests passed, 0 warnings.
+  - `cargo test --release -p openphoton-metal diag_qwen4_looped_generation -- --ignored --nocapture` — passed.
+- **Next Planned Task:**
+  - Port `stq_matvec_bytes` and batched prefill GEMM to native Rust Metal GPU compute shaders for interactive `prime-agent` speeds (~25+ tok/s on M2 Pro).
+
 ### [2026-12-05] Task 10: README Infographic Banner
 - **Summary:**
   - Generated ultra-minimalist flat-vector monochrome banner (`assets/openphoton-banner.jpg`) on matte black with minimal typography (`OpenPhoton`, `O(T)` → `O(T/C)`), pure geometric hierarchy + recursive apex loop, and a single highlighted root-to-leaf active decode path (no sibling blocks simultaneously bright white).

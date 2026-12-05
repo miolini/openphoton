@@ -404,6 +404,124 @@ pub fn stq_matvec(
     y
 }
 
+#[inline]
+fn word_u32_bytes(bytes: &[u8], index: usize) -> u32 {
+    let off = index * 4;
+    u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+}
+
+/// Zero-copy unpack of 256 tail-biting 16-bit codewords directly from little-endian `u16` bytes.
+#[inline]
+pub fn unpack_tile_bytes(bytes: &[u8], n: usize, out: &mut [u16; TILE_VALUES]) {
+    let word_count = n / 2;
+    let total = TILE * n;
+    for thread in 0..128 {
+        let e0 = ((thread * 2 + 1) * n) >> 4;
+        let e1 = ((thread * 2 + 2) * n) >> 4;
+        let bit0 = e0 + total - 16;
+        let bit2 = e1 + total;
+        let index0 = bit0 / 32;
+        let index1 = (bit2 - 1) / 32;
+        let shift = (index1 + 1) * 32 - bit2;
+        let merged = ((word_u32_bytes(bytes, index0 % word_count) as u64) << 32)
+            | (word_u32_bytes(bytes, index1 % word_count) as u64);
+        let funnel = (merged >> shift) as u32;
+        let fresh = e1 - e0;
+        out[thread * 2] = ((funnel >> fresh) & 0xFFFF) as u16;
+        out[thread * 2 + 1] = (funnel & 0xFFFF) as u16;
+    }
+}
+
+#[inline]
+pub fn decode_tile_bytes(
+    bytes: &[u8],
+    n: usize,
+    codebook: StqCodebook,
+    out: &mut [f32; TILE_VALUES],
+) {
+    let mut cws = [0u16; TILE_VALUES];
+    unpack_tile_bytes(bytes, n, &mut cws);
+    match codebook {
+        StqCodebook::Spec1W15 => {
+            for (i, &cw) in cws.iter().enumerate() {
+                out[TC_PERM[i]] = decode_spec1_w15(cw, n);
+            }
+        }
+        StqCodebook::Pair1W16 => {
+            for j in 0..(TILE_VALUES / 2) {
+                let w = decode_pair1_w16(cws[2 * j + 1], n);
+                out[TC_PERM[2 * j]] = w[0];
+                out[TC_PERM[2 * j + 1]] = w[1];
+            }
+        }
+    }
+}
+
+/// Zero-copy streaming matrix-vector product `y = x @ W` directly on safetensors byte slices.
+#[allow(clippy::too_many_arguments)]
+pub fn stq_matvec_bytes(
+    x: &[f32],
+    trellis_bytes: &[u8],
+    suh_bytes: &[u8],
+    svh_bytes: &[u8],
+    in_dim: usize,
+    out_dim: usize,
+    n: usize,
+    codebook: StqCodebook,
+) -> Vec<f32> {
+    let it = in_dim / TILE;
+    let ot = out_dim / TILE;
+    let tile_bytes = n * 2;
+
+    let mut sc = vec![0.0f32; in_dim];
+    for i in 0..in_dim {
+        let su =
+            f16::from_bits(u16::from_le_bytes([suh_bytes[i * 2], suh_bytes[i * 2 + 1]])).to_f32();
+        sc[i] = x[i] * su;
+    }
+    for blk in sc.as_chunks_mut::<HAD_DIM>().0 {
+        hadamard128(blk);
+    }
+
+    let mut y = vec![0.0f32; out_dim];
+    y.par_chunks_exact_mut(HAD_DIM)
+        .enumerate()
+        .for_each(|(ob, y_blk)| {
+            let mut tile = [0.0f32; TILE_VALUES];
+            for tn_rel in 0..(HAD_DIM / TILE) {
+                let tn = ob * (HAD_DIM / TILE) + tn_rel;
+                let y_sub = &mut y_blk[tn_rel * TILE..(tn_rel + 1) * TILE];
+                for tk in 0..it {
+                    let off = (tk * ot + tn) * tile_bytes;
+                    decode_tile_bytes(
+                        &trellis_bytes[off..off + tile_bytes],
+                        n,
+                        codebook,
+                        &mut tile,
+                    );
+                    let sc_sub = &sc[tk * TILE..(tk + 1) * TILE];
+                    for r in 0..TILE {
+                        let sv = sc_sub[r];
+                        let t_row = &tile[r * TILE..(r + 1) * TILE];
+                        for c in 0..TILE {
+                            y_sub[c] += sv * t_row[c];
+                        }
+                    }
+                }
+            }
+            hadamard128(y_blk);
+            let sv_off = ob * HAD_DIM;
+            for (j, y_val) in y_blk.iter_mut().enumerate().take(HAD_DIM) {
+                let b_idx = (sv_off + j) * 2;
+                let sv =
+                    f16::from_bits(u16::from_le_bytes([svh_bytes[b_idx], svh_bytes[b_idx + 1]]))
+                        .to_f32();
+                *y_val *= sv;
+            }
+        });
+    y
+}
+
 /// Decodes an entire STQ matrix into dense `[in_dim, out_dim]` f32 (for testing & small projections).
 pub fn stq_decode_dense(
     trellis: &[u16],
