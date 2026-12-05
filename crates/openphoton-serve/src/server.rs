@@ -10,7 +10,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use openphoton_core::{KvStats, Rng};
 use openphoton_metal::qwen4_gpu::SamplingParams;
-use openphoton_metal::{ExecutionMode, MetalPhotonEngine, Qwen4PhotonEngine};
+use openphoton_metal::{
+    ExecutionMode, MetalPhotonEngine, Qwen4PhotonDerivedEngine, Qwen4PhotonEngine,
+};
 use openphoton_model::{BaselineConfig, BaselineTransformer, PhotonConfig, PhotonModel};
 use openphoton_train::ByteTokenizer;
 
@@ -161,6 +163,10 @@ pub enum InferenceBackend {
     Qwen4Native {
         engine: Arc<Mutex<Qwen4PhotonEngine>>,
     },
+    /// True Derived OpenPhoton Model (Frozen Looped Qwen4-35B Coarse Trunk + Distilled PHOTON Shell).
+    Qwen4PhotonDerived {
+        engine: Arc<Mutex<Qwen4PhotonDerivedEngine>>,
+    },
     Upstream {
         addr: String,
         model_id: String,
@@ -301,6 +307,17 @@ fn handle_connection(
                         json.pop();
                         json.push_str(&format!(
                             ",\"prefix_cache\":{{\"hits\":{hits},\"tokens_saved\":{saved}}}}}"
+                        ));
+                    }
+                }
+            } else if let InferenceBackend::Qwen4PhotonDerived { engine } = backend {
+                if let Ok(eng) = engine.try_lock() {
+                    let (hits, saved) = eng.prefix_cache_stats();
+                    if json.ends_with('}') {
+                        json.pop();
+                        json.push_str(&format!(
+                            ",\"derived_photon\":true,\"chunk_size\":{},\"prefix_cache\":{{\"hits\":{hits},\"tokens_saved\":{saved}}}}}",
+                            eng.shell.cfg.chunk_size
                         ));
                     }
                 }
@@ -614,6 +631,40 @@ fn run_inference(
                 ),
             }
         }
+        InferenceBackend::Qwen4PhotonDerived { engine } => {
+            let mode = match model_id {
+                MODEL_BASELINE => ExecutionMode::Baseline,
+                MODEL_HIERGEN => ExecutionMode::default_hiergen(),
+                _ => ExecutionMode::default_recgen(),
+            };
+            let formatted = match chat_messages {
+                Some(msgs) => Qwen4PhotonEngine::format_chat_prompt(msgs),
+                None => prompt_text.to_string(),
+            };
+            let eng = engine.lock().unwrap();
+            let res = if matches!(mode, ExecutionMode::Baseline) {
+                eng.trunk
+                    .generate(&formatted, max_tokens.clamp(1, 256), mode)
+            } else {
+                eng.generate(&formatted, max_tokens.clamp(1, 256), mode)
+            };
+            match res {
+                Ok(res) => (
+                    res.text,
+                    res.prompt_tokens,
+                    res.completion_tokens,
+                    res.kv_stats,
+                    res.latency_ms,
+                ),
+                Err(e) => (
+                    format!("OpenPhoton Derived error: {e}"),
+                    0,
+                    0,
+                    KvStats::default(),
+                    0.0,
+                ),
+            }
+        }
         InferenceBackend::Upstream { .. } => {
             unreachable!("Upstream backend is handled directly in handle_chat_completions")
         }
@@ -864,6 +915,229 @@ fn handle_chat_completions(
     let raw_tools = extract_raw_tools_json(body);
     let ts = unix_ts();
     let id = format!("chatcmpl-opht-{ts}");
+
+    // Derived OpenPhoton Model path (Frozen 35B Looped Coarse Trunk T/C + Distilled PHOTON Shell)!
+    if let InferenceBackend::Qwen4PhotonDerived { engine } = backend {
+        let mode = match model_id {
+            MODEL_BASELINE => ExecutionMode::Baseline,
+            MODEL_HIERGEN => ExecutionMode::default_hiergen(),
+            _ => ExecutionMode::default_recgen(),
+        };
+        let enable_thinking = req
+            .get("enable_thinking")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| {
+                req.get("reasoning_effort")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|e| e != "none" && e != "off")
+            });
+        let formatted = Qwen4PhotonEngine::format_chat_prompt_with_tools(
+            &msgs,
+            raw_tools.as_deref(),
+            enable_thinking,
+        );
+        let req_t0 = Instant::now();
+        eprintln!(
+            "[REQ-DERIVED] /v1/chat/completions model={model_id} stream={is_stream} msgs={} tools={} chars={} max_tokens={max_tokens}",
+            msgs.len(),
+            raw_tools.is_some(),
+            formatted.len(),
+        );
+        if is_stream {
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+            stream.write_all(headers.as_bytes())?;
+            let role_chunk = format!(
+                "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\"}},\"finish_reason\":null}}]}}\n\n",
+                escape_json_str(&id),
+                escape_json_str(model_id),
+            );
+            stream.write_all(role_chunk.as_bytes())?;
+            stream.flush()?;
+
+            let mut stream_hb = stream.try_clone()?;
+            let eng = engine.lock().unwrap();
+            let has_tools = raw_tools.is_some();
+            let mut on_prog = |done: usize, total: usize| {
+                let secs = req_t0.elapsed().as_secs_f64();
+                eprintln!(
+                    "[PREFILL-DERIVED] {done}/{total} ({:.0}%) elapsed={secs:.1}s ({:.1} eff tok/s)",
+                    (done as f64 / total.max(1) as f64) * 100.0,
+                    done as f64 / secs.max(0.001),
+                );
+                let hb = format!(": prefill {done}/{total}\n\n");
+                stream_hb.write_all(hb.as_bytes()).is_ok() && stream_hb.flush().is_ok()
+            };
+            let mut on_tok = |delta: &str| {
+                if has_tools && delta.contains("<tool_call>") {
+                    return true;
+                }
+                let chunk = format!(
+                    "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
+                    escape_json_str(&id),
+                    escape_json_str(model_id),
+                    escape_json_str(delta),
+                );
+                stream.write_all(chunk.as_bytes()).is_ok() && stream.flush().is_ok()
+            };
+            let res = if matches!(mode, ExecutionMode::Baseline) {
+                eng.trunk.generate_stream_with_progress(
+                    &formatted,
+                    max_tokens,
+                    mode,
+                    &sampling,
+                    &mut on_prog,
+                    &mut on_tok,
+                )
+            } else {
+                eng.generate_stream_with_progress(
+                    &formatted,
+                    max_tokens,
+                    mode,
+                    &sampling,
+                    &mut on_prog,
+                    &mut on_tok,
+                )
+            };
+            match res {
+                Ok(gen) => {
+                    eprintln!(
+                        "[DONE-DERIVED] model={model_id} prompt={} gen={} latency={:.1}ms preview={:?}",
+                        gen.prompt_tokens,
+                        gen.completion_tokens,
+                        gen.latency_ms,
+                        gen.text.chars().take(80).collect::<String>(),
+                    );
+                    metrics.lock().unwrap().record(
+                        model_id,
+                        gen.prompt_tokens,
+                        gen.completion_tokens,
+                        gen.latency_ms,
+                        gen.kv_stats.peak_bytes(),
+                        gen.kv_stats.cumulative_bytes_read(),
+                    );
+                    let (_, calls) = parse_qwen4_tool_calls(&gen.text);
+                    if !calls.is_empty() {
+                        for (i, (name, args)) in calls.iter().enumerate() {
+                            let tc_chunk = format!(
+                                "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{i},\"id\":\"call_{ts}_{i}\",\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}]}},\"finish_reason\":null}}]}}\n\n",
+                                escape_json_str(&id),
+                                escape_json_str(model_id),
+                                escape_json_str(name),
+                                escape_json_str(args),
+                            );
+                            let _ = stream.write_all(tc_chunk.as_bytes());
+                        }
+                    }
+                    let finish_reason = if calls.is_empty() {
+                        "stop"
+                    } else {
+                        "tool_calls"
+                    };
+                    let end_chunk = format!(
+                        "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\ndata: [DONE]\n\n",
+                        escape_json_str(&id),
+                        escape_json_str(model_id),
+                        gen.prompt_tokens,
+                        gen.completion_tokens,
+                        gen.prompt_tokens + gen.completion_tokens,
+                    );
+                    stream.write_all(end_chunk.as_bytes())?;
+                    return stream.flush();
+                }
+                Err(e) => {
+                    eprintln!("[ERR-DERIVED] stream error: {e}");
+                    let err_chunk = format!(
+                        "data: {{\"error\":{}}}\n\ndata: [DONE]\n\n",
+                        escape_json_str(&e)
+                    );
+                    stream.write_all(err_chunk.as_bytes())?;
+                    return stream.flush();
+                }
+            }
+        } else {
+            let eng = engine.lock().unwrap();
+            let res = if matches!(mode, ExecutionMode::Baseline) {
+                eng.trunk
+                    .generate_stream(&formatted, max_tokens, mode, &sampling, |_| true)
+            } else {
+                eng.generate_stream_with_progress(
+                    &formatted,
+                    max_tokens,
+                    mode,
+                    &sampling,
+                    |_, _| true,
+                    |_| true,
+                )
+            };
+            match res {
+                Ok(gen) => {
+                    metrics.lock().unwrap().record(
+                        model_id,
+                        gen.prompt_tokens,
+                        gen.completion_tokens,
+                        gen.latency_ms,
+                        gen.kv_stats.peak_bytes(),
+                        gen.kv_stats.cumulative_bytes_read(),
+                    );
+                    let (clean_content, calls) = parse_qwen4_tool_calls(&gen.text);
+                    let (msg_json, finish_reason) = if calls.is_empty() {
+                        (
+                            format!(
+                                "{{\"role\":\"assistant\",\"content\":{}}}",
+                                escape_json_str(&clean_content)
+                            ),
+                            "stop",
+                        )
+                    } else {
+                        let tc_items: Vec<String> = calls
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (name, args))| {
+                                format!(
+                                    "{{\"id\":\"call_{ts}_{i}\",\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}",
+                                    escape_json_str(name),
+                                    escape_json_str(args)
+                                )
+                            })
+                            .collect();
+                        (
+                            format!(
+                                "{{\"role\":\"assistant\",\"content\":{},\"tool_calls\":[{}]}}",
+                                if clean_content.is_empty() {
+                                    "null".to_string()
+                                } else {
+                                    escape_json_str(&clean_content)
+                                },
+                                tc_items.join(",")
+                            ),
+                            "tool_calls",
+                        )
+                    };
+                    let resp = format!(
+                        "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"message\":{msg_json},\"finish_reason\":\"{finish_reason}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"openphoton_telemetry\":{{\"derived_photon\":true,\"chunk_size\":{},\"latency_ms\":{:.3},\"peak_kv_bytes\":{},\"cumulative_kv_read_bytes\":{}}}}}",
+                        escape_json_str(&id),
+                        escape_json_str(model_id),
+                        gen.prompt_tokens,
+                        gen.completion_tokens,
+                        gen.prompt_tokens + gen.completion_tokens,
+                        eng.shell.cfg.chunk_size,
+                        gen.latency_ms,
+                        gen.kv_stats.peak_bytes(),
+                        gen.kv_stats.cumulative_bytes_read(),
+                    );
+                    return write_json(stream, 200, &resp);
+                }
+                Err(e) => {
+                    return write_json(
+                        stream,
+                        500,
+                        &format!("{{\"error\":{}}}", escape_json_str(&e)),
+                    );
+                }
+            }
+        }
+    }
 
     // Native Metal GPU Qwen4-35B-A3B path: real token-by-token SSE streaming, sampling, prefix cache, and tool calling!
     if let InferenceBackend::Qwen4Native { engine } = backend {

@@ -6,6 +6,22 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 23: True Derived OpenPhoton Model from Frozen Looped `Qwen4-35B-A3B` (H2 Architecture, Metal Distillation, `RecGen`/`HierGen` Engine & Serving)
+- **Summary:**
+  - Re-verified original PHOTON paper (`arXiv:2512.20687`) and Fujitsu's December 4, 2026 Kozuchi PHOTON Transformer-conversion announcement (`C_l` bottom-up chunking, `R_l` context converter prefix expansion, strictly bounded `R_l + C_l` local decoder attention with discarded local KV, `RecGen` vs `HierGen`, and `L_rec = 1 - cos` bottleneck recursive consistency).
+  - Implemented `crates/openphoton-metal/src/photon_derived.rs` (`PhotonShell`, `PhotonShellConfig`, `PhotonShellWeights`, `distill_qwen4_to_photon`, `Qwen4PhotonDerivedEngine`) and exposed coarse-trunk hooks on `Qwen4PhotonEngine` (`embed_tokens`, `project_lm_head`, `new_coarse_state`, `forward_embeddings_hidden`):
+    - **H2 Frozen Heavy 35B Coarse Trunk + Distilled Thin Hierarchical Shell (`C_1 = 4, R_1 = 4, d_loc = 384, 2 local layers, 8.48M shell params`):**
+      - The 35B Looped Qwen4-35B-A3B coarse trunk runs **only once every `C_1 = 4` tokens (`T / 4` steps)** during both prefill and decode.
+      - The lightweight Local Decoder operates strictly on window `<= R_1 + C_1 = 8` (local KV discarded at every chunk boundary) and predicts `hat_A_g^(1)` via its Recursive Consistency Head (`L_rec`) for true `RecGen` (zero bottom-up re-encoding).
+      - Exports/loads standard `photon_config.json` + `photon_shell.safetensors` (32 MB).
+  - Added CLI `openphoton convert-qwen4` (`--qwen4-dir`, `--loop-dir`, `--chunk-size`, `--local-dim`, `--steps`, `--corpus`, `--out`) and `openphoton serve --photon-shell <DIR>` (`InferenceBackend::Qwen4PhotonDerived` serving `openphoton-recgen`, `openphoton-hiergen`, and `openphoton-baseline` side-by-side on `:8090`).
+  - **Measured Distillation & Inference Results (Apple M2 Pro, `models/qwen4-35b-looped-photon`):**
+    - 500-step pure-Rust + Metal GPU distillation (frozen bit-exact chunker): Hidden cosine similarity `0.1630 -> 0.8902`, Hidden MSE `10.0113 -> 1.0239`, PHOTON `L_rec`: `1.0139 -> 0.0462` (`extract=20.3s, distill=176.5s`).
+    - Long-context (`285 tok -> 16 gen`): **Derived RecGen `3.03s` vs Baseline `7.47s` (`2.46×` wall-clock speedup)** and **`4.05×` smaller peak KV cache** (`5.45 MB` vs `22.12 MB`).
+    - Live `:8090` `/v1/metrics`: `"derived_photon": true, "chunk_size": 4`, `6.13×` KV read reduction, `12.87×` TPM gain on `openphoton-recgen` vs `openphoton-baseline`.
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **27 tests passed** (including 3 new derived shell invariant tests: `derived_shell_strict_causality`, `derived_shell_bounded_local_attention_and_recgen_equivalence`, `derived_shell_safetensors_roundtrip`), 0 warnings.
+
 ### [2026-12-05] Task 22: Live `prime-agent` 12k-Token End-to-End Verification, Non-Blocking `/v1/metrics` & Live Request Telemetry
 - **Summary:**
   - Converted `prefix_cache_hits` and `prefix_cache_tokens_saved` in `Qwen4PhotonEngine` to lock-free `AtomicU64` and used `try_lock()` in `GET /v1/metrics` so telemetry requests never block behind an active prefill.

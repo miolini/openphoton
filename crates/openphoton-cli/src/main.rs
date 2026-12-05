@@ -9,7 +9,10 @@ use std::time::Instant;
 
 use openphoton_convert::{convert_and_distill, ConversionStrategy, DistillConfig};
 use openphoton_core::Rng;
-use openphoton_metal::{MetalPhotonEngine, Qwen4PhotonEngine};
+use openphoton_metal::{
+    default_distill_corpus, distill_qwen4_to_photon, ExecutionMode, MetalPhotonEngine,
+    PhotonShellConfig, Qwen4PhotonDerivedEngine, Qwen4PhotonEngine,
+};
 use openphoton_model::{BaselineConfig, BaselineTransformer, PhotonConfig, PhotonModel};
 use openphoton_serve::{
     http_request, prime_agent_models_json, serve_blocking, start_server, InferenceBackend,
@@ -31,6 +34,8 @@ fn print_usage() {
                                                                 Load a saved .opht checkpoint and generate text\n  \
            convert [--strategy h1|h1-multi|h2] [--corpus F] [--teacher-steps N] [--distill-steps N] [--out P]\n  \
                                                                 Train baseline Transformer and convert to PHOTON\n  \
+           convert-qwen4 --qwen4-dir D [--loop-dir L] [--chunk-size 4] [--local-dim 256] [--steps 200] --out O\n  \
+                                                                Distill a true H2 Derived OpenPhoton model from Looped Qwen4-35B\n  \
            verify-recgen                                        Verify RecGen == HierGen exactness & KV reduction\n  \
            bench [--prompt N] [--gen N]                         Benchmark Baseline vs HierGen vs RecGen\n  \
            serve [--host H] [--port P] [--checkpoint F] [--chunk-sizes 4,4] [--max-context N]\n  \
@@ -430,11 +435,153 @@ fn build_server_blueprint(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn cmd_convert_qwen4(
+    qwen4_dir: &str,
+    loop_dir: &str,
+    chunk_size: usize,
+    local_dim: usize,
+    steps: usize,
+    corpus_path: &str,
+    out_dir: &str,
+) {
+    assert!(!qwen4_dir.is_empty(), "convert-qwen4 requires --qwen4-dir");
+    assert!(!out_dir.is_empty(), "convert-qwen4 requires --out");
+    let lp = if loop_dir.is_empty() {
+        None
+    } else {
+        Some(Path::new(loop_dir))
+    };
+    println!(
+        "[convert-qwen4] Loading frozen Looped Qwen4-35B-A3B teacher from '{qwen4_dir}' (loop={:?})...",
+        lp
+    );
+    let teacher = Arc::new(
+        Qwen4PhotonEngine::load(qwen4_dir, lp)
+            .unwrap_or_else(|e| panic!("failed to load Qwen4 teacher: {e}")),
+    );
+    let corpus_texts = if corpus_path.is_empty() {
+        default_distill_corpus()
+    } else {
+        let raw = fs::read_to_string(corpus_path)
+            .unwrap_or_else(|e| panic!("failed to read corpus '{corpus_path}': {e}"));
+        raw.split("\n\n")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let cfg = PhotonShellConfig {
+        chunk_size,
+        local_dim,
+        local_inter: local_dim * 2,
+        local_heads: (local_dim / 64).max(2),
+        ..Default::default()
+    };
+    let (_shell, report) = distill_qwen4_to_photon(
+        &teacher,
+        qwen4_dir,
+        lp.map(|p| p.display().to_string()),
+        &corpus_texts,
+        cfg,
+        steps,
+        3e-3,
+        out_dir,
+    )
+    .unwrap_or_else(|e| panic!("distillation failed: {e}"));
+
+    println!("\n=== Derived OpenPhoton Conversion Report ===");
+    println!("  Output dir:   {out_dir}");
+    println!(
+        "  Corpus:       {} tokens ({} coarse chunks, C_1={chunk_size})",
+        report.corpus_tokens, report.coarse_chunks
+    );
+    println!(
+        "  Hidden Cos:   {:.4} -> {:.4}",
+        report.initial_hidden_cos, report.final_hidden_cos
+    );
+    println!(
+        "  Hidden MSE:   {:.4} -> {:.4}",
+        report.initial_hidden_mse, report.final_hidden_mse
+    );
+    println!(
+        "  L_rec (cos):  {:.4} -> {:.4}",
+        report.initial_rec_loss, report.final_rec_loss
+    );
+    println!(
+        "  Timing:       extract={:.1}s, distill={:.1}s",
+        report.extract_secs, report.train_secs
+    );
+
+    // Immediate live benchmark: Derived RecGen & HierGen vs Baseline Looped Qwen4-35B!
+    let derived = Qwen4PhotonDerivedEngine::load(out_dir, Arc::clone(&teacher))
+        .expect("reload derived model");
+    let test_prompt = "<|im_start|>system\nYou are a helpful AI assistant.<|im_end|>\n<|im_start|>user\nWhat is the capital of France? Answer in one word.<|im_end|>\n<|im_start|>assistant\n<think></think>";
+    let res_rec = derived
+        .generate(test_prompt, 12, ExecutionMode::default_recgen())
+        .expect("derived recgen");
+    let res_hier = derived
+        .generate(test_prompt, 12, ExecutionMode::default_hiergen())
+        .expect("derived hiergen");
+    let res_base = teacher
+        .generate(test_prompt, 12, ExecutionMode::Baseline)
+        .expect("baseline");
+    println!(
+        "  Derived RecGen  ({:.1}ms, peak_kv={} B): {:?}",
+        res_rec.latency_ms,
+        res_rec.kv_stats.peak_bytes(),
+        res_rec.text
+    );
+    println!(
+        "  Derived HierGen ({:.1}ms, peak_kv={} B): {:?}",
+        res_hier.latency_ms,
+        res_hier.kv_stats.peak_bytes(),
+        res_hier.text
+    );
+    println!(
+        "  Baseline Qwen4  ({:.1}ms, peak_kv={} B): {:?}",
+        res_base.latency_ms,
+        res_base.kv_stats.peak_bytes(),
+        res_base.text
+    );
+
+    // Long-context prefill + multi-token decode speedup comparison (256+ tokens -> 16 gen tokens)
+    let long_sys = "You are an expert Rust systems engineer. ".repeat(32);
+    let long_prompt = format!(
+        "<|im_start|>system\n{long_sys}<|im_end|>\n<|im_start|>user\nExplain PHOTON hierarchical autoregressive modeling in two sentences.<|im_end|>\n<|im_start|>assistant\n<think></think>"
+    );
+    let lr_rec = derived
+        .generate(&long_prompt, 16, ExecutionMode::default_recgen())
+        .expect("long recgen");
+    let lr_base = teacher
+        .generate(&long_prompt, 16, ExecutionMode::Baseline)
+        .expect("long baseline");
+    println!(
+        "\n=== Long-Context Speedup (prompt={} tok, gen={} tok) ===",
+        lr_base.prompt_tokens, lr_base.completion_tokens
+    );
+    println!(
+        "  Derived RecGen: {:.1} ms | peak_kv={} B ({:.2}x smaller) | speedup={:.2}x | out={:?}",
+        lr_rec.latency_ms,
+        lr_rec.kv_stats.peak_bytes(),
+        lr_base.kv_stats.peak_bytes() as f64 / lr_rec.kv_stats.peak_bytes().max(1) as f64,
+        lr_base.latency_ms / lr_rec.latency_ms.max(0.1),
+        lr_rec.text
+    );
+    println!(
+        "  Baseline Qwen4: {:.1} ms | peak_kv={} B | out={:?}",
+        lr_base.latency_ms,
+        lr_base.kv_stats.peak_bytes(),
+        lr_base.text
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn cmd_serve(
     host: &str,
     port: u16,
     qwen4_dir: &str,
     loop_dir: &str,
+    photon_shell: &str,
     upstream: &str,
     upstream_model: &str,
     model_dir: &str,
@@ -455,6 +602,23 @@ fn cmd_serve(
         );
         let engine = Qwen4PhotonEngine::load(qwen4_dir, lp)
             .unwrap_or_else(|e| panic!("failed to load native Qwen4-35B-A3B: {e}"));
+        if !photon_shell.is_empty() {
+            let derived = Qwen4PhotonDerivedEngine::load(photon_shell, Arc::new(engine))
+                .unwrap_or_else(|e| {
+                    panic!("failed to load derived PHOTON shell '{photon_shell}': {e}")
+                });
+            println!(
+                "Loaded DERIVED OpenPhoton model from '{photon_shell}' (C_1={}, R_1={}, 35B Looped Coarse Trunk runs T/{} steps!)",
+                derived.shell.cfg.chunk_size,
+                derived.shell.cfg.prefix_len,
+                derived.shell.cfg.chunk_size,
+            );
+            let backend = InferenceBackend::Qwen4PhotonDerived {
+                engine: Arc::new(Mutex::new(derived)),
+            };
+            serve_blocking(&bind_addr, backend).expect("server failed");
+            return;
+        }
         println!(
             "Loaded native Qwen4-35B-A3B-Looped into OpenPhoton (0 external servers, pure Rust STQ+GDN+HC+PHOTON)!"
         );
@@ -617,6 +781,18 @@ fn main() {
                 if out.is_empty() { None } else { Some(out) },
             );
         }
+        "convert-qwen4" => {
+            let qwen4_dir = parse_str_flag(&args[2..], "--qwen4-dir", "");
+            let loop_dir = parse_str_flag(&args[2..], "--loop-dir", "");
+            let chunk_size = parse_usize_flag(&args[2..], "--chunk-size", 4);
+            let local_dim = parse_usize_flag(&args[2..], "--local-dim", 256);
+            let steps = parse_usize_flag(&args[2..], "--steps", 150);
+            let corpus = parse_str_flag(&args[2..], "--corpus", "");
+            let out = parse_str_flag(&args[2..], "--out", "models/qwen4-35b-looped-photon");
+            cmd_convert_qwen4(
+                qwen4_dir, loop_dir, chunk_size, local_dim, steps, corpus, out,
+            );
+        }
         "verify-recgen" => cmd_verify_recgen(),
         "bench" => {
             let prompt = parse_usize_flag(&args[2..], "--prompt", 128);
@@ -628,6 +804,7 @@ fn main() {
             let port = parse_usize_flag(&args[2..], "--port", 8090) as u16;
             let qwen4_dir = parse_str_flag(&args[2..], "--qwen4-dir", "");
             let loop_dir = parse_str_flag(&args[2..], "--loop-dir", "");
+            let photon_shell = parse_str_flag(&args[2..], "--photon-shell", "");
             let upstream = parse_str_flag(&args[2..], "--upstream", "");
             let upstream_model = parse_str_flag(&args[2..], "--upstream-model", "");
             let model_dir = parse_str_flag(&args[2..], "--model-dir", "");
@@ -639,6 +816,7 @@ fn main() {
                 port,
                 qwen4_dir,
                 loop_dir,
+                photon_shell,
                 upstream,
                 upstream_model,
                 model_dir,

@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 openphoton-core = { path = "../openphoton-core" }
+openphoton-model = { path = "../openphoton-model" }
+openphoton-train = { path = "../openphoton-train" }
 candle-core = { version = "0.11.1", features = ["metal"] }
 candle-metal-kernels = "0.11.1"
 candle-nn = { version = "0.11.1", features = ["metal"] }
