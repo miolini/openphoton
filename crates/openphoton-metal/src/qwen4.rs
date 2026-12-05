@@ -2984,12 +2984,14 @@ impl Qwen4PhotonEngine {
             }
         }
 
-        // Pack expert inputs contiguously by expert_id + build GPU ActiveExpert & slot_expert tables
+        // Pack expert inputs contiguously by expert_id + build GPU ActiveExpert, slot_expert & scatter tables
         let total_slots = m * TOP_K;
         let mut exp_x_host = vec![0.0f32; total_slots * HIDDEN];
         let mut active: Vec<ActiveExpert> = Vec::with_capacity(NUM_EXPERTS);
         let mut slot_expert: Vec<u32> = Vec::with_capacity(total_slots);
-        let mut scatter: Vec<(usize, f32, usize)> = Vec::with_capacity(total_slots);
+        let mut tok_slots_host = vec![0u32; total_slots];
+        let mut tok_weights_host = vec![0.0f32; total_slots];
+        let mut tok_fill = vec![0usize; m];
         let mut max_cnt = 1usize;
         let mut slot = 0usize;
         for (eid, items) in buckets.iter().enumerate() {
@@ -3001,7 +3003,10 @@ impl Qwen4PhotonEngine {
                 exp_x_host[slot * HIDDEN..(slot + 1) * HIDDEN]
                     .copy_from_slice(&x_all[t * HIDDEN..(t + 1) * HIDDEN]);
                 slot_expert.push(eid as u32);
-                scatter.push((t, w, slot));
+                let k_idx = tok_fill[t];
+                tok_slots_host[t * TOP_K + k_idx] = slot as u32;
+                tok_weights_host[t * TOP_K + k_idx] = w;
+                tok_fill[t] = k_idx + 1;
                 slot += 1;
             }
             max_cnt = max_cnt.max(items.len());
@@ -3015,8 +3020,10 @@ impl Qwen4PhotonEngine {
         MetalGpuContext::write_f32(&pf.exp_x, &exp_x_host);
         MetalGpuContext::write_slice(&pf.active_experts, &active);
         MetalGpuContext::write_slice(&pf.slot_expert, &slot_expert);
+        MetalGpuContext::write_slice(&pf.tok_slots, &tok_slots_host);
+        MetalGpuContext::write_f32(&pf.tok_weights, &tok_weights_host);
 
-        // Launch ALL active experts SIMULTANEOUSLY in 10 parallel dispatches (ZERO barriers between experts!)
+        // Launch ALL active experts + GPU scatter-add + HC write in ONE CommandBuffer (ZERO CPU stream4/exp_out copy!)
         let exp_buf = &self.expert_shards[layer_idx].buf;
         let exp_tbl = &self.expert_tables[layer_idx];
         let _ = layer;
@@ -3084,49 +3091,21 @@ impl Qwen4PhotonEngine {
             max_cnt,
             2,
         );
+        self.gpu.encode_moe_batch_scatter_hc_write(
+            &enc,
+            &pf.stream4,
+            &pf.sh_out,
+            &pf.sh_gate_1,
+            &pf.exp_out,
+            &pf.tok_slots,
+            &pf.tok_weights,
+            &pf.hc_inj,
+            m,
+        );
         enc.end_encoding();
         cmd.commit();
         cmd.wait_until_completed();
         let gpu_ms = tg.elapsed().as_secs_f64() * 1000.0;
-
-        // Scatter-add weighted expert outputs + shared expert + HC write into pf.stream4
-        let exp_out_all = MetalGpuContext::read_f32(&pf.exp_out, total_slots * HIDDEN);
-        let sh_out_all = MetalGpuContext::read_f32(&pf.sh_out, m * HIDDEN);
-        let sh_gate_all = MetalGpuContext::read_f32(&pf.sh_gate_1, m);
-        let inj_all = MetalGpuContext::read_f32(&pf.hc_inj, m * HC_COUNT);
-        let mut s4_all = MetalGpuContext::read_f32(&pf.stream4, m * HC_DIM);
-
-        // Parallelize per-token scatter-add + HC write across all Apple Silicon CPU cores!
-        let mut token_slots: Vec<Vec<(f32, usize)>> = vec![Vec::with_capacity(TOP_K); m];
-        for &(t, w, s_idx) in &scatter {
-            token_slots[t].push((w, s_idx));
-        }
-        s4_all
-            .par_chunks_mut(HC_DIM)
-            .enumerate()
-            .for_each(|(t, s4)| {
-                let sg = 1.0 / (1.0 + (-sh_gate_all[t]).exp());
-                let sh = &sh_out_all[t * HIDDEN..(t + 1) * HIDDEN];
-                let inj = &inj_all[t * HC_COUNT..(t + 1) * HC_COUNT];
-                let mut mo = [0.0f32; HIDDEN];
-                for d in 0..HIDDEN {
-                    mo[d] = sg * sh[d];
-                }
-                for &(w, s_idx) in &token_slots[t] {
-                    let eo = &exp_out_all[s_idx * HIDDEN..(s_idx + 1) * HIDDEN];
-                    for d in 0..HIDDEN {
-                        mo[d] += w * eo[d];
-                    }
-                }
-                for s in 0..HC_COUNT {
-                    let w = inj[s];
-                    let dst = &mut s4[s * HIDDEN..(s + 1) * HIDDEN];
-                    for d in 0..HIDDEN {
-                        dst[d] += mo[d] * w;
-                    }
-                }
-            });
-        MetalGpuContext::write_f32(&pf.stream4, &s4_all);
         Ok(gpu_ms)
     }
 

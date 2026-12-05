@@ -198,6 +198,7 @@ pub struct MetalGpuContext {
     pub pipe_moe_batch_post: ComputePipeline,
     pub pipe_mlx_8bit_p32: ComputePipeline,
     pub pipe_full_attn_prefill: ComputePipeline,
+    pub pipe_moe_batch_scatter: ComputePipeline,
 }
 
 impl MetalGpuContext {
@@ -252,6 +253,7 @@ impl MetalGpuContext {
             pipe_moe_batch_post: load_pipe("moe_batch_post_had")?,
             pipe_mlx_8bit_p32: load_pipe("mlx_affine_8bit_prefill32")?,
             pipe_full_attn_prefill: load_pipe("full_attn_prefill_gpu")?,
+            pipe_moe_batch_scatter: load_pipe("moe_batch_scatter_hc_write")?,
             device,
             queue,
         })
@@ -1207,7 +1209,7 @@ impl MetalGpuContext {
         enc.set_bytes(3, &sp);
         enc.dispatch_thread_groups(
             MTLSize {
-                width: out_dim / 16,
+                width: out_dim / 32,
                 height: m.div_ceil(32),
                 depth: 1,
             },
@@ -1607,8 +1609,8 @@ impl MetalGpuContext {
         enc.set_bytes(5, &mp);
         enc.dispatch_thread_groups(
             MTLSize {
-                width: out_dim / 16,
-                height: max_cnt.div_ceil(32),
+                width: out_dim / 64,
+                height: max_cnt.div_ceil(8),
                 depth: num_active,
             },
             MTLSize {
@@ -1668,6 +1670,42 @@ impl MetalGpuContext {
         enc.dispatch_thread_groups(
             MTLSize {
                 width: 16,
+                height: m,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    /// Encodes GPU batched Switch-MoE scatter-add + shared expert + HC write directly into `stream4`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_moe_batch_scatter_hc_write(
+        &self,
+        enc: &ComputeCommandEncoder,
+        stream4_buf: &Buffer,
+        sh_out_buf: &Buffer,
+        sh_gate_1_buf: &Buffer,
+        exp_out_buf: &Buffer,
+        tok_slots_buf: &Buffer,
+        tok_weights_buf: &Buffer,
+        inj_buf: &Buffer,
+        m: usize,
+    ) {
+        enc.set_compute_pipeline_state(&self.pipe_moe_batch_scatter);
+        enc.set_output_buffer(0, Some(stream4_buf), 0);
+        enc.set_input_buffer(1, Some(sh_out_buf), 0);
+        enc.set_input_buffer(2, Some(sh_gate_1_buf), 0);
+        enc.set_input_buffer(3, Some(exp_out_buf), 0);
+        enc.set_input_buffer(4, Some(tok_slots_buf), 0);
+        enc.set_input_buffer(5, Some(tok_weights_buf), 0);
+        enc.set_input_buffer(6, Some(inj_buf), 0);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 2048 / 256,
                 height: m,
                 depth: 1,
             },

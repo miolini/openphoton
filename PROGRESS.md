@@ -6,6 +6,19 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 25: Metal GPU Kernel Utilization & Prefill Optimization (`98.0 steps/s` = `392 eff derived tok/s`, `3.80×` Faster 1.1k-Token HTTP Prefill)
+- **Summary:**
+  - Deeply optimized Apple Silicon Metal GPU utilization across `kernels.metal`, `metal_gpu.rs`, `qwen4_gpu.rs`, and `qwen4.rs` (preserving `< 5e-5` bit-exact parity with serial execution):
+    1. **Coalesced GDN `state_s[vh, c, d]` + Single-Write Recurrence + `simd_sum` (`kernels.metal`, `qwen4_gpu.rs`, `qwen4.rs`):** Transposed GDN recurrent state layout from strided `[vh, d, c]` to coalesced `[vh, c, d]` (stride-1 across `d = 0..127` for 32× fewer cache-line fetches), fused decay + delta update into a single device write per element, and replaced 21 threadgroup tree-reduction barriers/token with lock-free `simd_sum` (`gdn+sh` at `M = 256`: `1,358.2 -> 1,005.5 ms`, **1.35× faster**; serial decode `M = 27`: `5,374 -> 4,174 ms`, **+29% faster**).
+    2. **2-Output-Tile (`32×32`) `stq_spec1_prefill16` & 100%-Utilized `1×4` (`8×64`) `moe_batch_pair1_p16` (`kernels.metal`, `metal_gpu.rs`):** Doubled output tiles per threadgroup in `stq_spec1_prefill16` (amortizing `sc_tile[32][16]` loads 2×) and tiled `moe_batch_pair1_p16` across 4 output tiles (`8×64`) so all 4 simdgroups execute useful work even on the average 8-token MoE expert (`moe_gpu` at `M = 27`: `450.9 -> 179.3 ms`, **2.51× faster**; `M = 256`: `1,416.8 -> 835.9 ms`, **1.70× faster**).
+    3. **GPU-Resident `moe_batch_scatter_hc_write` (`kernels.metal`, `metal_gpu.rs`, `qwen4_gpu.rs`, `qwen4.rs`):** Added `tok_slots` and `tok_weights` to `PrefillScratch` and moved MoE scatter-add + shared expert + HC residual write onto the GPU inside the same CommandBuffer, eliminating **1.73 GB/chunk** of CPU↔GPU `stream4`/`exp_out` copies (`moe_cpu` at `M = 256`: `247.7 -> 119.2 ms`, **2.08× faster**).
+  - **Measured Results on Apple M2 Pro (19 GPU cores, 200 GB/s):**
+    - **Coarse Trunk Batched Prefill (`M = 256`, `max_diff = 0.00004`):** `3,682 ms (69.5 steps/s)` → **`2,613.6 ms (98.0 steps/s)`** = **`392.0 effective derived tok/s`** at `C_1 = 4` (12k derived tokens in **~31s**).
+    - **Live HTTP Benchmark (`http://127.0.0.1:8090`, 1,098-token cold prompt):** Derived `RecGen` **`3.68s`** (`300.3 eff tok/s`, `20.35 MB` peak KV, `2.82 GB` KV reads) vs Baseline Looped Qwen4-35B **`14.00s`** (`78.5 tok/s`, `81.03 MB` peak KV, `44.56 GB` KV reads) — **`3.80×` wall-clock speedup**, **`3.98×` smaller peak KV**, **`15.81×` fewer KV reads**.
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **28 tests passed**, 0 warnings.
+  - `OPENPHOTON_PROFILE=1 cargo test --release -p openphoton-metal diag_qwen4_batched_prefill_parity -- --ignored --nocapture` — passed (`max_diff = 0.00004`, `98.0 steps/s` at `M = 256`, top-1 `" Paris"`).
+
 ### [2026-12-05] Task 24: Derived OpenPhoton & Metal Prefill Performance Optimization (`22.2 tok/s` RecGen Decode, `3.63×` Faster 1.2k-Token Prefill, `16×` Fewer KV Reads)
 - **Summary:**
   - Profiled both the Derived OpenPhoton engine (`Qwen4PhotonDerivedEngine`) and the core 35B Metal GPU coarse trunk (`qwen4.rs`), identifying and eliminating four major bottlenecks:

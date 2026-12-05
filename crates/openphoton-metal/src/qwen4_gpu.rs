@@ -498,9 +498,12 @@ pub struct PrefillScratch {
     pub exp_gate: Buffer,
     pub exp_up: Buffer,
     pub exp_mid: Buffer,
-    /// Active expert descriptors (`[256]` of `ActiveExpert`) & slot-to-expert map (`[M * 8]` u32).
+    /// Active expert descriptors (`[256]` of `ActiveExpert`), slot-to-expert map (`[M * 8]` u32),
+    /// and GPU scatter-add tables (`tok_slots [M * 8]` u32, `tok_weights [M * 8]` f32).
     pub active_experts: Buffer,
     pub slot_expert: Buffer,
+    pub tok_slots: Buffer,
+    pub tok_weights: Buffer,
 }
 
 impl PrefillScratch {
@@ -540,6 +543,8 @@ impl PrefillScratch {
             exp_mid: gpu.alloc_shared(slots * EXPERT_INTER * 4)?,
             active_experts: gpu.alloc_shared(NUM_EXPERTS * 16)?,
             slot_expert: gpu.alloc_shared(slots * 4)?,
+            tok_slots: gpu.alloc_shared(slots * 4)?,
+            tok_weights: gpu.alloc_shared(slots * 4)?,
         })
     }
 }
