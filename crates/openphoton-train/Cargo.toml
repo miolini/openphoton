@@ -1,0 +1,12 @@
+[package]
+name = "openphoton-train"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+openphoton-core = { path = "../openphoton-core" }
+openphoton-model = { path = "../openphoton-model" }
+
+[lints]
+workspace = true

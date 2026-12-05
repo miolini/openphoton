@@ -1,0 +1,8 @@
+[package]
+name = "openphoton-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

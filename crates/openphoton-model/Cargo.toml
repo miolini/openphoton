@@ -1,0 +1,11 @@
+[package]
+name = "openphoton-model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+openphoton-core = { path = "../openphoton-core" }
+
+[lints]
+workspace = true
