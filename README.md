@@ -44,16 +44,43 @@ OpenPhoton implements and benchmarks multiple conversion strategies to convert s
 
 ---
 
-## Planned Rust Workspace Architecture
+## Quick Start (Pure Rust, Zero External Dependencies)
 
-- `crates/openphoton-core` — Pure-Rust tensor/compute primitives, RMSNorm, RoPE, SwiGLU, Attention, KV cache.
-- `crates/openphoton-model` — PHOTON encoder/decoder hierarchy, `HierGen`, `RecGen`, and baseline Transformer for A/B comparison.
-- `crates/openphoton-train` — Scratch training ($\mathcal{L}_{\text{token}} + \alpha \mathcal{L}_{\text{rec}}$), AdamW, checkpointing.
-- `crates/openphoton-convert` — Pretrained Transformer-to-PHOTON conversion (H1–H4), KL distillation, recursive consistency tuning.
-- `crates/openphoton-cli` — Unified CLI for training, conversion, generation, verification, and roofline benchmarking.
+```bash
+# Run full workspace test suite (autograd grad checks, strict causality, RecGen exactness, H1-H4 conversion)
+cargo test --workspace
+
+# Run the end-to-end MVP demo (train PHOTON -> convert Baseline -> verify RecGen -> benchmark)
+cargo run --release --bin openphoton -- demo
+
+# Individual CLI commands
+cargo run --release --bin openphoton -- train --steps 50 --out photon.opht
+cargo run --release --bin openphoton -- convert --strategy h1
+cargo run --release --bin openphoton -- convert --strategy h2
+cargo run --release --bin openphoton -- verify-recgen
+cargo run --release --bin openphoton -- bench --prompt 512 --gen 128
+```
+
+### Measured MVP Benchmark (`prompt=512`, `gen=128`, 4L Baseline vs. 4L PHOTON $L=2, C=[2,2]$)
+
+| Mode | Wall-Clock (ms) | Peak Global KV (B) | Cumulative KV Reads (B) |
+| :--- | ---: | ---: | ---: |
+| Baseline Transformer | 59.04 | 327,680 | 105,021,440 |
+| PHOTON `HierGen` | 26.83 | 61,056 | 8,226,944 |
+| PHOTON `RecGen` | **23.53** (**2.51× faster**) | **20,352** (**16.10× smaller**) | **1,734,656** (**60.54× fewer**) |
+
+---
+
+## Rust Workspace Architecture
+
+- `crates/openphoton-core` — Pure-Rust reverse-mode autograd `Tensor`, `Rng`, RMSNorm, RoPE, SwiGLU, GQA causal/bounded attention, losses (CE, KL, cosine distance, MSE), `KvCache` with telemetry, and `OPHT` binary checkpoints.
+- `crates/openphoton-model` — `TransformerBlock`, `BaselineTransformer`, multi-level `PhotonModel` (`ContextChunker`, `ContextEncoder`, `ContextConverter`, `ContextDecoder`), `HierGen`, and `RecGen` with exactness verification.
+- `crates/openphoton-train` — `ByteTokenizer`, `AdamW` with cosine LR warmup & grad clipping, and training loops for `BaselineTransformer` and `PhotonModel` ($\mathcal{L}_{\text{token}} + \alpha \mathcal{L}_{\text{rec}}$).
+- `crates/openphoton-convert` — Pretrained Transformer-to-PHOTON conversion (H1–H4) and two-stage KL + hidden + $\mathcal{L}_{\text{rec}}$ distillation.
+- `crates/openphoton-cli` — Unified CLI (`demo`, `train`, `convert`, `verify-recgen`, `bench`).
 
 ---
 
 ## Status
 
-See [PROGRESS.md](PROGRESS.md) for the live task-by-task log and roadmap.
+MVP complete! See [PROGRESS.md](PROGRESS.md) for the full task-by-task log.

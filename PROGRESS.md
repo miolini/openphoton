@@ -6,6 +6,21 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 8: End-to-End CLI, Benchmarks & MVP Release (`openphoton-cli`)
+- **Summary:**
+  - Implemented unified `openphoton` CLI with `demo`, `train`, `convert`, `verify-recgen`, and `bench` subcommands.
+  - Executed release-mode end-to-end demo & benchmarks:
+    - Scratch PHOTON $L=2$ training: `L_token 5.8290 -> 3.7273`, `L_rec 1.4704 -> 0.5011` in 0.02s.
+    - H1 Transformer-to-PHOTON conversion + 2-stage distillation: KL `0.4216 -> 0.0355`, token loss `3.3832 -> 3.1798`, `5.82x` smaller peak KV.
+    - `verify-recgen`: `tokens_exact_match=true`, `max_top_latent_diff=0.000e0`.
+    - `bench --prompt 512 --gen 128`: `2.51x` wall-clock speedup, `16.10x` smaller peak KV, `60.54x` fewer KV bytes read (`RecGen` vs. `Baseline`).
+  - Updated `README.md` with Quick Start commands and measured benchmark table.
+- **Verification:**
+  - `cargo fmt --check` — passed.
+  - `cargo clippy --workspace --all-targets -- -D warnings` — passed.
+  - `cargo test --workspace` — all 16 tests passed.
+  - `cargo run --release --bin openphoton -- demo` — passed.
+
 ### [2026-12-05] Task 7: Transformer-to-PHOTON Conversion (H1–H4) & Distillation (`openphoton-convert`)
 - **Summary:**
   - Implemented all 4 reverse-engineered conversion strategies:
@@ -102,4 +117,4 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 - [x] **Task 5: Recursive Generation (`RecGen`) & Exactness Verification** — Implement `RecGen` streaming decode, global-only $\mathrm{KV}^{(L)}$ cache, and unit tests verifying `RecGen == HierGen` under $\hat{X}^{(L-1)} = X^{(L-1)}$.
 - [x] **Task 6: Training Loop & Loss (`openphoton-train`)** — Implement $\mathcal{L}_{\text{token}} + \alpha \mathcal{L}_{\text{rec}}$ (cosine distance), AdamW, gradient clipping, byte/BPE tokenizer, and end-to-end scratch training test.
 - [x] **Task 7: Transformer-to-PHOTON Conversion (`openphoton-convert`)** — Implement H1 (U-Net Split & Graft), H2 (Heavy Trunk + Thin Local Shell), H3 (Attention-Only Surgery), and H4 (Dynamic Semantic Chunking) with KL + hidden + $\mathcal{L}_{\text{rec}}$ distillation.
-- [ ] **Task 8: CLI & Roofline Benchmarks (`openphoton-cli`)** — Expose `train`, `generate`, `convert`, `verify-recgen`, and `bench` (KV memory & throughput comparison vs. baseline Transformer).
+- [x] **Task 8: CLI & Roofline Benchmarks (`openphoton-cli`)** — Expose `train`, `generate`, `convert`, `verify-recgen`, and `bench` (KV memory & throughput comparison vs. baseline Transformer).
