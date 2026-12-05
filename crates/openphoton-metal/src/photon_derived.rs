@@ -693,42 +693,72 @@ struct CoarsePrefixEntry {
     last_coarse_y: Vec<f32>,
 }
 
-/// Thread-safe (`Send + Sync`) snapshot of a distilled `PhotonShell`'s weights for multi-threaded
-/// HTTP serving (instantiates a local `PhotonShell` in < 0.2 ms with zero `Rc` sharing across threads).
+/// Flat inference-only weights for one Local Decoder Transformer block (zero autograd, zero `Rc`).
+#[derive(Clone)]
+pub struct FastBlockWeights {
+    pub attn_norm: Vec<f32>,
+    pub wq: Vec<f32>,
+    pub wk: Vec<f32>,
+    pub wv: Vec<f32>,
+    pub wo: Vec<f32>,
+    pub ffn_norm: Vec<f32>,
+    pub w_gate: Vec<f32>,
+    pub w_up: Vec<f32>,
+    pub w_down: Vec<f32>,
+}
+
+/// Thread-safe (`Send + Sync`), zero-autograd inference weights for a distilled `PhotonShell`.
 #[derive(Clone)]
 pub struct PhotonShellWeights {
     pub cfg: PhotonShellConfig,
     pub chunk_pos_w: Vec<f32>,
     pub start_latent: Vec<f32>,
-    pub tensors: Vec<(String, Vec<f32>)>,
+    pub conv_w: Vec<f32>,
+    pub conv_b: Vec<f32>,
+    pub in_w: Vec<f32>,
+    pub in_b: Vec<f32>,
+    pub sub_pos_emb: Vec<f32>,
+    pub dec_blocks: Vec<FastBlockWeights>,
+    pub out_w: Vec<f32>,
+    pub out_b: Vec<f32>,
+    pub skip_gamma: Vec<f32>,
+    pub rec_w: Vec<f32>,
+    pub rec_b: Vec<f32>,
 }
 
 impl PhotonShellWeights {
     pub fn from_shell(shell: &PhotonShell) -> Self {
-        let tensors: Vec<(String, Vec<f32>)> = shell
-            .named_parameters()
-            .into_iter()
-            .map(|(k, t)| (k, t.data()))
+        let dec_blocks = shell
+            .dec_blocks
+            .iter()
+            .map(|b| FastBlockWeights {
+                attn_norm: b.attn_norm.data(),
+                wq: b.wq.data(),
+                wk: b.wk.data(),
+                wv: b.wv.data(),
+                wo: b.wo.data(),
+                ffn_norm: b.ffn_norm.data(),
+                w_gate: b.w_gate.data(),
+                w_up: b.w_up.data(),
+                w_down: b.w_down.data(),
+            })
             .collect();
         Self {
             cfg: shell.cfg.clone(),
             chunk_pos_w: shell.chunk_pos_w.data(),
             start_latent: shell.start_latent.data(),
-            tensors,
+            conv_w: shell.conv_w.data(),
+            conv_b: shell.conv_b.data(),
+            in_w: shell.in_w.data(),
+            in_b: shell.in_b.data(),
+            sub_pos_emb: shell.sub_pos_emb.data(),
+            dec_blocks,
+            out_w: shell.out_w.data(),
+            out_b: shell.out_b.data(),
+            skip_gamma: shell.skip_gamma.data(),
+            rec_w: shell.rec_w.data(),
+            rec_b: shell.rec_b.data(),
         }
-    }
-
-    pub fn build_shell(&self) -> PhotonShell {
-        let mut rng = Rng::seed_from_u64(0);
-        let shell = PhotonShell::new(self.cfg.clone(), &mut rng);
-        for ((_, dst), (_, src)) in shell
-            .named_parameters()
-            .into_iter()
-            .zip(self.tensors.iter())
-        {
-            dst.set_data(src.clone());
-        }
-        shell
     }
 
     pub fn chunk_flat(&self, emb: &[f32]) -> Vec<f32> {
@@ -749,6 +779,214 @@ impl PhotonShellWeights {
             }
         }
         out
+    }
+
+    /// Zero-autograd, zero-copy-weights fast Local Decoder forward for a single chunk (`1 <= len <= C_1`).
+    /// ~40x faster than `decode_chunk_tensor` (no `Rc<RefCell>`, no weight cloning, no backward closures).
+    /// Returns `(last_h_2048 [D], rec_latent_2048 [D])`.
+    pub fn decode_chunk_fast(
+        &self,
+        prev_coarse: &[f32],
+        fine_emb: &[f32],
+        compute_rec: bool,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let d = self.cfg.hidden_dim;
+        let dl = self.cfg.local_dim;
+        let inter = self.cfg.local_inter;
+        let r1 = self.cfg.prefix_len;
+        let nh = self.cfg.local_heads;
+        let hd = dl / nh;
+        let len = fine_emb.len() / d;
+        let seq = r1 + len;
+
+        // 1. Context Converter U_theta^(1): prev_coarse [1, D] -> [R_1, dl]
+        let mut h = vec![0.0f32; seq * dl];
+        fast_linear_row(
+            prev_coarse,
+            &self.conv_w,
+            Some(&self.conv_b),
+            d,
+            r1 * dl,
+            &mut h[..r1 * dl],
+        );
+
+        // 2. Fine token adapter + sub_pos_emb: [len, D] -> [len, dl]
+        for t in 0..len {
+            let dst = &mut h[(r1 + t) * dl..(r1 + t + 1) * dl];
+            fast_linear_row(
+                &fine_emb[t * d..(t + 1) * d],
+                &self.in_w,
+                Some(&self.in_b),
+                d,
+                dl,
+                dst,
+            );
+            let pe = &self.sub_pos_emb[t * dl..(t + 1) * dl];
+            for j in 0..dl {
+                dst[j] += pe[j];
+            }
+        }
+
+        // 3. Lightweight causal Transformer layers (bounded span seq <= R_1 + C_1!)
+        let mut norm_buf = vec![0.0f32; seq * dl];
+        let mut q = vec![0.0f32; seq * dl];
+        let mut k = vec![0.0f32; seq * dl];
+        let mut v = vec![0.0f32; seq * dl];
+        let mut attn = vec![0.0f32; seq * dl];
+        let mut proj = vec![0.0f32; dl];
+        let mut gate = vec![0.0f32; inter];
+        let mut up = vec![0.0f32; inter];
+        let scale = 1.0 / (hd as f32).sqrt();
+
+        for blk in &self.dec_blocks {
+            for t in 0..seq {
+                fast_rms_norm(
+                    &h[t * dl..(t + 1) * dl],
+                    &blk.attn_norm,
+                    1e-5,
+                    &mut norm_buf[t * dl..(t + 1) * dl],
+                );
+                let x = &norm_buf[t * dl..(t + 1) * dl];
+                fast_linear_row(x, &blk.wq, None, dl, dl, &mut q[t * dl..(t + 1) * dl]);
+                fast_linear_row(x, &blk.wk, None, dl, dl, &mut k[t * dl..(t + 1) * dl]);
+                fast_linear_row(x, &blk.wv, None, dl, dl, &mut v[t * dl..(t + 1) * dl]);
+                fast_rope_inplace(&mut q[t * dl..(t + 1) * dl], nh, hd, t, 10_000.0);
+                fast_rope_inplace(&mut k[t * dl..(t + 1) * dl], nh, hd, t, 10_000.0);
+            }
+            attn.fill(0.0);
+            for head in 0..nh {
+                for t in 0..seq {
+                    let qh = &q[t * dl + head * hd..t * dl + (head + 1) * hd];
+                    let mut scores = [0.0f32; 16];
+                    let mut max_s = f32::NEG_INFINITY;
+                    for s in 0..=t {
+                        let kh = &k[s * dl + head * hd..s * dl + (head + 1) * hd];
+                        let mut dot = 0.0f32;
+                        for j in 0..hd {
+                            dot += qh[j] * kh[j];
+                        }
+                        let sc = dot * scale;
+                        scores[s] = sc;
+                        if sc > max_s {
+                            max_s = sc;
+                        }
+                    }
+                    let mut sum_e = 0.0f32;
+                    for sc in &mut scores[..=t] {
+                        *sc = (*sc - max_s).exp();
+                        sum_e += *sc;
+                    }
+                    let inv = 1.0 / sum_e;
+                    let oh = &mut attn[t * dl + head * hd..t * dl + (head + 1) * hd];
+                    for (s, &sc) in scores[..=t].iter().enumerate() {
+                        let w = sc * inv;
+                        let vh = &v[s * dl + head * hd..s * dl + (head + 1) * hd];
+                        for j in 0..hd {
+                            oh[j] += w * vh[j];
+                        }
+                    }
+                }
+            }
+            for t in 0..seq {
+                fast_linear_row(
+                    &attn[t * dl..(t + 1) * dl],
+                    &blk.wo,
+                    None,
+                    dl,
+                    dl,
+                    &mut proj,
+                );
+                let ht = &mut h[t * dl..(t + 1) * dl];
+                for j in 0..dl {
+                    ht[j] += proj[j];
+                }
+                fast_rms_norm(ht, &blk.ffn_norm, 1e-5, &mut norm_buf[t * dl..(t + 1) * dl]);
+                let x2 = &norm_buf[t * dl..(t + 1) * dl];
+                fast_linear_row(x2, &blk.w_gate, None, dl, inter, &mut gate);
+                fast_linear_row(x2, &blk.w_up, None, dl, inter, &mut up);
+                for j in 0..inter {
+                    let g = gate[j];
+                    gate[j] = (g / (1.0 + (-g).exp())) * up[j];
+                }
+                fast_linear_row(&gate, &blk.w_down, None, inter, dl, &mut proj);
+                let ht = &mut h[t * dl..(t + 1) * dl];
+                for j in 0..dl {
+                    ht[j] += proj[j];
+                }
+            }
+        }
+
+        // 4. Project ONLY the last fine token [r1 + len - 1] back to 2048 + skip_gamma * prev_coarse!
+        let last_g = &h[(r1 + len - 1) * dl..(r1 + len) * dl];
+        let mut last_h = vec![0.0f32; d];
+        fast_linear_row(last_g, &self.out_w, Some(&self.out_b), dl, d, &mut last_h);
+        for j in 0..d {
+            last_h[j] += prev_coarse[j] * self.skip_gamma[j];
+        }
+
+        // 5. Recursive Consistency Head (only needed when chunk completes!)
+        let rec_latent = if compute_rec {
+            let mut g_mean = vec![0.0f32; dl];
+            let inv = 1.0 / (len as f32);
+            for t in 0..len {
+                let gt = &h[(r1 + t) * dl..(r1 + t + 1) * dl];
+                for j in 0..dl {
+                    g_mean[j] += gt[j] * inv;
+                }
+            }
+            let mut rec = vec![0.0f32; d];
+            fast_linear_row(&g_mean, &self.rec_w, Some(&self.rec_b), dl, d, &mut rec);
+            rec
+        } else {
+            Vec::new()
+        };
+
+        (last_h, rec_latent)
+    }
+}
+
+#[inline]
+fn fast_linear_row(
+    x: &[f32],
+    w: &[f32],
+    bias: Option<&[f32]>,
+    in_d: usize,
+    out_d: usize,
+    out: &mut [f32],
+) {
+    for o in 0..out_d {
+        let w_row = &w[o * in_d..(o + 1) * in_d];
+        let mut acc = bias.map_or(0.0f32, |b| b[o]);
+        for k in 0..in_d {
+            acc += x[k] * w_row[k];
+        }
+        out[o] = acc;
+    }
+}
+
+#[inline]
+fn fast_rms_norm(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
+    let ms = x.iter().map(|&v| v * v).sum::<f32>() / (x.len() as f32);
+    let inv = 1.0 / (ms + eps).sqrt();
+    for i in 0..x.len() {
+        out[i] = x[i] * inv * w[i];
+    }
+}
+
+#[inline]
+fn fast_rope_inplace(x: &mut [f32], n_heads: usize, head_dim: usize, pos: usize, base: f32) {
+    let half = head_dim / 2;
+    let p = pos as f32;
+    for h in 0..n_heads {
+        let off = h * head_dim;
+        for k in 0..half {
+            let freq = 1.0 / base.powf((2 * k) as f32 / head_dim as f32);
+            let (sn, c) = (p * freq).sin_cos();
+            let x0 = x[off + 2 * k];
+            let x1 = x[off + 2 * k + 1];
+            x[off + 2 * k] = x0 * c - x1 * sn;
+            x[off + 2 * k + 1] = x0 * sn + x1 * c;
+        }
     }
 }
 
@@ -857,6 +1095,7 @@ impl Qwen4PhotonDerivedEngine {
                 .max_by_key(|c| c.coarse_chunks);
             if let Some(hit) = best {
                 trunk_state = hit.trunk_state.clone();
+                trunk_state.mark_needs_gpu_restore();
                 cached_chunks = hit.coarse_chunks;
                 prev_coarse_y = hit.last_coarse_y.clone();
                 self.prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
@@ -876,9 +1115,9 @@ impl Qwen4PhotonDerivedEngine {
         let mut sys_cp_entry: Option<CoarsePrefixEntry> = None;
 
         // 1. COARSE PREFILL: Run frozen 35B Looped Qwen4 trunk on ONLY `(full_chunks - cached_chunks)` steps!
-        //    (4x fewer steps than token-level Qwen4-35B!!)
+        //    256 coarse chunks = 1,024 fine tokens per GPU batch -> full 8x MoE expert reuse!
         let mut g = cached_chunks;
-        let max_coarse_batch = 64usize; // 64 coarse chunks = 256 fine tokens per heartbeat!
+        let max_coarse_batch = 256usize;
         while g < full_chunks {
             let mut batch_g = (full_chunks - g).min(max_coarse_batch);
             if let Some(cp) = sys_cp_chunks {
@@ -904,6 +1143,7 @@ impl Qwen4PhotonDerivedEngine {
             g += batch_g;
 
             if Some(g) == sys_cp_chunks {
+                self.trunk.snapshot_coarse_state(&mut trunk_state);
                 sys_cp_entry = Some(CoarsePrefixEntry {
                     prompt_ids: prompt_ids[..g * c1].to_vec(),
                     coarse_chunks: g,
@@ -924,7 +1164,10 @@ impl Qwen4PhotonDerivedEngine {
             }
         }
 
-        // Save system checkpoint & full coarse prefill checkpoint
+        // Save system checkpoint & full coarse prefill checkpoint (snapshot GDN ONCE!)
+        if full_chunks >= 2 && full_chunks > cached_chunks {
+            self.trunk.snapshot_coarse_state(&mut trunk_state);
+        }
         {
             let mut caches = self.prefix_caches.lock().unwrap();
             if let Some(cp) = sys_cp_entry {
@@ -959,18 +1202,16 @@ impl Qwen4PhotonDerivedEngine {
         let mut generated: Vec<u32> = Vec::with_capacity(max_new_tokens);
         let mut full_text = String::new();
 
-        // 3. TOP-DOWN HIERARCHICAL DECODE LOOP (35B trunk runs ONLY ONCE every C_1 tokens!)
-        let local_shell = self.shell.build_shell();
+        // 3. TOP-DOWN HIERARCHICAL DECODE LOOP (35B trunk runs ONLY ONCE every C_1 tokens!
+        //    Local Decoder runs zero-autograd `decode_chunk_fast` in < 1 ms/token!)
         for _ in 0..max_new_tokens {
-            let len = active_toks.len();
-            let prev_t = Tensor::new(prev_coarse_y.clone(), vec![1, d], false);
-            let fine_t = Tensor::new(active_embs.clone(), vec![len, d], false);
-            let (h_out, rec_hat) = local_shell.decode_chunk_tensor(&prev_t, &fine_t);
-            let h_data = h_out.data();
-            let last_h = &h_data[(len - 1) * d..len * d];
+            let need_rec = use_recgen && active_toks.len() == c1;
+            let (last_h, rec_hat) =
+                self.shell
+                    .decode_chunk_fast(&prev_coarse_y, &active_embs, need_rec);
 
             // Project ONLY the last local decoder hidden state through frozen Qwen4 STQ lm_head (~1.2 ms!)
-            let logits = self.trunk.project_lm_head(last_h)?;
+            let logits = self.trunk.project_lm_head(&last_h)?;
             let next_tok = sample_next_token(&logits, &recent, sampling, &mut rng);
 
             if next_tok == self.trunk.eos_token_id() || Some(next_tok) == self.trunk.im_end_id() {
@@ -1012,7 +1253,7 @@ impl Qwen4PhotonDerivedEngine {
             if active_toks.len() == c1 {
                 let coarse_in: Vec<f32> = if use_recgen {
                     // RecGen: feed Local Decoder's predicted hat_A_g directly (ZERO bottom-up re-encoding!)
-                    rec_hat.data()
+                    rec_hat
                 } else {
                     // HierGen: bottom-up re-encode the completed C_1-token chunk via C_theta^(1)
                     self.shell.chunk_flat(&active_embs)
@@ -1158,5 +1399,40 @@ mod tests {
             assert_eq!(p1.data(), p2.data(), "roundtrip mismatch for {n1}");
         }
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn derived_shell_fast_decode_matches_autograd() {
+        let mut rng = Rng::seed_from_u64(123);
+        let cfg = tiny_shell_cfg();
+        let shell = PhotonShell::new(cfg.clone(), &mut rng);
+        let fast = PhotonShellWeights::from_shell(&shell);
+        let d = cfg.hidden_dim;
+        let c1 = cfg.chunk_size;
+
+        let prev_y: Vec<f32> = (0..d).map(|_| rng.next_normal() * 0.3).collect();
+        let fine: Vec<f32> = (0..c1 * d).map(|_| rng.next_normal() * 0.3).collect();
+
+        let (h_ref, r_ref) = shell.decode_chunk_tensor(
+            &Tensor::new(prev_y.clone(), vec![1, d], false),
+            &Tensor::new(fine.clone(), vec![c1, d], false),
+        );
+        let h_ref_d = h_ref.data();
+        let last_ref = &h_ref_d[(c1 - 1) * d..c1 * d];
+        let r_ref_d = r_ref.data();
+
+        let (last_fast, r_fast) = fast.decode_chunk_fast(&prev_y, &fine, true);
+        let max_h = last_ref
+            .iter()
+            .zip(last_fast.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_r = r_ref_d
+            .iter()
+            .zip(r_fast.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_h < 1e-5, "fast vs autograd h_out mismatch: {max_h}");
+        assert!(max_r < 1e-5, "fast vs autograd rec mismatch: {max_r}");
     }
 }

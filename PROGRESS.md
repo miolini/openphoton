@@ -6,6 +6,21 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 24: Derived OpenPhoton & Metal Prefill Performance Optimization (`22.2 tok/s` RecGen Decode, `3.63×` Faster 1.2k-Token Prefill, `16×` Fewer KV Reads)
+- **Summary:**
+  - Profiled both the Derived OpenPhoton engine (`Qwen4PhotonDerivedEngine`) and the core 35B Metal GPU coarse trunk (`qwen4.rs`), identifying and eliminating four major bottlenecks:
+    1. **Zero-autograd `decode_chunk_fast` (`photon_derived.rs`):** Replaced per-token `openphoton_core::Tensor` autograd graph construction (~27 MB weight cloning & backward closure allocations per token) with zero-copy `&[f32]` slice inference (verified `< 1e-5` exact match via `derived_shell_fast_decode_matches_autograd`).
+    2. **Zero-copy GPU-resident GDN states (`qwen4.rs`):** Added `gdn_live_on_gpu` + explicit `snapshot_coarse_state` to `CoarseTrunkState`, eliminating 226 MB/step of redundant GPU↔CPU GDN `memcpy` & heap allocations during consecutive coarse steps.
+    3. **Full 256-chunk coarse prefill batching (`photon_derived.rs`):** Raised `max_coarse_batch` from 64 to 256 coarse chunks (= 1,024 fine tokens/GPU call) for full 8× Switch-MoE expert reuse.
+    4. **Rayon multi-core CPU parallelization (`qwen4.rs`):** Parallelized `apply_loop_entry_batch` (`151.9 ms -> 26.7 ms`, **5.7×**), `apply_loop_mixer_batch` (`417.2 ms -> 79.4 ms`, **5.3×**), and Switch-MoE scatter-add across Apple Silicon CPU cores (`M = 256` coarse-trunk prefill improved `59.7 -> 69.5 steps/s` = `278 effective derived tok/s`, `max_diff = 0.00005`).
+  - Also benchmarked `simdgroup_half8x8` (FP16×FP16→FP32) vs native FP32 `simdgroup_float8x8` on M2 Pro; data showed native FP32 `simdgroup_float8x8` was both faster and bit-exact (`0.00005` vs `0.88`), so FP32 `simdgroup_float8x8` was retained.
+  - **Measured Live End-to-End Performance on Apple M2 Pro (`http://127.0.0.1:8090`):**
+    - **Warm Derived `RecGen` decode (32 tokens):** **`1,443 ms` = `22.2 tok/s`** (**2.03× faster** than Baseline 35B decode `10.95 tok/s`).
+    - **1,220-token cold prefill + 16 gen tokens:** Derived `RecGen` **`5.94s`** (`205.4 eff tok/s`, `22.7 MB` peak KV, `3.51 GB` KV reads) vs Baseline Looped Qwen4-35B **`21.54s`** (`91.1 MB` peak KV, `56.27 GB` KV reads) — **`3.63×` wall-clock speedup**, **`4.01×` smaller peak KV**, **`16.04×` fewer KV reads**.
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **28 tests passed**, 0 warnings.
+  - `OPENPHOTON_PROFILE=1 cargo test --release -p openphoton-metal diag_qwen4_batched_prefill_parity -- --ignored --nocapture` — passed (`max_diff = 0.00005`, `69.5 tok/s` at `M = 256`).
+
 ### [2026-12-05] Task 23: True Derived OpenPhoton Model from Frozen Looped `Qwen4-35B-A3B` (H2 Architecture, Metal Distillation, `RecGen`/`HierGen` Engine & Serving)
 - **Summary:**
   - Re-verified original PHOTON paper (`arXiv:2512.20687`) and Fujitsu's December 4, 2026 Kozuchi PHOTON Transformer-conversion announcement (`C_l` bottom-up chunking, `R_l` context converter prefix expansion, strictly bounded `R_l + C_l` local decoder attention with discarded local KV, `RecGen` vs `HierGen`, and `L_rec = 1 - cos` bottleneck recursive consistency).

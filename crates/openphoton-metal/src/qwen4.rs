@@ -18,6 +18,7 @@ use std::time::Instant;
 use candle_metal_kernels::metal::{Buffer, ComputeCommandEncoder};
 use half::bf16;
 use openphoton_core::{KvStats, Rng};
+use rayon::prelude::*;
 use serde::Deserialize;
 use tokenizers::Tokenizer;
 
@@ -327,10 +328,17 @@ pub struct CoarseTrunkState {
     attn_caches: HashMap<(usize, usize), FullAttnCache>,
     gdn_snapshots: HashMap<(usize, usize), (Vec<f32>, Vec<f32>)>,
     gdn_initialized: bool,
+    /// When `true`, the live GDN states are already resident on the Metal GPU (zero-copy!).
+    gdn_live_on_gpu: bool,
     pub steps: usize,
 }
 
 impl CoarseTrunkState {
+    /// Marks this cloned state as needing a GPU restore on next forward (used when restoring from prefix cache).
+    pub fn mark_needs_gpu_restore(&mut self) {
+        self.gdn_live_on_gpu = false;
+    }
+
     /// Returns aggregated KV-cache telemetry across all Full-Attention layers at coarse resolution.
     pub fn kv_stats(&self) -> KvStats {
         let mut s = KvStats::default();
@@ -663,7 +671,17 @@ impl Qwen4PhotonEngine {
             attn_caches,
             gdn_snapshots: HashMap::new(),
             gdn_initialized: false,
+            gdn_live_on_gpu: false,
             steps: 0,
+        }
+    }
+
+    /// Snapshots GPU-resident GDN states into `state.gdn_snapshots` (call ONLY when saving a prefix cache entry!).
+    pub fn snapshot_coarse_state(&self, state: &mut CoarseTrunkState) {
+        let rt = self.runtime.lock().unwrap();
+        state.gdn_snapshots.clear();
+        for (&k, gs) in &rt.gdn_states {
+            state.gdn_snapshots.insert(k, gs.snapshot());
         }
     }
 
@@ -723,19 +741,21 @@ impl Qwen4PhotonEngine {
             ..
         } = *rt;
 
-        // Restore or zero GPU GDN states from `state`
+        // Zero-copy GPU-resident GDN reuse: only zero/restore if not already live on GPU!
         if !state.gdn_initialized {
             for gs in gdn_states.values() {
                 MetalGpuContext::zero_bytes(&gs.conv_buf, 4 * GDN_CONV_DIM * 4);
                 MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 4);
             }
             state.gdn_initialized = true;
-        } else {
+            state.gdn_live_on_gpu = true;
+        } else if !state.gdn_live_on_gpu {
             for (k, (conv, s)) in &state.gdn_snapshots {
                 if let Some(gs) = gdn_states.get(k) {
                     gs.restore(conv, s);
                 }
             }
+            state.gdn_live_on_gpu = true;
         }
 
         let mut all_hiddens = Vec::with_capacity(m_total * HIDDEN);
@@ -760,11 +780,6 @@ impl Qwen4PhotonEngine {
             off += chunk_len;
         }
 
-        // Snapshot updated GDN states back into `state`
-        state.gdn_snapshots.clear();
-        for (&k, gs) in gdn_states {
-            state.gdn_snapshots.insert(k, gs.snapshot());
-        }
         Ok(all_hiddens)
     }
 
@@ -3081,34 +3096,36 @@ impl Qwen4PhotonEngine {
         let inj_all = MetalGpuContext::read_f32(&pf.hc_inj, m * HC_COUNT);
         let mut s4_all = MetalGpuContext::read_f32(&pf.stream4, m * HC_DIM);
 
-        let mut mlp_out = vec![0.0f32; m * HIDDEN];
-        for t in 0..m {
-            let sg = 1.0 / (1.0 + (-sh_gate_all[t]).exp());
-            let sh = &sh_out_all[t * HIDDEN..(t + 1) * HIDDEN];
-            let mo = &mut mlp_out[t * HIDDEN..(t + 1) * HIDDEN];
-            for d in 0..HIDDEN {
-                mo[d] = sg * sh[d];
-            }
-        }
+        // Parallelize per-token scatter-add + HC write across all Apple Silicon CPU cores!
+        let mut token_slots: Vec<Vec<(f32, usize)>> = vec![Vec::with_capacity(TOP_K); m];
         for &(t, w, s_idx) in &scatter {
-            let eo = &exp_out_all[s_idx * HIDDEN..(s_idx + 1) * HIDDEN];
-            let mo = &mut mlp_out[t * HIDDEN..(t + 1) * HIDDEN];
-            for d in 0..HIDDEN {
-                mo[d] += w * eo[d];
-            }
+            token_slots[t].push((w, s_idx));
         }
-        for t in 0..m {
-            let mo = &mlp_out[t * HIDDEN..(t + 1) * HIDDEN];
-            let inj = &inj_all[t * HC_COUNT..(t + 1) * HC_COUNT];
-            let s4 = &mut s4_all[t * HC_DIM..(t + 1) * HC_DIM];
-            for s in 0..HC_COUNT {
-                let w = inj[s];
-                let dst = &mut s4[s * HIDDEN..(s + 1) * HIDDEN];
+        s4_all
+            .par_chunks_mut(HC_DIM)
+            .enumerate()
+            .for_each(|(t, s4)| {
+                let sg = 1.0 / (1.0 + (-sh_gate_all[t]).exp());
+                let sh = &sh_out_all[t * HIDDEN..(t + 1) * HIDDEN];
+                let inj = &inj_all[t * HC_COUNT..(t + 1) * HC_COUNT];
+                let mut mo = [0.0f32; HIDDEN];
                 for d in 0..HIDDEN {
-                    dst[d] += mo[d] * w;
+                    mo[d] = sg * sh[d];
                 }
-            }
-        }
+                for &(w, s_idx) in &token_slots[t] {
+                    let eo = &exp_out_all[s_idx * HIDDEN..(s_idx + 1) * HIDDEN];
+                    for d in 0..HIDDEN {
+                        mo[d] += w * eo[d];
+                    }
+                }
+                for s in 0..HC_COUNT {
+                    let w = inj[s];
+                    let dst = &mut s4[s * HIDDEN..(s + 1) * HIDDEN];
+                    for d in 0..HIDDEN {
+                        dst[d] += mo[d] * w;
+                    }
+                }
+            });
         MetalGpuContext::write_f32(&pf.stream4, &s4_all);
         Ok(gpu_ms)
     }
@@ -3405,66 +3422,64 @@ fn apply_loop_entry_batch(
     );
 
     let mut out_all = vec![0.0f32; m * HC_DIM];
-    let mut ns = vec![0.0f32; HC_DIM];
-    let mut cat = Vec::with_capacity(2 * HC_DIM);
-    let mut mid = vec![0.0f32; rank];
-    let mut delta = vec![0.0f32; HC_DIM];
-
-    for t in 0..m {
-        let prev_s = &prev_all[t * HC_DIM..(t + 1) * HC_DIM];
-        let anchor = &anchor_all[t * HC_DIM..(t + 1) * HC_DIM];
-        cat.clear();
-        for s in 0..HC_COUNT {
-            let off = s * HIDDEN;
-            let ns_s = rms_norm_one_plus(
-                &prev_s[off..off + HIDDEN],
-                &norm_s_w[off..off + HIDDEN],
-                RMS_EPS,
-            );
-            let na_s = rms_norm_one_plus(
-                &anchor[off..off + HIDDEN],
-                &norm_a_w[off..off + HIDDEN],
-                RMS_EPS,
-            );
-            ns[off..off + HIDDEN].copy_from_slice(&ns_s);
-            cat.extend_from_slice(&ns_s);
-            cat.extend_from_slice(&na_s);
-        }
-        mid.fill(0.0);
-        for (i, &cv) in cat.iter().enumerate() {
-            let row = &a_t[i * rank..(i + 1) * rank];
-            for r in 0..rank {
-                mid[r] += cv * row[r];
+    out_all
+        .par_chunks_mut(HC_DIM)
+        .enumerate()
+        .for_each(|(t, out)| {
+            let prev_s = &prev_all[t * HC_DIM..(t + 1) * HC_DIM];
+            let anchor = &anchor_all[t * HC_DIM..(t + 1) * HC_DIM];
+            let mut ns = vec![0.0f32; HC_DIM];
+            let mut cat = Vec::with_capacity(2 * HC_DIM);
+            for s in 0..HC_COUNT {
+                let off = s * HIDDEN;
+                let ns_s = rms_norm_one_plus(
+                    &prev_s[off..off + HIDDEN],
+                    &norm_s_w[off..off + HIDDEN],
+                    RMS_EPS,
+                );
+                let na_s = rms_norm_one_plus(
+                    &anchor[off..off + HIDDEN],
+                    &norm_a_w[off..off + HIDDEN],
+                    RMS_EPS,
+                );
+                ns[off..off + HIDDEN].copy_from_slice(&ns_s);
+                cat.extend_from_slice(&ns_s);
+                cat.extend_from_slice(&na_s);
             }
-        }
-        delta.fill(0.0);
-        for (r, &mv) in mid.iter().enumerate() {
-            let row = &b_t[r * HC_DIM..(r + 1) * HC_DIM];
-            for j in 0..HC_DIM {
-                delta[j] += mv * row[j];
+            let mut mid = [0.0f32; 128];
+            for (i, &cv) in cat.iter().enumerate() {
+                let row = &a_t[i * rank..(i + 1) * rank];
+                for r in 0..rank {
+                    mid[r] += cv * row[r];
+                }
             }
-        }
-        let out = &mut out_all[t * HC_DIM..(t + 1) * HC_DIM];
-        for s in 0..HC_COUNT {
-            let off = s * HIDDEN;
-            let rms_a = rms_val(&anchor[off..off + HIDDEN], RMS_EPS);
-            let rms_ns = rms_val(&ns[off..off + HIDDEN], RMS_EPS);
-            let rms_d = rms_val(&delta[off..off + HIDDEN], RMS_EPS);
-            let s_scale = rms_a / rms_ns;
-            let d_scale = rms_a / rms_d;
-            for j in off..off + HIDDEN {
-                out[j] = anchor[j] + gs[j] * (ns[j] * s_scale) + gm[j] * (delta[j] * d_scale);
+            let mut delta = vec![0.0f32; HC_DIM];
+            for (r, &mv) in mid.iter().enumerate() {
+                let row = &b_t[r * HC_DIM..(r + 1) * HC_DIM];
+                for j in 0..HC_DIM {
+                    delta[j] += mv * row[j];
+                }
             }
-        }
-    }
+            for s in 0..HC_COUNT {
+                let off = s * HIDDEN;
+                let rms_a = rms_val(&anchor[off..off + HIDDEN], RMS_EPS);
+                let rms_ns = rms_val(&ns[off..off + HIDDEN], RMS_EPS);
+                let rms_d = rms_val(&delta[off..off + HIDDEN], RMS_EPS);
+                let s_scale = rms_a / rms_ns;
+                let d_scale = rms_a / rms_d;
+                for j in off..off + HIDDEN {
+                    out[j] = anchor[j] + gs[j] * (ns[j] * s_scale) + gm[j] * (delta[j] * d_scale);
+                }
+            }
+        });
     Ok(out_all)
 }
 
-/// Batched loop mixer across `M` tokens (reads BF16 weights ONCE per chunk instead of M times!).
+/// Batched loop mixer across `M` tokens (reads BF16 weights ONCE and runs Rayon-parallel across M!).
 fn apply_loop_mixer_batch(
     stream4_all: &mut [f32],
     prev_exit_all: &[f32],
-    m: usize,
+    _m: usize,
     layer_idx: usize,
     pass: usize,
     ls: &GpuShard,
@@ -3491,46 +3506,45 @@ fn apply_loop_mixer_batch(
         HC_DIM,
     );
 
-    let mut normed = vec![0.0f32; HC_DIM];
-    let mut mid = vec![0.0f32; rank];
-    let mut delta = vec![0.0f32; HC_DIM];
-
-    for t in 0..m {
-        let prev_exit = &prev_exit_all[t * HC_DIM..(t + 1) * HC_DIM];
-        let stream4 = &mut stream4_all[t * HC_DIM..(t + 1) * HC_DIM];
-        for s in 0..HC_COUNT {
-            let off = s * HIDDEN;
-            let ns = rms_norm_one_plus(
-                &prev_exit[off..off + HIDDEN],
-                &norm_w[off..off + HIDDEN],
-                RMS_EPS,
-            );
-            normed[off..off + HIDDEN].copy_from_slice(&ns);
-        }
-        mid.fill(0.0);
-        for (i, &nv) in normed.iter().enumerate() {
-            let row = &a_t[i * rank..(i + 1) * rank];
-            for r in 0..rank {
-                mid[r] += nv * row[r];
+    stream4_all
+        .par_chunks_mut(HC_DIM)
+        .enumerate()
+        .for_each(|(t, stream4)| {
+            let prev_exit = &prev_exit_all[t * HC_DIM..(t + 1) * HC_DIM];
+            let mut normed = vec![0.0f32; HC_DIM];
+            for s in 0..HC_COUNT {
+                let off = s * HIDDEN;
+                let ns = rms_norm_one_plus(
+                    &prev_exit[off..off + HIDDEN],
+                    &norm_w[off..off + HIDDEN],
+                    RMS_EPS,
+                );
+                normed[off..off + HIDDEN].copy_from_slice(&ns);
             }
-        }
-        delta.fill(0.0);
-        for (r, &mv) in mid.iter().enumerate() {
-            let row = &b_t[r * HC_DIM..(r + 1) * HC_DIM];
-            for j in 0..HC_DIM {
-                delta[j] += mv * row[j];
+            let mut mid = [0.0f32; 128];
+            for (i, &nv) in normed.iter().enumerate() {
+                let row = &a_t[i * rank..(i + 1) * rank];
+                for r in 0..rank {
+                    mid[r] += nv * row[r];
+                }
             }
-        }
-        for s in 0..HC_COUNT {
-            let off = s * HIDDEN;
-            let rms_cur = rms_val(&stream4[off..off + HIDDEN], RMS_EPS);
-            let rms_d = rms_val(&delta[off..off + HIDDEN], RMS_EPS);
-            let d_scale = rms_cur / rms_d;
-            for j in off..off + HIDDEN {
-                stream4[j] = kappa[j] * stream4[j] + gamma[j] * (delta[j] * d_scale);
+            let mut delta = vec![0.0f32; HC_DIM];
+            for (r, &mv) in mid.iter().enumerate() {
+                let row = &b_t[r * HC_DIM..(r + 1) * HC_DIM];
+                for j in 0..HC_DIM {
+                    delta[j] += mv * row[j];
+                }
             }
-        }
-    }
+            for s in 0..HC_COUNT {
+                let off = s * HIDDEN;
+                let rms_cur = rms_val(&stream4[off..off + HIDDEN], RMS_EPS);
+                let rms_d = rms_val(&delta[off..off + HIDDEN], RMS_EPS);
+                let d_scale = rms_cur / rms_d;
+                for j in off..off + HIDDEN {
+                    stream4[j] = kappa[j] * stream4[j] + gamma[j] * (delta[j] * d_scale);
+                }
+            }
+        });
     Ok(())
 }
 
