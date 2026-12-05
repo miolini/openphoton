@@ -8,10 +8,10 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ### [2026-12-05] Task 10: README Infographic Banner
 - **Summary:**
-  - Generated ultra-minimalist flat-vector monochrome banner (`assets/openphoton-banner.jpg`) on matte black with minimal typography (`OpenPhoton`, `O(T)` → `O(T/C)`) and pure geometric hierarchy + recursive apex loop.
+  - Generated ultra-minimalist flat-vector monochrome banner (`assets/openphoton-banner.jpg`) on matte black with minimal typography (`OpenPhoton`, `O(T)` → `O(T/C)`), pure geometric hierarchy + recursive apex loop, and a single highlighted root-to-leaf active decode path (no sibling blocks simultaneously bright white).
   - Embedded the banner at the top of `README.md`.
 - **Verification:**
-  - Visually inspected generated minimalist monochrome banner for cleanliness and legibility.
+  - Visually inspected generated single-path monochrome banner for cleanliness, legibility, and active-path accuracy.
 
 ### [2026-12-05] Task 11: CLI Server Commands, Concurrent Agent Benchmark & Live `prime-agent` Verification
 - **Summary:**
