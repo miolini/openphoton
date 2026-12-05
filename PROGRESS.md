@@ -6,6 +6,15 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 22: Live `prime-agent` 12k-Token End-to-End Verification, Non-Blocking `/v1/metrics` & Live Request Telemetry
+- **Summary:**
+  - Converted `prefix_cache_hits` and `prefix_cache_tokens_saved` in `Qwen4PhotonEngine` to lock-free `AtomicU64` and used `try_lock()` in `GET /v1/metrics` so telemetry requests never block behind an active prefill.
+  - Mapped OpenAI `role: "developer"` to `"system"` in `extract_messages` and added live `[REQ]`, `[PREFILL]`, `[DONE]`, and `[ERR]` server telemetry logs in `openphoton-serve/src/server.rs`.
+  - **Verified real `prime-agent` CLI end-to-end** against `http://127.0.0.1:8090` (`NO_PROXY=localhost,127.0.0.1 prime-agent --no-session --provider openphoton --model openphoton-recgen -p "What is the capital of France? Answer in one word."`):
+    - Processed all `12,390` prompt tokens (`tools=true`, `stream=true`) with automatic `10,624`-token system-prompt checkpointing and zero connection errors, returning **`Paris`** (exit code `0`).
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all 24 tests passed, 0 warnings.
+
 ### [2026-12-05] Task 21: Batched Apple Silicon `simdgroup_float8x8` GPU Prefill (59.7 tok/s), GPU FlashAttention, System-Prompt Checkpoint Prefix Cache & SSE Keep-Alive
 - **Summary:**
   - **Root cause of `prime-agent` timeouts on ~12k-token prompts:** Serial `M = 1` prefill (~4.4 tok/s) + single-threaded O(T²) CPU attention at 12k tokens + no SSE keep-alive/abort-on-disconnect during long prefills.

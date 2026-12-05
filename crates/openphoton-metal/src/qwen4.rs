@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -348,6 +349,9 @@ pub struct Qwen4PhotonEngine {
     im_end_id: Option<u32>,
     /// Serializes GPU execution & holds reusable scratch + prefix cache across concurrent HTTP requests.
     runtime: Mutex<RuntimeState>,
+    /// Lock-free prefix cache telemetry so `/v1/metrics` never blocks on an active prefill/decode.
+    prefix_cache_hits: AtomicU64,
+    prefix_cache_tokens_saved: AtomicU64,
 }
 
 struct RuntimeState {
@@ -356,8 +360,6 @@ struct RuntimeState {
     gdn_states: HashMap<(usize, usize), GpuGdnState>,
     /// Multi-entry prefix cache (keeps system-prompt checkpoint + recent turn snapshots, max 4).
     prefix_caches: Vec<PrefixCacheEntry>,
-    pub prefix_cache_hits: u64,
-    pub prefix_cache_tokens_saved: u64,
 }
 
 impl Qwen4PhotonEngine {
@@ -528,9 +530,9 @@ impl Qwen4PhotonEngine {
                 prefill,
                 gdn_states,
                 prefix_caches: Vec::new(),
-                prefix_cache_hits: 0,
-                prefix_cache_tokens_saved: 0,
             }),
+            prefix_cache_hits: AtomicU64::new(0),
+            prefix_cache_tokens_saved: AtomicU64::new(0),
         })
     }
 
@@ -592,10 +594,12 @@ impl Qwen4PhotonEngine {
         out
     }
 
-    /// Returns `(prefix_cache_hits, prefix_cache_tokens_saved)` telemetry.
+    /// Returns `(prefix_cache_hits, prefix_cache_tokens_saved)` telemetry without blocking GPU execution.
     pub fn prefix_cache_stats(&self) -> (u64, u64) {
-        let rt = self.runtime.lock().unwrap();
-        (rt.prefix_cache_hits, rt.prefix_cache_tokens_saved)
+        (
+            self.prefix_cache_hits.load(Ordering::Relaxed),
+            self.prefix_cache_tokens_saved.load(Ordering::Relaxed),
+        )
     }
 
     /// Runs native Metal GPU-offloaded Qwen4-35B-A3B (+ Loop Adapter) inference with PHOTON KV compression.
@@ -703,8 +707,9 @@ impl Qwen4PhotonEngine {
             if start_pos == prompt_ids.len() {
                 last_logits = Some(cached.first_logits.clone());
             }
-            rt.prefix_cache_hits += 1;
-            rt.prefix_cache_tokens_saved += start_pos as u64;
+            self.prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
+            self.prefix_cache_tokens_saved
+                .fetch_add(start_pos as u64, Ordering::Relaxed);
         }
 
         if start_pos == 0 {

@@ -295,12 +295,14 @@ fn handle_connection(
         ("GET", "/v1/metrics") => {
             let mut json = metrics.lock().unwrap().to_json();
             if let InferenceBackend::Qwen4Native { engine } = backend {
-                let (hits, saved) = engine.lock().unwrap().prefix_cache_stats();
-                if json.ends_with('}') {
-                    json.pop();
-                    json.push_str(&format!(
-                        ",\"prefix_cache\":{{\"hits\":{hits},\"tokens_saved\":{saved}}}}}"
-                    ));
+                if let Ok(eng) = engine.try_lock() {
+                    let (hits, saved) = eng.prefix_cache_stats();
+                    if json.ends_with('}') {
+                        json.pop();
+                        json.push_str(&format!(
+                            ",\"prefix_cache\":{{\"hits\":{hits},\"tokens_saved\":{saved}}}}}"
+                        ));
+                    }
                 }
             }
             write_json(&mut stream, 200, &json)
@@ -451,11 +453,14 @@ fn extract_messages(req: &JsonValue) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if let Some(msgs) = req.get("messages").and_then(|v| v.as_array()) {
         for m in msgs {
-            let role = m
+            let mut role = m
                 .get("role")
                 .and_then(|v| v.as_str())
                 .unwrap_or("user")
                 .to_string();
+            if role == "developer" {
+                role = "system".to_string();
+            }
             let mut text = String::new();
             if let Some(content) = m.get("content") {
                 if let Some(s) = content.as_str() {
@@ -880,6 +885,13 @@ fn handle_chat_completions(
             raw_tools.as_deref(),
             enable_thinking,
         );
+        let req_t0 = Instant::now();
+        eprintln!(
+            "[REQ] /v1/chat/completions model={model_id} stream={is_stream} msgs={} tools={} chars={} max_tokens={max_tokens} thinking={enable_thinking}",
+            msgs.len(),
+            raw_tools.is_some(),
+            formatted.len(),
+        );
         if is_stream {
             let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
             let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
@@ -901,6 +913,12 @@ fn handle_chat_completions(
                 mode,
                 &sampling,
                 |done, total| {
+                    let secs = req_t0.elapsed().as_secs_f64();
+                    eprintln!(
+                        "[PREFILL] {done}/{total} ({:.0}%) elapsed={secs:.1}s ({:.1} tok/s)",
+                        (done as f64 / total.max(1) as f64) * 100.0,
+                        done as f64 / secs.max(0.001),
+                    );
                     let hb = format!(": prefill {done}/{total}\n\n");
                     stream_hb.write_all(hb.as_bytes()).is_ok() && stream_hb.flush().is_ok()
                 },
@@ -921,6 +939,13 @@ fn handle_chat_completions(
 
             match res {
                 Ok(gen) => {
+                    eprintln!(
+                        "[DONE] prompt={} gen={} latency={:.1}ms preview={:?}",
+                        gen.prompt_tokens,
+                        gen.completion_tokens,
+                        gen.latency_ms,
+                        gen.text.chars().take(80).collect::<String>(),
+                    );
                     metrics.lock().unwrap().record(
                         model_id,
                         gen.prompt_tokens,
@@ -957,6 +982,7 @@ fn handle_chat_completions(
                     return stream.flush();
                 }
                 Err(e) => {
+                    eprintln!("[ERR] stream error: {e}");
                     let err_chunk = format!(
                         "data: {{\"error\":{}}}\n\ndata: [DONE]\n\n",
                         escape_json_str(&e)
