@@ -24,11 +24,7 @@ Standard autoregressive Transformers act as **horizontal token-by-token scanners
    - **Context Converter** $`\mathcal{U}_\theta^{(l)}`$ expands the *previous* coarse latent $`\hat{X}_{g-1}^{(l)}`$ into $`R_l`$ conditioning prefix vectors $`U_{g-1}^{(l)}`$.
    - **Chunk-Local Causal Decoder** $`\mathcal{G}_\theta^{(l)}`$ decodes each chunk autoregressively with attention span strictly bounded by $`R_l + C_l`$ (independent of $`T`$).
 3. **Training Objective:**
-
-   ```math
-   \mathcal{L}_{\text{PHOTON}}(\theta) = \mathcal{L}_{\text{token}} + \alpha \sum_{l=1}^{L} \sum_{g=1}^{M_l} \left(1 - \cos\left(\hat{X}^{(l-1)}_{I_g^{(l)}},\, X^{(l-1)}_{I_g^{(l)}}\right)\right)
-   ```
-
+   - $`\displaystyle \mathcal{L}_{\text{PHOTON}}(\theta) = \mathcal{L}_{\text{token}} + \alpha \sum_{l=1}^{L} \sum_{g=1}^{M_l} \left(1 - \cos\left(\hat{X}^{(l-1)}_{I_g^{(l)}},\, X^{(l-1)}_{I_g^{(l)}}\right)\right)`$
 4. **Recursive Generation (`RecGen`):**
    - After a one-time hierarchical prefill, **only** the coarsest cache $`\mathrm{KV}^{(L)}`$ is retained.
    - At each meta-context step ($`C_{\le L}`$ tokens), the top-down decoder's bottleneck reconstruction $`\hat{X}^{(L-1)}`$ is re-chunked directly to update $`\mathrm{KV}^{(L)}`$, eliminating bottom-up re-encoding.
