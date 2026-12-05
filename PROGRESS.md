@@ -1,0 +1,30 @@
+# OpenPhoton Progress Log
+
+All tasks are tracked chronologically. Every completed task is logged here and committed atomically.
+
+---
+
+## Completed Tasks
+
+### [2026-12-05] Task 0: Project Bootstrap & Documentation
+- **Summary:**
+  - Established project engineering guidelines and mathematical invariants in `AGENTS.md`.
+  - Documented the PHOTON architecture (`arXiv:2512.20687`), `RecGen` complexity, and Transformer-to-PHOTON conversion hypotheses (H1–H4) in `README.md`.
+  - Created `PROGRESS.md` and Rust `.gitignore`.
+  - Initialized standalone git repository (`main` branch) for OpenPhoton.
+- **Verification:**
+  - Verified Rust toolchain (`rustc 1.100.0`, `cargo 1.100.0`).
+  - Verified clean git repository inside `/Users/mio/work/openphoton`.
+
+---
+
+## Roadmap (Upcoming Tasks)
+
+- [ ] **Task 1: Cargo Workspace Scaffold** — Initialize root `Cargo.toml` and crate skeletons (`openphoton-core`, `openphoton-model`, `openphoton-train`, `openphoton-convert`, `openphoton-cli`).
+- [ ] **Task 2: Core Tensor & Transformer Primitives (`openphoton-core`)** — Implement pure-Rust `Tensor`, autograd tape, MatMul, RMSNorm, SiLU/SwiGLU, RoPE (with chunk-rate scaling), scaled dot-product causal & block-local attention, and paged/ring KV caches.
+- [ ] **Task 3: Baseline LLaMA-style Transformer (`openphoton-model`)** — Reference flat Transformer for exact parameter/throughput/loss comparisons and as conversion source.
+- [ ] **Task 4: PHOTON Architecture (`openphoton-model`)** — Implement `ContextChunker`, `ContextEncoder`, `ContextConverter`, `ContextDecoder`, multi-level `PhotonModel`, strict causality tests, and `HierGen`.
+- [ ] **Task 5: Recursive Generation (`RecGen`) & Exactness Verification** — Implement `RecGen` streaming decode, global-only $\mathrm{KV}^{(L)}$ cache, and unit tests verifying `RecGen == HierGen` under $\hat{X}^{(L-1)} = X^{(L-1)}$.
+- [ ] **Task 6: Training Loop & Loss (`openphoton-train`)** — Implement $\mathcal{L}_{\text{token}} + \alpha \mathcal{L}_{\text{rec}}$ (cosine distance), AdamW, gradient clipping, byte/BPE tokenizer, and end-to-end scratch training test.
+- [ ] **Task 7: Transformer-to-PHOTON Conversion (`openphoton-convert`)** — Implement H1 (U-Net Split & Graft), H2 (Heavy Trunk + Thin Local Shell), H3 (Attention-Only Surgery), and H4 (Dynamic Semantic Chunking) with KL + hidden + $\mathcal{L}_{\text{rec}}$ distillation.
+- [ ] **Task 8: CLI & Roofline Benchmarks (`openphoton-cli`)** — Expose `train`, `generate`, `convert`, `verify-recgen`, and `bench` (KV memory & throughput comparison vs. baseline Transformer).
