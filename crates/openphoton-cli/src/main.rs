@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use openphoton_convert::{convert_and_distill, ConversionStrategy, DistillConfig};
 use openphoton_core::Rng;
-use openphoton_metal::MetalPhotonEngine;
+use openphoton_metal::{MetalPhotonEngine, Qwen4PhotonEngine};
 use openphoton_model::{BaselineConfig, BaselineTransformer, PhotonConfig, PhotonModel};
 use openphoton_serve::{
     http_request, prime_agent_models_json, serve_blocking, start_server, InferenceBackend,
@@ -433,6 +433,8 @@ fn build_server_blueprint(
 fn cmd_serve(
     host: &str,
     port: u16,
+    qwen4_dir: &str,
+    loop_dir: &str,
     upstream: &str,
     upstream_model: &str,
     model_dir: &str,
@@ -441,6 +443,27 @@ fn cmd_serve(
     max_context: usize,
 ) {
     let bind_addr = format!("{host}:{port}");
+    if !qwen4_dir.is_empty() {
+        let lp = if loop_dir.is_empty() {
+            None
+        } else {
+            Some(Path::new(loop_dir))
+        };
+        println!(
+            "Loading native pure-Rust Qwen4-35B-A3B STQ from '{qwen4_dir}' (loop={:?})...",
+            lp
+        );
+        let engine = Qwen4PhotonEngine::load(qwen4_dir, lp)
+            .unwrap_or_else(|e| panic!("failed to load native Qwen4-35B-A3B: {e}"));
+        println!(
+            "Loaded native Qwen4-35B-A3B-Looped into OpenPhoton (0 external servers, pure Rust STQ+GDN+HC+PHOTON)!"
+        );
+        let backend = InferenceBackend::Qwen4Native {
+            engine: Arc::new(Mutex::new(engine)),
+        };
+        serve_blocking(&bind_addr, backend).expect("server failed");
+        return;
+    }
     if !upstream.is_empty() {
         let up_model = if upstream_model.is_empty() {
             "Qwen4-35B-A3B-Sushi-STQ-3bpw"
@@ -603,6 +626,8 @@ fn main() {
         "serve" => {
             let host = parse_str_flag(&args[2..], "--host", "127.0.0.1");
             let port = parse_usize_flag(&args[2..], "--port", 8090) as u16;
+            let qwen4_dir = parse_str_flag(&args[2..], "--qwen4-dir", "");
+            let loop_dir = parse_str_flag(&args[2..], "--loop-dir", "");
             let upstream = parse_str_flag(&args[2..], "--upstream", "");
             let upstream_model = parse_str_flag(&args[2..], "--upstream-model", "");
             let model_dir = parse_str_flag(&args[2..], "--model-dir", "");
@@ -612,6 +637,8 @@ fn main() {
             cmd_serve(
                 host,
                 port,
+                qwen4_dir,
+                loop_dir,
                 upstream,
                 upstream_model,
                 model_dir,

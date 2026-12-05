@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use openphoton_core::{KvStats, Rng};
-use openphoton_metal::{ExecutionMode, MetalPhotonEngine};
+use openphoton_metal::{ExecutionMode, MetalPhotonEngine, Qwen4PhotonEngine};
 use openphoton_model::{BaselineConfig, BaselineTransformer, PhotonConfig, PhotonModel};
 use openphoton_train::ByteTokenizer;
 
@@ -156,6 +156,9 @@ pub enum InferenceBackend {
     Metal {
         engine: Arc<Mutex<MetalPhotonEngine>>,
         max_context_tokens: usize,
+    },
+    Qwen4Native {
+        engine: Arc<Mutex<Qwen4PhotonEngine>>,
     },
     Upstream {
         addr: String,
@@ -453,6 +456,34 @@ fn run_inference(
                 kv_stats,
                 latency_ms,
             )
+        }
+        InferenceBackend::Qwen4Native { engine } => {
+            let mode = match model_id {
+                MODEL_BASELINE => ExecutionMode::Baseline,
+                MODEL_HIERGEN => ExecutionMode::default_hiergen(),
+                _ => ExecutionMode::default_recgen(),
+            };
+            let formatted = match chat_messages {
+                Some(msgs) => Qwen4PhotonEngine::format_chat_prompt(msgs),
+                None => prompt_text.to_string(),
+            };
+            let eng = engine.lock().unwrap();
+            match eng.generate(&formatted, max_tokens.clamp(1, 256), mode) {
+                Ok(res) => (
+                    res.text,
+                    res.prompt_tokens,
+                    res.completion_tokens,
+                    res.kv_stats,
+                    res.latency_ms,
+                ),
+                Err(e) => (
+                    format!("OpenPhoton Qwen4Native error: {e}"),
+                    0,
+                    0,
+                    KvStats::default(),
+                    0.0,
+                ),
+            }
         }
         InferenceBackend::Upstream { .. } => {
             unreachable!("Upstream backend is handled directly in handle_chat_completions")

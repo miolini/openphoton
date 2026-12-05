@@ -13,6 +13,17 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 - **Verification:**
   - Visually inspected generated single-path monochrome banner for cleanliness, legibility, and active-path accuracy.
 
+### [2026-12-05] Task 15: Native Pure-Rust `Qwen4-35B-A3B-Looped` + PHOTON Engine (`openphoton-metal/src/qwen4.rs`)
+- **Summary:**
+  - Implemented `Qwen4PhotonEngine` natively in 100% safe Rust (`unsafe_code = "forbid"`, zero `sushi` process):
+    - Loads `model-trunk.safetensors`, `trunk-stq.safetensors`, all 40 `layer-0..39.safetensors` STQ expert shards, and `loop_adapter_mlx.safetensors` (`default_t3`).
+    - Implements 4-stream Hyper-Connections (`hcGroupNorm` + `1/hc` fold + `block_inject`), 30 Gated-DeltaNet `linear_attn` layers, 10 `full_attention` layers with native PHOTON hierarchical KV compression + 4 attention sinks, 256-expert top-8 Switch-MoE (`Pair1W16` STQ) + shared expert (`Spec1W15` STQ), and 3-pass `loop_adapter_mlx` (`rmsNormOnePlus`, interleaved `[ns_s, na_s]`, `rms_match`).
+  - Wired `InferenceBackend::Qwen4Native` into `openphoton-serve` and `--qwen4-dir` / `--loop-dir` into `openphoton serve`.
+  - Verified native end-to-end 40-layer + 3-pass loop execution directly in pure Rust (`openphoton serve` on port `8090`).
+  - Remaining numerical parity work: add Layer 2 PLE n-gram lookup (`ngram-00001..00010.safetensors`) and bit-exact per-layer activation parity verification against reference Qwen4 logits + Metal GPU STQ shader acceleration.
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all 20 tests passed, 0 warnings.
+
 ### [2026-12-05] Task 14: Pure-Rust STQ (`spec1-w15`, `pair1-w16-v1`) & MLX-8bit Affine Dequantizer (`openphoton-metal`)
 - **Summary:**
   - Investigated the MIT-licensed `beamivalice/sushi` STQ trellis codec (`expert_exl3.zig`, `codebook_tables.zig`, `linear.zig`) and `Qwen4-35B-A3B-Sushi-STQ-3bpw` safetensors layout.
