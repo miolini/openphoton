@@ -199,6 +199,8 @@ pub struct MetalGpuContext {
     pub pipe_mlx_8bit_p32: ComputePipeline,
     pub pipe_full_attn_prefill: ComputePipeline,
     pub pipe_moe_batch_scatter: ComputePipeline,
+    pub pipe_argmax_s1: ComputePipeline,
+    pub pipe_argmax_s2: ComputePipeline,
 }
 
 impl MetalGpuContext {
@@ -254,6 +256,8 @@ impl MetalGpuContext {
             pipe_mlx_8bit_p32: load_pipe("mlx_affine_8bit_prefill32")?,
             pipe_full_attn_prefill: load_pipe("full_attn_prefill_gpu")?,
             pipe_moe_batch_scatter: load_pipe("moe_batch_scatter_hc_write")?,
+            pipe_argmax_s1: load_pipe("argmax_stage1")?,
+            pipe_argmax_s2: load_pipe("argmax_stage2")?,
             device,
             queue,
         })
@@ -395,6 +399,19 @@ impl MetalGpuContext {
         // SAFETY: `buf` is StorageModeShared with length >= `byte_len` and GPU writes have completed.
         unsafe {
             std::ptr::copy_nonoverlapping(buf.contents(), out.as_mut_ptr() as *mut u8, byte_len);
+        }
+        out
+    }
+
+    /// Reads the first `u32` scalar from a `StorageModeShared` `Buffer` (zero heap allocation!).
+    /// Caller must ensure all GPU command buffers writing `buf` have completed.
+    #[allow(unsafe_code)]
+    pub fn read_u32_first(buf: &Buffer) -> u32 {
+        assert!(buf.length() >= 4, "read_u32_first overflow");
+        let mut out = 0u32;
+        // SAFETY: `buf` is StorageModeShared with length >= 4 and GPU writes have completed.
+        unsafe {
+            std::ptr::copy_nonoverlapping(buf.contents(), (&mut out as *mut u32) as *mut u8, 4);
         }
         out
     }
@@ -1707,6 +1724,54 @@ impl MetalGpuContext {
             MTLSize {
                 width: 2048 / 256,
                 height: m,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    /// 2-stage GPU argmax over `logits[0..n]` -> writes winning `u32` index to `out_idx_buf[0]`.
+    /// `part_vals_buf` and `part_idxs_buf` must be at least `256 * 4` bytes each.
+    pub fn encode_argmax_f32(
+        &self,
+        enc: &ComputeCommandEncoder,
+        logits_buf: &Buffer,
+        part_vals_buf: &Buffer,
+        part_idxs_buf: &Buffer,
+        out_idx_buf: &Buffer,
+        n: usize,
+    ) {
+        let n_u32 = n as u32;
+        enc.set_compute_pipeline_state(&self.pipe_argmax_s1);
+        enc.set_input_buffer(0, Some(logits_buf), 0);
+        enc.set_output_buffer(1, Some(part_vals_buf), 0);
+        enc.set_output_buffer(2, Some(part_idxs_buf), 0);
+        enc.set_bytes(3, &n_u32);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+
+        enc.set_compute_pipeline_state(&self.pipe_argmax_s2);
+        enc.set_input_buffer(0, Some(part_vals_buf), 0);
+        enc.set_input_buffer(1, Some(part_idxs_buf), 0);
+        enc.set_output_buffer(2, Some(out_idx_buf), 0);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 1,
+                height: 1,
                 depth: 1,
             },
             MTLSize {

@@ -717,6 +717,51 @@ impl Qwen4PhotonEngine {
         Ok(MetalGpuContext::read_f32(&rt.scratch.logits, VOCAB_SIZE))
     }
 
+    /// Projects `[2048]` through Qwen4's frozen Metal GPU STQ `lm_head` AND runs 2-stage GPU argmax
+    /// inside the same CommandBuffer, reading back ONLY 4 bytes (`u32`) instead of 1 MB of logits!
+    pub fn project_lm_head_argmax(&self, h_2048: &[f32]) -> Result<u32, String> {
+        assert_eq!(
+            h_2048.len(),
+            HIDDEN,
+            "project_lm_head_argmax expects 2048 dims"
+        );
+        let rt = self.runtime.lock().unwrap();
+        MetalGpuContext::write_f32(&rt.scratch.x_in, h_2048);
+        let cmd = self.gpu.new_command_buffer()?;
+        let enc = cmd.compute_command_encoder_no_fence();
+        self.gpu.encode_stq_spec1(
+            &enc,
+            &rt.scratch.x_in,
+            0,
+            &rt.scratch.sc,
+            &self.trunk_stq.buf,
+            self.lm_head.trellis,
+            &self.trunk_stq.buf,
+            self.lm_head.suh,
+            &self.trunk_stq.buf,
+            self.lm_head.svh,
+            &rt.scratch.logits,
+            0,
+            None,
+            HIDDEN,
+            VOCAB_SIZE,
+            self.lm_head.n,
+            1,
+        );
+        self.gpu.encode_argmax_f32(
+            &enc,
+            &rt.scratch.logits,
+            &rt.scratch.router_256,
+            &rt.scratch.k_512,
+            &rt.scratch.top_ids,
+            VOCAB_SIZE,
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+        Ok(MetalGpuContext::read_u32_first(&rt.scratch.top_ids))
+    }
+
     /// Runs a sequence of arbitrary `[M, 2048]` embeddings (either fine token embeddings for
     /// teacher extraction OR coarse chunked latents `A^(1)` for derived PHOTON inference) through
     /// the frozen 40-layer 3-pass Looped Qwen4-35B trunk + `final_hc` on Metal GPU, returning
@@ -1586,39 +1631,49 @@ impl Qwen4PhotonEngine {
         let group_size = FULL_ATTN_HEADS / FULL_KV_HEADS;
         let mut attn_out = vec![0.0f32; FULL_ATTN_HEADS * FULL_HEAD_DIM];
 
-        for h in 0..FULL_ATTN_HEADS {
-            let kvh = h / group_size;
-            let qh = &q[h * FULL_HEAD_DIM..(h + 1) * FULL_HEAD_DIM];
-            let mut scores = Vec::new();
-            let mut max_s = f32::NEG_INFINITY;
-            for (kc, _) in cache.iter_kv() {
-                let kh = &kc[kvh * FULL_HEAD_DIM..(kvh + 1) * FULL_HEAD_DIM];
-                let dot: f32 = qh.iter().zip(kh.iter()).map(|(&a, &b)| a * b).sum();
-                let s = dot * scale;
-                if s > max_s {
-                    max_s = s;
+        // Parallelize across all 16 query heads with single-pass online softmax (zero heap allocs!)
+        attn_out
+            .par_chunks_mut(FULL_HEAD_DIM)
+            .enumerate()
+            .for_each(|(h, oh)| {
+                let kvh = h / group_size;
+                let qh = &q[h * FULL_HEAD_DIM..(h + 1) * FULL_HEAD_DIM];
+                let mut m_i = f32::NEG_INFINITY;
+                let mut l_i = 0.0f32;
+                for (kc, vc) in cache.iter_kv() {
+                    let kh = &kc[kvh * FULL_HEAD_DIM..(kvh + 1) * FULL_HEAD_DIM];
+                    let vh = &vc[kvh * FULL_HEAD_DIM..(kvh + 1) * FULL_HEAD_DIM];
+                    let mut s0 = 0.0f32;
+                    let mut s1 = 0.0f32;
+                    let mut s2 = 0.0f32;
+                    let mut s3 = 0.0f32;
+                    for (qa, ka) in qh
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(kh.as_chunks::<4>().0.iter())
+                    {
+                        s0 += qa[0] * ka[0];
+                        s1 += qa[1] * ka[1];
+                        s2 += qa[2] * ka[2];
+                        s3 += qa[3] * ka[3];
+                    }
+                    let sc = ((s0 + s1) + (s2 + s3)) * scale;
+                    let new_m = m_i.max(sc);
+                    let alpha = (m_i - new_m).exp();
+                    let prob = (sc - new_m).exp();
+                    for d in 0..FULL_HEAD_DIM {
+                        oh[d] = oh[d] * alpha + prob * vh[d];
+                    }
+                    l_i = l_i * alpha + prob;
+                    m_i = new_m;
                 }
-                scores.push(s);
-            }
-            let mut sum_e = 0.0f32;
-            for s in &mut scores {
-                *s = (*s - max_s).exp();
-                sum_e += *s;
-            }
-            let inv = 1.0 / sum_e;
-            let oh = &mut attn_out[h * FULL_HEAD_DIM..(h + 1) * FULL_HEAD_DIM];
-            for ((_, vc), &sc) in cache.iter_kv().zip(scores.iter()) {
-                let w = sc * inv;
-                let vh = &vc[kvh * FULL_HEAD_DIM..(kvh + 1) * FULL_HEAD_DIM];
+                let inv_l = 1.0 / l_i.max(1e-12);
+                let gh = &gate[h * FULL_HEAD_DIM..(h + 1) * FULL_HEAD_DIM];
                 for d in 0..FULL_HEAD_DIM {
-                    oh[d] += w * vh[d];
+                    oh[d] = (oh[d] * inv_l) * (1.0 / (1.0 + (-gh[d]).exp()));
                 }
-            }
-            let gh = &gate[h * FULL_HEAD_DIM..(h + 1) * FULL_HEAD_DIM];
-            for d in 0..FULL_HEAD_DIM {
-                oh[d] *= 1.0 / (1.0 + (-gh[d]).exp());
-            }
-        }
+            });
         attn_out
     }
 

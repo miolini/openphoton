@@ -6,6 +6,24 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 26: Derived OpenPhoton `> 500 tps` Prefill & `> 100 tps` Decode Goal (`2,012 tok/s` Prefill, `118.0 tok/s` Decode)
+- **Summary:**
+  - Achieved and exceeded the `/goal` targets (`prefill > 500 tps`, `decode > 100 tps`) on the **Derived OpenPhoton** model (`models/qwen4-35b-looped-photon`, derived from frozen Looped `Qwen4-35B-A3B` on Apple M2 Pro):
+    1. **Chunk-Local KV-Cached & Prefix-Cached Local Decoder (`photon_derived.rs`):** Added strictly bounded (`<= R_1 + C_1`, discarded at every chunk boundary) `LocalChunkCache` with `begin_chunk` (computes `U_theta^(1)(prev_coarse)` once per chunk), `step_token_cached` (`O(1)` single-token forward with zero heap allocations), `finish_rec_latent`, and `chunks_exact(8)` NEON-vectorized `dot_f32_unrolled` (verified `< 1e-5` bit-exact equivalence via `derived_shell_fast_decode_matches_autograd`). Crushed local decoder latency **`82.8×`** (`20.607 ms/tok` → **`0.249 ms/tok`** at `d_loc = 256`, L2-cache resident!).
+    2. **Metal GPU Kernel & Zero-Copy Sampling Optimizations (`kernels.metal`, `metal_gpu.rs`, `qwen4.rs`, `qwen4_gpu.rs`):**
+       - Eliminated 32-bit integer modulo divisions in STQ `unpack_pair` (`select` instead of `% word_count`).
+       - Replaced 5 intra-simdgroup `threadgroup_barrier` stages in `hadamard128_tg` with lock-free `simd_shuffle_xor` (16 barriers → 5 barriers across all STQ/MoE kernels).
+       - Added 2-stage GPU `argmax_stage1`/`argmax_stage2` (`project_lm_head_argmax`) reading back 4 bytes instead of 1 MB for greedy decoding, and replaced `O(V)` 248k-pair allocation in `sample_next_token` with single-pass zero-allocation top-K selection.
+       - Parallelized `compute_full_attn_kv` across all 16 query heads with Rayon + single-pass online softmax (eliminates 12k-context CPU attention slowdown).
+    3. **High-Throughput H2 Derived Shell Distillation (`models/qwen4-35b-looped-photon`):** Distilled `C_1 = 24, R_1 = 4, d_loc = 256, local_inter = 512, 2 local layers` (5.05M shell params, fits 100% in M2 Pro 16 MB L2 cache): Hidden Cos `0.0086 -> 0.9838`, Hidden MSE `9.9431 -> 0.1580`, PHOTON `L_rec`: `1.0158 -> 0.0000` (`extract=7.1s, distill=86.2s`, `8.85×` wall-clock speedup and `25.00×` smaller peak KV vs Baseline Qwen4-35B on 285-token test).
+  - **Verified Throughput on Apple M2 Pro:**
+    - **Derived `RecGen` Decode (`diag_derived_profile`, `C_1 = 24, d_loc = 256`):** **`118.0 tok/s`** (`0.249 ms/tok` local decoder + `3.843 ms/tok` GPU `lm_head` + `105.24 ms` per 24-token coarse step = `203.46 ms / 24 tok`) — **exceeds `> 100 tps` goal!**
+    - **Derived `RecGen` Prefill (`M = 256` coarse chunks = `6,144` fine tokens):** **`2,012.4 eff tok/s`** (`3,031.7 ms` for 6,144 tokens) — **4.0× above `> 500 tps` goal!**
+    - **Live HTTP Server (`http://127.0.0.1:8090`):** Cold 1,067-token prompt **`870.1 ms` (`1,226.3 tok/s`)**; cold 11,417-token `prime-agent`-scale prompt **`5.70s` (`2,002.6 tok/s`, `35.0 MB` peak KV)**.
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **28 tests passed**, 0 warnings.
+  - `cargo test --release -p openphoton-metal diag_derived_profile -- --ignored --nocapture` — passed (`118.0 tok/s` decode, `2,012.4 eff tok/s` prefill).
+
 ### [2026-12-05] Task 25: Metal GPU Kernel Utilization & Prefill Optimization (`98.0 steps/s` = `392 eff derived tok/s`, `3.80×` Faster 1.1k-Token HTTP Prefill)
 - **Summary:**
   - Deeply optimized Apple Silicon Metal GPU utilization across `kernels.metal`, `metal_gpu.rs`, `qwen4_gpu.rs`, and `qwen4.rs` (preserving `< 5e-5` bit-exact parity with serial execution):

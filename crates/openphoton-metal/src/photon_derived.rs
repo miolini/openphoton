@@ -26,6 +26,7 @@ use std::time::Instant;
 use openphoton_core::{MaskMode, Rng, Tensor};
 use openphoton_model::{BlockConfig, TransformerBlock};
 use openphoton_train::{AdamW, AdamWConfig};
+use rayon::prelude::*;
 use safetensors::tensor::{Dtype, TensorView};
 use safetensors::SafeTensors;
 use serde::{Deserialize, Serialize};
@@ -857,7 +858,7 @@ impl PhotonShellWeights {
             for head in 0..nh {
                 for t in 0..seq {
                     let qh = &q[t * dl + head * hd..t * dl + (head + 1) * hd];
-                    let mut scores = [0.0f32; 16];
+                    let mut scores = [0.0f32; 64];
                     let mut max_s = f32::NEG_INFINITY;
                     for s in 0..=t {
                         let kh = &k[s * dl + head * hd..s * dl + (head + 1) * hd];
@@ -943,6 +944,232 @@ impl PhotonShellWeights {
 
         (last_h, rec_latent)
     }
+
+    /// Creates a reusable strictly bounded chunk-local KV cache (`<= R_1 + C_1` slots).
+    /// Discarded/reset at every chunk boundary per PHOTON's bounded local attention invariant.
+    pub fn new_local_cache(&self) -> LocalChunkCache {
+        let d = self.cfg.hidden_dim;
+        let dl = self.cfg.local_dim;
+        let inter = self.cfg.local_inter;
+        let max_seq = self.cfg.prefix_len + self.cfg.chunk_size;
+        let n_layers = self.dec_blocks.len();
+        LocalChunkCache {
+            k_cache: (0..n_layers).map(|_| vec![0.0f32; max_seq * dl]).collect(),
+            v_cache: (0..n_layers).map(|_| vec![0.0f32; max_seq * dl]).collect(),
+            fine_len: 0,
+            g_sum: vec![0.0f32; dl],
+            skip_term: vec![0.0f32; d],
+            h_tok: vec![0.0f32; dl],
+            norm: vec![0.0f32; dl],
+            q: vec![0.0f32; dl],
+            attn: vec![0.0f32; dl],
+            proj: vec![0.0f32; dl],
+            gate: vec![0.0f32; inter],
+            up: vec![0.0f32; inter],
+            last_h: vec![0.0f32; d],
+        }
+    }
+
+    /// Resets `cache` for a new chunk conditioned on `prev_coarse` (`[D]`):
+    /// computes `U_theta^(1)(prev_coarse) -> [R_1, d_loc]` ONCE per chunk and prefills the
+    /// `R_1` prefix KV slots across all local decoder layers.
+    pub fn begin_chunk(&self, prev_coarse: &[f32], cache: &mut LocalChunkCache) {
+        let d = self.cfg.hidden_dim;
+        let dl = self.cfg.local_dim;
+        let r1 = self.cfg.prefix_len;
+        cache.fine_len = 0;
+        cache.g_sum.fill(0.0);
+        for j in 0..d {
+            cache.skip_term[j] = prev_coarse[j] * self.skip_gamma[j];
+        }
+
+        // Compute U_theta^(1)(prev_coarse) ONCE for the entire C_1-token chunk!
+        let mut prefix_h = vec![0.0f32; r1 * dl];
+        fast_linear_row(
+            prev_coarse,
+            &self.conv_w,
+            Some(&self.conv_b),
+            d,
+            r1 * dl,
+            &mut prefix_h,
+        );
+        for t in 0..r1 {
+            cache.h_tok.copy_from_slice(&prefix_h[t * dl..(t + 1) * dl]);
+            self.run_single_pos_cached(t, cache);
+        }
+    }
+
+    /// Advances the chunk-local decoder by ONE fine token (`emb_t: [D]`) using `LocalChunkCache`.
+    /// Runs `O(1)` layers on `seq = 1` with zero heap allocations!
+    /// Returns a slice `&[f32]` of length `D` (`last_h_2048` ready for `project_lm_head`).
+    pub fn step_token_cached<'a>(
+        &self,
+        emb_t: &[f32],
+        cache: &'a mut LocalChunkCache,
+    ) -> &'a [f32] {
+        let d = self.cfg.hidden_dim;
+        let dl = self.cfg.local_dim;
+        let r1 = self.cfg.prefix_len;
+        let t_fine = cache.fine_len;
+        debug_assert!(t_fine < self.cfg.chunk_size);
+        let pos = r1 + t_fine;
+
+        fast_linear_row(emb_t, &self.in_w, Some(&self.in_b), d, dl, &mut cache.h_tok);
+        let pe = &self.sub_pos_emb[t_fine * dl..(t_fine + 1) * dl];
+        for j in 0..dl {
+            cache.h_tok[j] += pe[j];
+        }
+
+        self.run_single_pos_cached(pos, cache);
+        for j in 0..dl {
+            cache.g_sum[j] += cache.h_tok[j];
+        }
+        cache.fine_len += 1;
+
+        fast_linear_row(
+            &cache.h_tok,
+            &self.out_w,
+            Some(&self.out_b),
+            dl,
+            d,
+            &mut cache.last_h,
+        );
+        for j in 0..d {
+            cache.last_h[j] += cache.skip_term[j];
+        }
+        &cache.last_h
+    }
+
+    /// Computes the Recursive Consistency Head prediction `hat_A_g^(1) in R^D` from the
+    /// completed chunk's accumulated local decoder states (called ONCE every `C_1` tokens!).
+    pub fn finish_rec_latent(&self, cache: &LocalChunkCache) -> Vec<f32> {
+        let d = self.cfg.hidden_dim;
+        let dl = self.cfg.local_dim;
+        let inv = 1.0 / (cache.fine_len.max(1) as f32);
+        let mut g_mean = vec![0.0f32; dl];
+        for j in 0..dl {
+            g_mean[j] = cache.g_sum[j] * inv;
+        }
+        let mut rec = vec![0.0f32; d];
+        fast_linear_row(&g_mean, &self.rec_w, Some(&self.rec_b), dl, d, &mut rec);
+        rec
+    }
+
+    #[inline]
+    fn run_single_pos_cached(&self, pos: usize, cache: &mut LocalChunkCache) {
+        let dl = self.cfg.local_dim;
+        let inter = self.cfg.local_inter;
+        let nh = self.cfg.local_heads;
+        let hd = dl / nh;
+        let scale = 1.0 / (hd as f32).sqrt();
+
+        for (li, blk) in self.dec_blocks.iter().enumerate() {
+            fast_rms_norm(&cache.h_tok, &blk.attn_norm, 1e-5, &mut cache.norm);
+            fast_linear_row(&cache.norm, &blk.wq, None, dl, dl, &mut cache.q);
+            let k_dst = &mut cache.k_cache[li][pos * dl..(pos + 1) * dl];
+            fast_linear_row(&cache.norm, &blk.wk, None, dl, dl, k_dst);
+            let v_dst = &mut cache.v_cache[li][pos * dl..(pos + 1) * dl];
+            fast_linear_row(&cache.norm, &blk.wv, None, dl, dl, v_dst);
+
+            fast_rope_inplace(&mut cache.q, nh, hd, pos, 10_000.0);
+            fast_rope_inplace(k_dst, nh, hd, pos, 10_000.0);
+
+            cache.attn.fill(0.0);
+            let k_all = &cache.k_cache[li];
+            let v_all = &cache.v_cache[li];
+            for head in 0..nh {
+                let qh = &cache.q[head * hd..(head + 1) * hd];
+                let mut scores = [0.0f32; 64];
+                let mut max_s = f32::NEG_INFINITY;
+                for s in 0..=pos {
+                    let kh = &k_all[s * dl + head * hd..s * dl + (head + 1) * hd];
+                    let dot = dot_f32_unrolled(qh, kh);
+                    let sc = dot * scale;
+                    scores[s] = sc;
+                    if sc > max_s {
+                        max_s = sc;
+                    }
+                }
+                let mut sum_e = 0.0f32;
+                for sc in &mut scores[..=pos] {
+                    *sc = (*sc - max_s).exp();
+                    sum_e += *sc;
+                }
+                let inv = 1.0 / sum_e;
+                let oh = &mut cache.attn[head * hd..(head + 1) * hd];
+                for (s, &sc) in scores[..=pos].iter().enumerate() {
+                    let w = sc * inv;
+                    let vh = &v_all[s * dl + head * hd..s * dl + (head + 1) * hd];
+                    for j in 0..hd {
+                        oh[j] += w * vh[j];
+                    }
+                }
+            }
+
+            fast_linear_row(&cache.attn, &blk.wo, None, dl, dl, &mut cache.proj);
+            for j in 0..dl {
+                cache.h_tok[j] += cache.proj[j];
+            }
+
+            fast_rms_norm(&cache.h_tok, &blk.ffn_norm, 1e-5, &mut cache.norm);
+            fast_linear_row(&cache.norm, &blk.w_gate, None, dl, inter, &mut cache.gate);
+            fast_linear_row(&cache.norm, &blk.w_up, None, dl, inter, &mut cache.up);
+            for j in 0..inter {
+                let g = cache.gate[j];
+                cache.gate[j] = (g / (1.0 + (-g).exp())) * cache.up[j];
+            }
+            fast_linear_row(&cache.gate, &blk.w_down, None, inter, dl, &mut cache.proj);
+            for j in 0..dl {
+                cache.h_tok[j] += cache.proj[j];
+            }
+        }
+    }
+}
+
+/// Strictly bounded (`<= R_1 + C_1`) chunk-local KV cache for `PhotonShellWeights`.
+pub struct LocalChunkCache {
+    k_cache: Vec<Vec<f32>>,
+    v_cache: Vec<Vec<f32>>,
+    fine_len: usize,
+    g_sum: Vec<f32>,
+    skip_term: Vec<f32>,
+    h_tok: Vec<f32>,
+    norm: Vec<f32>,
+    q: Vec<f32>,
+    attn: Vec<f32>,
+    proj: Vec<f32>,
+    gate: Vec<f32>,
+    up: Vec<f32>,
+    last_h: Vec<f32>,
+}
+
+#[inline]
+fn dot_f32_unrolled(a: &[f32], b: &[f32]) -> f32 {
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    let mut s4 = 0.0f32;
+    let mut s5 = 0.0f32;
+    let mut s6 = 0.0f32;
+    let mut s7 = 0.0f32;
+    let (ca, ra) = a.as_chunks::<8>();
+    let (cb, rb) = b.as_chunks::<8>();
+    for (xa, xb) in ca.iter().zip(cb.iter()) {
+        s0 += xa[0] * xb[0];
+        s1 += xa[1] * xb[1];
+        s2 += xa[2] * xb[2];
+        s3 += xa[3] * xb[3];
+        s4 += xa[4] * xb[4];
+        s5 += xa[5] * xb[5];
+        s6 += xa[6] * xb[6];
+        s7 += xa[7] * xb[7];
+    }
+    let mut sum = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7));
+    for (&xa, &xb) in ra.iter().zip(rb.iter()) {
+        sum += xa * xb;
+    }
+    sum
 }
 
 #[inline]
@@ -954,13 +1181,18 @@ fn fast_linear_row(
     out_d: usize,
     out: &mut [f32],
 ) {
-    for o in 0..out_d {
-        let w_row = &w[o * in_d..(o + 1) * in_d];
-        let mut acc = bias.map_or(0.0f32, |b| b[o]);
-        for k in 0..in_d {
-            acc += x[k] * w_row[k];
+    if in_d * out_d >= 1_048_576 {
+        out.par_iter_mut().enumerate().for_each(|(o, dst)| {
+            let w_row = &w[o * in_d..(o + 1) * in_d];
+            let acc = dot_f32_unrolled(x, w_row);
+            *dst = acc + bias.map_or(0.0f32, |b| b[o]);
+        });
+    } else {
+        for (o, dst) in out.iter_mut().enumerate().take(out_d) {
+            let w_row = &w[o * in_d..(o + 1) * in_d];
+            let acc = dot_f32_unrolled(x, w_row);
+            *dst = acc + bias.map_or(0.0f32, |b| b[o]);
         }
-        out[o] = acc;
     }
 }
 
@@ -1197,22 +1429,46 @@ impl Qwen4PhotonDerivedEngine {
         let mut active_toks: Vec<u32> = prompt_ids[full_chunks * c1..].to_vec();
         let mut active_embs: Vec<f32> = self.trunk.embed_tokens(&active_toks);
 
+        // Initialize strictly bounded chunk-local KV cache (`<= R_1 + C_1`) for current chunk
+        let mut local_cache = self.shell.new_local_cache();
+        self.shell.begin_chunk(&prev_coarse_y, &mut local_cache);
+        let mut last_h = vec![0.0f32; d];
+        for t in 0..active_toks.len() {
+            let h_ref = self
+                .shell
+                .step_token_cached(&active_embs[t * d..(t + 1) * d], &mut local_cache);
+            if t + 1 == active_toks.len() {
+                last_h.copy_from_slice(h_ref);
+            }
+        }
+
         let mut rng = Rng::seed_from_u64(sampling.seed);
         let mut recent: Vec<u32> = prompt_ids.to_vec();
         let mut generated: Vec<u32> = Vec::with_capacity(max_new_tokens);
         let mut full_text = String::new();
 
         // 3. TOP-DOWN HIERARCHICAL DECODE LOOP (35B trunk runs ONLY ONCE every C_1 tokens!
-        //    Local Decoder runs zero-autograd `decode_chunk_fast` in < 1 ms/token!)
-        for _ in 0..max_new_tokens {
-            let need_rec = use_recgen && active_toks.len() == c1;
-            let (last_h, rec_hat) =
-                self.shell
-                    .decode_chunk_fast(&prev_coarse_y, &active_embs, need_rec);
+        //    Local Decoder uses strictly bounded O(1)-step LocalChunkCache!)
+        for step_idx in 0..max_new_tokens {
+            if step_idx > 0 {
+                let t_last = active_toks.len() - 1;
+                let h_ref = self.shell.step_token_cached(
+                    &active_embs[t_last * d..(t_last + 1) * d],
+                    &mut local_cache,
+                );
+                last_h.copy_from_slice(h_ref);
+            }
 
-            // Project ONLY the last local decoder hidden state through frozen Qwen4 STQ lm_head (~1.2 ms!)
-            let logits = self.trunk.project_lm_head(&last_h)?;
-            let next_tok = sample_next_token(&logits, &recent, sampling, &mut rng);
+            // Project ONLY the last local decoder hidden state through frozen Qwen4 STQ lm_head
+            // Use zero-copy 4-byte GPU argmax for greedy decoding!
+            let next_tok = if sampling.temperature <= 0.0
+                && (sampling.repetition_penalty - 1.0).abs() < 1e-6
+            {
+                self.trunk.project_lm_head_argmax(&last_h)?
+            } else {
+                let logits = self.trunk.project_lm_head(&last_h)?;
+                sample_next_token(&logits, &recent, sampling, &mut rng)
+            };
 
             if next_tok == self.trunk.eos_token_id() || Some(next_tok) == self.trunk.im_end_id() {
                 break;
@@ -1249,11 +1505,11 @@ impl Qwen4PhotonDerivedEngine {
             }
 
             // If active chunk just reached C_1 tokens, advance the 35B COARSE TRUNK by 1 step
-            // and discard the local chunk buffer (bounded local KV invariant!)
+            // and discard/reset the local chunk KV cache (bounded local KV invariant!)
             if active_toks.len() == c1 {
                 let coarse_in: Vec<f32> = if use_recgen {
                     // RecGen: feed Local Decoder's predicted hat_A_g directly (ZERO bottom-up re-encoding!)
-                    rec_hat
+                    self.shell.finish_rec_latent(&local_cache)
                 } else {
                     // HierGen: bottom-up re-encode the completed C_1-token chunk via C_theta^(1)
                     self.shell.chunk_flat(&active_embs)
@@ -1268,6 +1524,7 @@ impl Qwen4PhotonDerivedEngine {
                 prev_coarse_y = next_y;
                 active_toks.clear();
                 active_embs.clear();
+                self.shell.begin_chunk(&prev_coarse_y, &mut local_cache);
             }
 
             active_toks.push(next_tok);
@@ -1434,5 +1691,118 @@ mod tests {
             .fold(0.0f32, f32::max);
         assert!(max_h < 1e-5, "fast vs autograd h_out mismatch: {max_h}");
         assert!(max_r < 1e-5, "fast vs autograd rec mismatch: {max_r}");
+
+        // Also verify incremental chunk-local KV-cached decoder matches autograd bit-for-bit!
+        let mut cache = fast.new_local_cache();
+        fast.begin_chunk(&prev_y, &mut cache);
+        let mut last_cached = Vec::new();
+        for t in 0..c1 {
+            let h = fast.step_token_cached(&fine[t * d..(t + 1) * d], &mut cache);
+            let ref_t = &h_ref_d[t * d..(t + 1) * d];
+            let err = ref_t
+                .iter()
+                .zip(h.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(err < 1e-5, "cached vs autograd mismatch at t={t}: {err}");
+            last_cached = h.to_vec();
+        }
+        let r_cached = fast.finish_rec_latent(&cache);
+        let max_rc = r_ref_d
+            .iter()
+            .zip(r_cached.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_rc < 1e-5, "cached vs autograd rec mismatch: {max_rc}");
+        assert_eq!(last_cached.len(), d);
+    }
+
+    #[test]
+    #[ignore]
+    fn diag_derived_profile() {
+        let dir = PathBuf::from("/Users/mio/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw");
+        let loop_dir = PathBuf::from("/Users/mio/work/salami/qwen4-35b-loop/sushi/default_t3");
+        let shell_dir = PathBuf::from("/Users/mio/work/openphoton/models/qwen4-35b-looped-photon");
+        let trunk = Arc::new(Qwen4PhotonEngine::load(&dir, Some(&loop_dir)).expect("load trunk"));
+        let derived = Qwen4PhotonDerivedEngine::load(&shell_dir, trunk).expect("load shell");
+        let d = derived.shell.cfg.hidden_dim;
+        let c1 = derived.shell.cfg.chunk_size;
+
+        // Warmup 1 step
+        let mut st = derived.trunk.new_coarse_state();
+        let emb1 = derived.trunk.embed_tokens(&[100]);
+        let y0 = derived
+            .trunk
+            .forward_embeddings_hidden(&emb1, Some(&[100]), ExecutionMode::Baseline, &mut st)
+            .unwrap();
+        let _ = derived.trunk.project_lm_head(&y0).unwrap();
+
+        // 1. Profile chunk-local KV-cached Local Decoder (8 full chunks = 8 * C_1 tokens)
+        let fine_embs = derived
+            .trunk
+            .embed_tokens(&(100..100 + c1 as u32).collect::<Vec<_>>());
+        let mut lcache = derived.shell.new_local_cache();
+        let t0 = Instant::now();
+        for _ in 0..8 {
+            derived.shell.begin_chunk(&y0, &mut lcache);
+            for t in 0..c1 {
+                let _ = derived
+                    .shell
+                    .step_token_cached(&fine_embs[t * d..(t + 1) * d], &mut lcache);
+            }
+            let _ = derived.shell.finish_rec_latent(&lcache);
+        }
+        let local_ms = t0.elapsed().as_secs_f64() * 1000.0 / (8 * c1) as f64;
+
+        // 2. Profile project_lm_head_argmax (32 calls)
+        let t1 = Instant::now();
+        for _ in 0..32 {
+            let _ = derived.trunk.project_lm_head_argmax(&y0).unwrap();
+        }
+        let lm_head_ms = t1.elapsed().as_secs_f64() * 1000.0 / 32.0;
+
+        // 3. Profile single coarse trunk step (8 calls)
+        let t2 = Instant::now();
+        for i in 0..8u32 {
+            let _ = derived
+                .trunk
+                .forward_embeddings_hidden(
+                    &emb1,
+                    Some(&[100 + i]),
+                    ExecutionMode::Baseline,
+                    &mut st,
+                )
+                .unwrap();
+        }
+        let coarse_step_ms = t2.elapsed().as_secs_f64() * 1000.0 / 8.0;
+
+        // 4. Profile embed_tokens + chunk_flat for 256 coarse chunks (= 256 * C_1 fine tokens!)
+        let n_fine = 256 * c1;
+        let toks_batch: Vec<u32> = (0..n_fine).map(|i| 100 + (i % 1000) as u32).collect();
+        let t3 = Instant::now();
+        let embs_batch = derived.trunk.embed_tokens(&toks_batch);
+        let emb_ms = t3.elapsed().as_secs_f64() * 1000.0;
+        let t4 = Instant::now();
+        let coarse256 = derived.shell.chunk_flat(&embs_batch);
+        let chunk_ms = t4.elapsed().as_secs_f64() * 1000.0;
+
+        // 5. Profile M=256 coarse prefill
+        let mut st2 = derived.trunk.new_coarse_state();
+        let btoks: Vec<u32> = (0..256).map(|i| toks_batch[i * c1 + c1 - 1]).collect();
+        let t5 = Instant::now();
+        let _ = derived
+            .trunk
+            .forward_embeddings_hidden(&coarse256, Some(&btoks), ExecutionMode::Baseline, &mut st2)
+            .unwrap();
+        let prefill256_ms = t5.elapsed().as_secs_f64() * 1000.0;
+
+        let chunk_decode_ms = coarse_step_ms + (c1 as f64) * (local_ms + lm_head_ms);
+        println!(
+            "PROFILE (C_1={c1}, d={d}, d_loc={}):\n  decode_chunk_fast = {local_ms:.3} ms/tok\n  project_lm_head   = {lm_head_ms:.3} ms/tok\n  coarse_step (M=1) = {coarse_step_ms:.2} ms/step\n  est decode tps    = {:.1} tok/s (chunk={chunk_decode_ms:.2}ms)\n  embed_tokens({n_fine})= {emb_ms:.2} ms\n  chunk_flat({n_fine})  = {chunk_ms:.2} ms\n  prefill(M=256={n_fine}tok) = {prefill256_ms:.1} ms ({:.1} coarse steps/s = {:.1} eff tok/s)",
+            derived.shell.cfg.local_dim,
+            (c1 as f64) / (chunk_decode_ms / 1000.0),
+            256.0 / (prefill256_ms / 1000.0),
+            (n_fine as f64) / ((emb_ms + chunk_ms + prefill256_ms) / 1000.0),
+        );
     }
 }

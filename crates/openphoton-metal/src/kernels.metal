@@ -29,8 +29,10 @@ inline void unpack_pair(device const ushort* words, uint n, uint tid, thread ush
     uint index0 = bit0 >> 5;
     uint index1 = (bit2 - 1u) >> 5;
     uint shift = (index1 + 1u) * 32u - bit2;
-    ulong merged = (ulong(word_u32(words, index0 % word_count)) << 32)
-                 | ulong(word_u32(words, index1 % word_count));
+    uint i0 = (index0 >= word_count) ? (index0 - word_count) : index0;
+    uint i1 = (index1 >= word_count) ? (index1 - word_count) : index1;
+    ulong merged = (ulong(word_u32(words, i0)) << 32)
+                 | ulong(word_u32(words, i1));
     uint funnel = uint(merged >> shift);
     uint fresh = e1 - e0;
     cw0 = ushort((funnel >> fresh) & 0xFFFFu);
@@ -38,18 +40,30 @@ inline void unpack_pair(device const ushort* words, uint n, uint tid, thread ush
 }
 
 inline void hadamard128_tg(threadgroup float* v, uint tid) {
-    for (uint step = 1u; step < 128u; step <<= 1) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint partner = tid ^ step;
-        float a = v[tid];
-        float b = v[partner];
-        float res = (tid < partner) ? (a + b) : (b - a);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        v[tid] = res;
+    // Steps 1, 2, 4, 8, 16: lock-free intra-simdgroup shuffle (ZERO threadgroup barriers!)
+    float a = v[tid];
+    for (uint step = 1u; step < 32u; step <<= 1) {
+        float b = simd_shuffle_xor(a, step);
+        a = ((tid & step) == 0u) ? (a + b) : (b - a);
     }
+    v[tid] = a;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    v[tid] *= HAD_SCALE;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Step 32: cross-simdgroup
+    {
+        float b = v[tid ^ 32u];
+        a = ((tid & 32u) == 0u) ? (a + b) : (b - a);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        v[tid] = a;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // Step 64 + HAD_SCALE
+    {
+        float b = v[tid ^ 64u];
+        a = ((tid & 64u) == 0u) ? (a + b) : (b - a);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        v[tid] = a * HAD_SCALE;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
 }
 
 // ============================================================================
@@ -1792,5 +1806,75 @@ kernel void moe_batch_scatter_hc_write(
     s4[2u * 2048u + d] = fma(acc, ij[2], s4[2u * 2048u + d]);
     s4[3u * 2048u + d] = fma(acc, ij[3], s4[3u * 2048u + d]);
 }
+
+// ============================================================================
+// 15. GPU 2-Stage Argmax over Logits (reads back 4 bytes instead of 1 MB!)
+//     Stage 1: Grid (256, 1, 1), TG (256, 1, 1) -> writes 256 (val, idx) partials
+//     Stage 2: Grid (1, 1, 1),   TG (256, 1, 1) -> writes 1 winning token_id (u32)
+// ============================================================================
+kernel void argmax_stage1(
+    device const float* logits [[buffer(0)]],
+    device float* part_vals [[buffer(1)]],
+    device uint* part_idxs [[buffer(2)]],
+    constant uint& n [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    uint stride = 256u * 256u;
+    uint idx = tgid.x * 256u + tid;
+    float best_v = -3.402823466e+38f;
+    uint best_i = 0u;
+    for (uint i = idx; i < n; i += stride) {
+        float v = logits[i];
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    threadgroup float sv[256];
+    threadgroup uint si[256];
+    sv[tid] = best_v;
+    si[tid] = best_i;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (tid < s) {
+            if (sv[tid + s] > sv[tid]) {
+                sv[tid] = sv[tid + s];
+                si[tid] = si[tid + s];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        part_vals[tgid.x] = sv[0];
+        part_idxs[tgid.x] = si[0];
+    }
+}
+
+kernel void argmax_stage2(
+    device const float* part_vals [[buffer(0)]],
+    device const uint* part_idxs [[buffer(1)]],
+    device uint* out_idx [[buffer(2)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup float sv[256];
+    threadgroup uint si[256];
+    sv[tid] = part_vals[tid];
+    si[tid] = part_idxs[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (tid < s) {
+            if (sv[tid + s] > sv[tid]) {
+                sv[tid] = sv[tid + s];
+                si[tid] = si[tid + s];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        out_idx[0] = si[0];
+    }
+}
+
 
 
