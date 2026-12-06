@@ -6,6 +6,14 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-06] Task 62 (100-Round Campaign — Phase 5, Rounds 41–50): Prefill Pair1 Hoist, 2-Barrier `hadamard128_reg` Post-Had, Single-Read `hc_group_norm_batch` & `exp2` Prefill Epilogues (`max_diff = 0.00084`, `110.9 tok/s` 72L Prefill)
+- **Summary (Rounds 41–50 of 100):**
+  - **R41–R42:** Hoisted `* 4096.0f` to epilogue + hardware `rotate()` in `stq_pair1_prefill16` (preserving exact `half_sum_scaled` in `stq_spec1_prefill16` for `<1e-3` FP16 subnormal parity).
+  - **R43–R44:** Upgraded `stq_post_hadamard128` and `moe_batch_post_had` from 5-barrier `hadamard128_tg` to 2-barrier double-buffered `hadamard128_reg` with barrier-hidden `svh` preloads.
+  - **R45–R46:** Rewrote `hc_group_norm_batch` to single-read `float4` + `packed_ushort4` + `simd_sum` + 1 barrier (down from 2× DRAM reads and 8 barriers per stream/token).
+  - **R47–R50:** Switched `hc_mix_and_inj_batch`, `gdn_post_norm_gate_batch`, and `moe_batch_scatter_hc_write` to single-SFU `exp2` sigmoids, `float4` `inj` loads, barrier-hidden `norm_w`/`z` preloads, and memory-level-parallelized `stream4` RMW in `hc_write_batch` and `moe_batch_scatter_hc_write`.
+- **Verification:** `fmt`, `clippy`, 32/32 workspace tests PASS; 72L parity `max_diff = 0.00084` (`" Paris"`), 72L M=256 prefill `110.9 tok/s`.
+
 ### [2026-12-06] Task 61 (100-Round Campaign — Phase 4, Rounds 31–40): HC Prefetch/exp2, 8-Bit Prefetch & `-43M` MoE/lm_head FP32 Muls (`max_diff = 0.00036`)
 - **Summary (Rounds 31–40 of 100):**
   - **R31–R32 & R39:** Prefetched `normed` before `simd_sum`, simplified `sx` reduction (`7 -> 3` ops), and switched `hc_up_mix_f32` & `hc_down_and_inj_m1` to hardware `exp2` + `#pragma unroll(2)`.

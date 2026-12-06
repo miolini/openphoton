@@ -2939,15 +2939,15 @@ kernel void stq_pair1_prefill16(
         uint prod, rot_prod;
         cw1 = unpack_cw1_fast(trellis + ((tk * ot + tn0) * p.n), uidx);
         prod = uint(cw1) * p.mult;
-        rot_prod = (prod << p.rot) | (prod >> (32u - p.rot));
-        w_tile0[r0][c]      = half_sum_scaled(prod & p.mask0);
-        w_tile0[r0 + 1u][c] = half_sum_scaled(rot_prod & p.mask1);
+        rot_prod = rotate(prod, p.rot);
+        w_tile0[r0][c]      = half_sum_raw(prod & p.mask0);
+        w_tile0[r0 + 1u][c] = half_sum_raw(rot_prod & p.mask1);
 
         cw1 = unpack_cw1_fast(trellis + ((tk * ot + tn1) * p.n), uidx);
         prod = uint(cw1) * p.mult;
-        rot_prod = (prod << p.rot) | (prod >> (32u - p.rot));
-        w_tile1[r0][c]      = half_sum_scaled(prod & p.mask0);
-        w_tile1[r0 + 1u][c] = half_sum_scaled(rot_prod & p.mask1);
+        rot_prod = rotate(prod, p.rot);
+        w_tile1[r0][c]      = half_sum_raw(prod & p.mask0);
+        w_tile1[r0 + 1u][c] = half_sum_raw(rot_prod & p.mask1);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         simdgroup_float8x8 A0, A1, B00, B01, B10, B11;
@@ -2978,20 +2978,20 @@ kernel void stq_pair1_prefill16(
     simdgroup_store(C1, &sc_tile[sg * 8u][8], 16);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint out_col0 = tn0 * 16u + ld_col;
-    if (ld_row + 0u  < m_cnt) y_raw[(m0 + ld_row + 0u)  * p.out_dim + out_col0] = sc_tile[ld_row + 0u][ld_col];
-    if (ld_row + 8u  < m_cnt) y_raw[(m0 + ld_row + 8u)  * p.out_dim + out_col0] = sc_tile[ld_row + 8u][ld_col];
-    if (ld_row + 16u < m_cnt) y_raw[(m0 + ld_row + 16u) * p.out_dim + out_col0] = sc_tile[ld_row + 16u][ld_col];
-    if (ld_row + 24u < m_cnt) y_raw[(m0 + ld_row + 24u) * p.out_dim + out_col0] = sc_tile[ld_row + 24u][ld_col];
+    if (ld_row + 0u  < m_cnt) y_raw[(m0 + ld_row + 0u)  * p.out_dim + out_col0] = sc_tile[ld_row + 0u][ld_col] * 4096.0f;
+    if (ld_row + 8u  < m_cnt) y_raw[(m0 + ld_row + 8u)  * p.out_dim + out_col0] = sc_tile[ld_row + 8u][ld_col] * 4096.0f;
+    if (ld_row + 16u < m_cnt) y_raw[(m0 + ld_row + 16u) * p.out_dim + out_col0] = sc_tile[ld_row + 16u][ld_col] * 4096.0f;
+    if (ld_row + 24u < m_cnt) y_raw[(m0 + ld_row + 24u) * p.out_dim + out_col0] = sc_tile[ld_row + 24u][ld_col] * 4096.0f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     simdgroup_store(C2, &sc_tile[sg * 8u][0], 16);
     simdgroup_store(C3, &sc_tile[sg * 8u][8], 16);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint out_col1 = tn1 * 16u + ld_col;
-    if (ld_row + 0u  < m_cnt) y_raw[(m0 + ld_row + 0u)  * p.out_dim + out_col1] = sc_tile[ld_row + 0u][ld_col];
-    if (ld_row + 8u  < m_cnt) y_raw[(m0 + ld_row + 8u)  * p.out_dim + out_col1] = sc_tile[ld_row + 8u][ld_col];
-    if (ld_row + 16u < m_cnt) y_raw[(m0 + ld_row + 16u) * p.out_dim + out_col1] = sc_tile[ld_row + 16u][ld_col];
-    if (ld_row + 24u < m_cnt) y_raw[(m0 + ld_row + 24u) * p.out_dim + out_col1] = sc_tile[ld_row + 24u][ld_col];
+    if (ld_row + 0u  < m_cnt) y_raw[(m0 + ld_row + 0u)  * p.out_dim + out_col1] = sc_tile[ld_row + 0u][ld_col] * 4096.0f;
+    if (ld_row + 8u  < m_cnt) y_raw[(m0 + ld_row + 8u)  * p.out_dim + out_col1] = sc_tile[ld_row + 8u][ld_col] * 4096.0f;
+    if (ld_row + 16u < m_cnt) y_raw[(m0 + ld_row + 16u) * p.out_dim + out_col1] = sc_tile[ld_row + 16u][ld_col] * 4096.0f;
+    if (ld_row + 24u < m_cnt) y_raw[(m0 + ld_row + 24u) * p.out_dim + out_col1] = sc_tile[ld_row + 24u][ld_col] * 4096.0f;
 }
 
 struct PostHadParams {
@@ -3012,10 +3012,10 @@ kernel void stq_post_hadamard128(
     uint m = tgid.y;
     if (m >= p.M) return;
     uint col = ob * 128u + tid;
-    threadgroup float y_blk[128];
-    y_blk[tid] = y_raw[m * p.out_dim + col];
-    hadamard128_tg(y_blk, tid);
-    y[m * p.out_dim + col] = y_blk[tid] * float(svh[col]);
+    float sv = float(svh[col]);
+    threadgroup float s0[128];
+    threadgroup float s1[128];
+    y[m * p.out_dim + col] = hadamard128_reg(y_raw[m * p.out_dim + col], tid, s0, s1) * sv;
 }
 
 // Fused shared-expert prefill epilogue: post_had(up) + SwiGLU(gate, up) + prerot(down) in ONE dispatch!
@@ -3050,29 +3050,34 @@ kernel void hc_group_norm_batch(
     device const ushort* norm_w [[buffer(1)]],   // [4 * 2048] BF16
     device float* normed [[buffer(2)]],          // [M, 4 * 2048]
     constant float& eps [[buffer(3)]],
-    uint tid [[thread_index_in_threadgroup]],    // 0..255
+    uint tid [[thread_index_in_threadgroup]],    // 0..255 (8 simdgroups, single-read float4 + 1 barrier!)
     uint3 tgid [[threadgroup_position_in_grid]]  // x = stream s (0..3), y = token m
 ) {
     uint s = tgid.x;
     uint m = tgid.y;
-    uint w_off = s * 2048u;
-    uint x_off = m * 8192u + w_off;
-    float sumsq = 0.0f;
-    for (uint j = tid; j < 2048u; j += 256u) {
-        float v = stream4[x_off + j];
-        sumsq = fma(v, v, sumsq);
-    }
-    threadgroup float red[256];
-    red[tid] = sumsq;
+    uint w_off4 = s * 512u;
+    uint x_off4 = m * 2048u + w_off4;
+    device const float4* s4 = (device const float4*)stream4 + x_off4;
+    device const packed_ushort4* w4 = (device const packed_ushort4*)norm_w + w_off4;
+    device float4* n4 = (device float4*)normed + x_off4;
+
+    float4 v0 = s4[tid];
+    float4 v1 = s4[256u + tid];
+    float4 wf0 = bf16x4_to_f32x4(ushort4(w4[tid]));
+    float4 wf1 = bf16x4_to_f32x4(ushort4(w4[256u + tid]));
+    float sumsq = dot(v0, v0) + dot(v1, v1);
+
+    threadgroup float sg_red[8];
+    uint sg = tid >> 5;
+    uint lane = tid & 31u;
+    float ssum = simd_sum(sumsq);
+    if (lane == 0u) sg_red[sg] = ssum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint k = 128u; k > 0u; k >>= 1) {
-        if (tid < k) red[tid] += red[tid + k];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    float inv = rsqrt(red[0] / 2048.0f + eps);
-    for (uint j = tid; j < 2048u; j += 256u) {
-        normed[x_off + j] = stream4[x_off + j] * inv * bf16_to_f32(norm_w[w_off + j]);
-    }
+    float total = ((sg_red[0] + sg_red[1]) + (sg_red[2] + sg_red[3]))
+                + ((sg_red[4] + sg_red[5]) + (sg_red[6] + sg_red[7]));
+    float inv = rsqrt(total * (1.0f / 2048.0f) + eps);
+    n4[tid] = (v0 * inv) * wf0;
+    n4[256u + tid] = (v1 * inv) * wf1;
 }
 
 kernel void hc_mix_and_inj_batch(
@@ -3091,13 +3096,13 @@ kernel void hc_mix_and_inj_batch(
         float acc = 0.0f;
         for (uint s = 0u; s < 4u; ++s) {
             uint idx = base + s * 2048u + j;
-            float sig = 1.0f / (1.0f + exp(-up[idx]));
+            float sig = 1.0f / (1.0f + exp2(up[idx] * (-1.4426950408889634f)));
             acc = fma(sig, normed[idx], acc);
         }
         mixed[m * 2048u + j] = acc * 0.25f;
     }
     if (with_inj != 0u && j < 4u) {
-        inj_out[m * 4u + j] = 2.0f / (1.0f + exp(-inj_raw[m * 4u + j]));
+        inj_out[m * 4u + j] = 2.0f / (1.0f + exp2(inj_raw[m * 4u + j] * (-1.4426950408889634f)));
     }
 }
 
@@ -3112,11 +3117,15 @@ kernel void hc_write_batch(
     if (j >= 2048u) return;
     float v = block_out[m * 2048u + j];
     uint s_base = m * 8192u;
-    uint i_base = m * 4u;
-    stream4[s_base + 0u * 2048u + j] = fma(v, inj[i_base + 0u], stream4[s_base + 0u * 2048u + j]);
-    stream4[s_base + 1u * 2048u + j] = fma(v, inj[i_base + 1u], stream4[s_base + 1u * 2048u + j]);
-    stream4[s_base + 2u * 2048u + j] = fma(v, inj[i_base + 2u], stream4[s_base + 2u * 2048u + j]);
-    stream4[s_base + 3u * 2048u + j] = fma(v, inj[i_base + 3u], stream4[s_base + 3u * 2048u + j]);
+    float4 iv = *(device const float4*)(inj + m * 4u);
+    float s0 = stream4[s_base + 0u * 2048u + j];
+    float s1 = stream4[s_base + 1u * 2048u + j];
+    float s2 = stream4[s_base + 2u * 2048u + j];
+    float s3 = stream4[s_base + 3u * 2048u + j];
+    stream4[s_base + 0u * 2048u + j] = fma(v, iv.x, s0);
+    stream4[s_base + 1u * 2048u + j] = fma(v, iv.y, s1);
+    stream4[s_base + 2u * 2048u + j] = fma(v, iv.z, s2);
+    stream4[s_base + 3u * 2048u + j] = fma(v, iv.w, s3);
 }
 
 // Multi-token Gated-DeltaNet Recurrence over M tokens in ONE GPU dispatch!
@@ -3699,6 +3708,8 @@ kernel void gdn_post_norm_gate_batch(
     if (t >= p.M) return;
     uint idx = t * 4096u + vh * 128u + d;
     float yv = y_all[idx];
+    float nw = bf16_to_f32(norm_w[d]);
+    float zv = z_all[idx];
 
     threadgroup float sg_red[4];
     uint sg = d >> 5;
@@ -3707,9 +3718,9 @@ kernel void gdn_post_norm_gate_batch(
     if (lane32 == 0u) sg_red[sg] = ys;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float y_inv = rsqrt((sg_red[0] + sg_red[1] + sg_red[2] + sg_red[3]) / 128.0f + p.rms_eps);
-    float yn = yv * y_inv * bf16_to_f32(norm_w[d]);
-    float zg = 1.0f / (1.0f + exp(-z_all[idx]));
+    float y_inv = rsqrt(((sg_red[0] + sg_red[1]) + (sg_red[2] + sg_red[3])) * (1.0f / 128.0f) + p.rms_eps);
+    float yn = yv * y_inv * nw;
+    float zg = 1.0f / (1.0f + exp2(zv * (-1.4426950408889634f)));
     y_all[idx] = yn * zg;
 }
 
@@ -3921,10 +3932,10 @@ kernel void moe_batch_post_had(
     device const half* svh = (device const half*)(exp_raw + svh_off);
 
     uint col = ob * 128u + tid;
-    threadgroup float y_blk[128];
-    y_blk[tid] = y_raw_all[slot * p.out_dim + col];
-    hadamard128_tg(y_blk, tid);
-    y_out_all[slot * p.out_dim + col] = y_blk[tid] * float(svh[col]);
+    float sv = float(svh[col]);
+    threadgroup float s0[128];
+    threadgroup float s1[128];
+    y_out_all[slot * p.out_dim + col] = hadamard128_reg(y_raw_all[slot * p.out_dim + col], tid, s0, s1) * sv;
 }
 
 // Fused MoE prefill epilogue: post_had(up) + SwiGLU(gate, up) + prerot(down) in ONE dispatch!
@@ -4503,7 +4514,7 @@ kernel void moe_batch_scatter_hc_write(
     uint t = tgid.y;
     if (d >= 2048u) return;
 
-    float sg = 1.0f / (1.0f + exp(-sh_gate_1[t]));
+    float sg = 1.0f / (1.0f + exp2(sh_gate_1[t] * (-1.4426950408889634f)));
     float acc = sg * sh_out[t * 2048u + d];
     uint tb = t * active_k;
     for (uint k = 0u; k < active_k; ++k) {
@@ -4513,11 +4524,15 @@ kernel void moe_batch_scatter_hc_write(
     }
 
     device float* s4 = stream4 + t * 8192u;
-    device const float* ij = inj + t * 4u;
-    s4[0u * 2048u + d] = fma(acc, ij[0], s4[0u * 2048u + d]);
-    s4[1u * 2048u + d] = fma(acc, ij[1], s4[1u * 2048u + d]);
-    s4[2u * 2048u + d] = fma(acc, ij[2], s4[2u * 2048u + d]);
-    s4[3u * 2048u + d] = fma(acc, ij[3], s4[3u * 2048u + d]);
+    float4 iv = *(device const float4*)(inj + t * 4u);
+    float s0 = s4[0u * 2048u + d];
+    float s1 = s4[1u * 2048u + d];
+    float s2 = s4[2u * 2048u + d];
+    float s3 = s4[3u * 2048u + d];
+    s4[0u * 2048u + d] = fma(acc, iv.x, s0);
+    s4[1u * 2048u + d] = fma(acc, iv.y, s1);
+    s4[2u * 2048u + d] = fma(acc, iv.z, s2);
+    s4[3u * 2048u + d] = fma(acc, iv.w, s3);
 }
 
 // ============================================================================
