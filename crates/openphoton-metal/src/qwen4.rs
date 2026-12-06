@@ -2472,62 +2472,22 @@ impl Qwen4PhotonEngine {
             1,
         );
 
-        // Active Switch-MoE experts truly in parallel in 4 dispatches (zero CPU sync!)
+        // Active Switch-MoE experts fused in 5 dispatches (down from 10! 768 concurrent TGs in gate+up!)
         let exp_raw = &self.expert_shards[layer_idx].buf;
         let exp_tbl = &self.expert_tables[layer_idx];
-        self.gpu.encode_moe8_proj(
+        self.gpu.encode_moe8_fused_block(
             enc,
             &scratch.x_in,
-            exp_raw,
-            exp_tbl,
-            &scratch.top_ids,
-            &scratch.exp_sc,
-            &scratch.exp_partials,
-            &scratch.exp_gate,
-            HIDDEN,
-            EXPERT_INTER,
-            0,
-            8,
-            ak,
-        );
-        self.gpu.encode_moe8_proj(
-            enc,
-            &scratch.x_in,
-            exp_raw,
-            exp_tbl,
-            &scratch.top_ids,
-            &scratch.exp_sc,
-            &scratch.exp_partials,
-            &scratch.exp_up,
-            HIDDEN,
-            EXPERT_INTER,
-            1,
-            8,
-            ak,
-        );
-        self.gpu.encode_swiglu(
-            enc,
-            &scratch.exp_gate,
-            0,
-            &scratch.exp_up,
-            0,
-            &scratch.exp_mid,
-            0,
-            ak * EXPERT_INTER,
-        );
-        self.gpu.encode_moe8_proj(
-            enc,
-            &scratch.exp_mid,
             exp_raw,
             exp_tbl,
             &scratch.top_ids,
             &scratch.exp_sc,
             &scratch.exp_partials,
             &scratch.exp_out,
-            EXPERT_INTER,
             HIDDEN,
-            2,
-            4,
+            EXPERT_INTER,
+            16,
+            8,
             ak,
         );
         self.gpu.encode_moe8_accum_hc_write(
@@ -5230,6 +5190,285 @@ mod diag_tests {
         println!(
             "TOTAL 4608 tokens in {tot_s:.2}s ({:.1} eff tok/s)",
             4608.0 / tot_s
+        );
+        drop(rt);
+    }
+
+    #[test]
+    #[ignore]
+    fn diag_decode_profile_40l() {
+        let dir = PathBuf::from("/Users/mio/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw");
+        if !dir.exists() {
+            return;
+        }
+        let eng = Qwen4PhotonEngine::load(&dir, None).expect("load 40L base Qwen4-35B");
+        eng.set_active_top_k(6);
+        let mode = ExecutionMode::default_recgen();
+
+        let mut rt = eng.runtime.lock().unwrap();
+        let RuntimeState {
+            ref scratch,
+            ref gdn_states,
+            ref mut gpu_kv_states,
+            ..
+        } = *rt;
+
+        for gs in gdn_states.values() {
+            MetalGpuContext::zero_bytes(&gs.conv_buf, 4 * GDN_CONV_DIM * 4);
+            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 4);
+        }
+        let mut attn = HashMap::new();
+        for l in 0..NUM_LAYERS {
+            if is_full_attn(l) {
+                attn.insert((0usize, l), FullAttnCache::new());
+            }
+        }
+        let mut ple = PleState::new(eng.eos_token_id);
+
+        // Warmup 8 tokens
+        for pos in 0..8usize {
+            let _ = eng
+                .step_token_gpu(
+                    100 + pos,
+                    pos,
+                    true,
+                    mode,
+                    scratch,
+                    &mut ple,
+                    gdn_states,
+                    gpu_kv_states,
+                    &mut attn,
+                )
+                .unwrap();
+        }
+
+        // Measure 32 consecutive M=1 decode steps (no logits vs with logits)
+        let t_with = Instant::now();
+        for i in 0..32usize {
+            let _ = eng
+                .step_token_gpu(
+                    200 + i,
+                    8 + i,
+                    true,
+                    mode,
+                    scratch,
+                    &mut ple,
+                    gdn_states,
+                    gpu_kv_states,
+                    &mut attn,
+                )
+                .unwrap();
+        }
+        let ms_with = t_with.elapsed().as_secs_f64() * 1000.0 / 32.0;
+
+        let t_nolm = Instant::now();
+        for i in 0..32usize {
+            let _ = eng
+                .step_token_gpu(
+                    300 + i,
+                    40 + i,
+                    false,
+                    mode,
+                    scratch,
+                    &mut ple,
+                    gdn_states,
+                    gpu_kv_states,
+                    &mut attn,
+                )
+                .unwrap();
+        }
+        let ms_nolm = t_nolm.elapsed().as_secs_f64() * 1000.0 / 32.0;
+
+        println!(
+            "DECODE M=1 (top_k=6, kv~40): total={ms_with:.2} ms/tok ({:.1} tok/s) | backbone={ms_nolm:.2} ms/tok | lm_head={:.2} ms/tok",
+            1000.0 / ms_with,
+            ms_with - ms_nolm,
+        );
+
+        // Detailed per-component GPU micro-profile (average over 8 tokens)
+        let mut t_gdn_ms = 0.0f64;
+        let mut t_full_ms = 0.0f64;
+        let mut t_moe_ms = 0.0f64;
+        for step in 0..8usize {
+            for l in 0..NUM_LAYERS {
+                let layer = &eng.layers[l];
+                let cmd = eng.gpu.new_command_buffer().unwrap();
+                let enc = cmd.compute_command_encoder_no_fence();
+                let tp = Instant::now();
+                match layer.attn {
+                    AttnOff::Gdn {
+                        qkv,
+                        z,
+                        a,
+                        b,
+                        conv_w,
+                        a_log,
+                        dt_bias,
+                        norm_w,
+                        out_proj,
+                    } => {
+                        let gs = gdn_states.get(&(0, l)).unwrap();
+                        eng.encode_hc_read_gpu(&enc, layer.hc_attn, scratch);
+                        eng.encode_gdn_core_gpu(
+                            &enc, qkv, z, a, b, conv_w, a_log, dt_bias, norm_w, out_proj, gs,
+                            scratch,
+                        );
+                        eng.gpu.encode_hc_write(
+                            &enc,
+                            &scratch.stream4,
+                            &scratch.out_2048,
+                            &scratch.hc_inj,
+                        );
+                        enc.end_encoding();
+                        cmd.commit();
+                        cmd.wait_until_completed();
+                        t_gdn_ms += tp.elapsed().as_secs_f64() * 1000.0;
+                    }
+                    AttnOff::Full {
+                        q_proj,
+                        k_proj,
+                        v_proj,
+                        q_norm,
+                        k_norm,
+                        o_proj,
+                    } => {
+                        let pbuf = Some((&scratch.partials, 0usize));
+                        eng.encode_hc_read_gpu(&enc, layer.hc_attn, scratch);
+                        eng.gpu.encode_stq_spec1(
+                            &enc,
+                            &scratch.x_in,
+                            0,
+                            &scratch.sc,
+                            &eng.trunk_stq.buf,
+                            q_proj.trellis,
+                            &eng.trunk_stq.buf,
+                            q_proj.suh,
+                            &eng.trunk_stq.buf,
+                            q_proj.svh,
+                            &scratch.qkv,
+                            0,
+                            pbuf,
+                            HIDDEN,
+                            8192,
+                            q_proj.n,
+                            1,
+                        );
+                        eng.gpu.encode_stq_spec1(
+                            &enc,
+                            &scratch.x_in,
+                            0,
+                            &scratch.sc,
+                            &eng.trunk_stq.buf,
+                            k_proj.trellis,
+                            &eng.trunk_stq.buf,
+                            k_proj.suh,
+                            &eng.trunk_stq.buf,
+                            k_proj.svh,
+                            &scratch.k_512,
+                            0,
+                            pbuf,
+                            HIDDEN,
+                            512,
+                            k_proj.n,
+                            1,
+                        );
+                        eng.gpu.encode_stq_spec1(
+                            &enc,
+                            &scratch.x_in,
+                            0,
+                            &scratch.sc,
+                            &eng.trunk_stq.buf,
+                            v_proj.trellis,
+                            &eng.trunk_stq.buf,
+                            v_proj.suh,
+                            &eng.trunk_stq.buf,
+                            v_proj.svh,
+                            &scratch.v_512,
+                            0,
+                            pbuf,
+                            HIDDEN,
+                            512,
+                            v_proj.n,
+                            1,
+                        );
+                        let gkv = gpu_kv_states.get(&(0, l)).unwrap();
+                        eng.gpu.encode_full_attn_qkv_rope_append(
+                            &enc,
+                            &scratch.qkv,
+                            &scratch.k_512,
+                            &scratch.v_512,
+                            &eng.trunk.buf,
+                            q_norm,
+                            k_norm,
+                            &scratch.z,
+                            &scratch.gdn_y,
+                            &gkv.k_buf,
+                            &gkv.v_buf,
+                            80 + step,
+                            40,
+                            RMS_EPS,
+                            ROPE_THETA,
+                        );
+                        eng.gpu.encode_full_attn_decode_gqa(
+                            &enc,
+                            &scratch.z,
+                            &scratch.gdn_y,
+                            &gkv.k_buf,
+                            &gkv.v_buf,
+                            &scratch.partials,
+                            &scratch.router_256,
+                            &scratch.k_512,
+                            &scratch.x_in,
+                            41,
+                            1.0 / (FULL_HEAD_DIM as f32).sqrt(),
+                        );
+                        eng.gpu.encode_stq_spec1(
+                            &enc,
+                            &scratch.x_in,
+                            0,
+                            &scratch.sc,
+                            &eng.trunk_stq.buf,
+                            o_proj.trellis,
+                            &eng.trunk_stq.buf,
+                            o_proj.suh,
+                            &eng.trunk_stq.buf,
+                            o_proj.svh,
+                            &scratch.out_2048,
+                            0,
+                            pbuf,
+                            4096,
+                            HIDDEN,
+                            o_proj.n,
+                            1,
+                        );
+                        eng.gpu.encode_hc_write(
+                            &enc,
+                            &scratch.stream4,
+                            &scratch.out_2048,
+                            &scratch.hc_inj,
+                        );
+                        enc.end_encoding();
+                        cmd.commit();
+                        cmd.wait_until_completed();
+                        t_full_ms += tp.elapsed().as_secs_f64() * 1000.0;
+                    }
+                }
+                let cmd2 = eng.gpu.new_command_buffer().unwrap();
+                let enc2 = cmd2.compute_command_encoder_no_fence();
+                let tm = Instant::now();
+                eng.encode_moe_block_gpu(&enc2, l, layer, scratch);
+                enc2.end_encoding();
+                cmd2.commit();
+                cmd2.wait_until_completed();
+                t_moe_ms += tm.elapsed().as_secs_f64() * 1000.0;
+            }
+        }
+        println!(
+            "DECODE BREAKDOWN (avg/tok): 30x_GDN={:.2}ms | 10x_Full={:.2}ms | 40x_MoE(sh+6exp)={:.2}ms | lm_head={:.2}ms",
+            t_gdn_ms / 8.0,
+            t_full_ms / 8.0,
+            t_moe_ms / 8.0,
+            ms_with - ms_nolm,
         );
         drop(rt);
     }

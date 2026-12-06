@@ -6,6 +6,16 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 43: Hoisted STQ `UnpackIdx` + High-Occupancy `ksplit` + Fused `moe8_gate_up` Decode Block
+- **Summary:**
+  - Hoisted loop-invariant STQ bit-unpacking indices (`UnpackIdx` via `make_unpack_idx(n, tid)`) outside `for (tk)` across all 6 STQ Metal kernels (`stq_spec1_matmul`, `stq_pair1_matmul`, `moe8_pair1_matmul`, `stq_spec1_prefill16`, `stq_pair1_prefill16`, `moe_batch_pair1_p16`), added `unpack_cw1_fast` for `pair1` (skipping unused `cw0`), and simplified `half_sum_scaled` with `as_type<half2>` (`crates/openphoton-metal/src/kernels.metal`).
+  - Tuned `choose_ksplit` and Switch-MoE `ksplit` (`16` for `gate+up`, `8` for `down`) for M2 Pro's 19 GPU cores (`256–768` concurrent TGs to hide DRAM latency), pushing `lm_head` to **`98.5 GB/s` (`1.94 ms/tok`)**.
+  - Added fused `moe8_gate_up_prerot`, `moe8_gate_up_matmul`, and `moe8_finish_gate_up_swiglu_prerot` (`encode_moe8_fused_block` in `metal_gpu.rs` & `qwen4.rs`), cutting Switch-MoE decode from 10 to **5 dispatches/layer** (`-200` serial dispatches/token) and eliminating `exp_gate`/`exp_up`/`exp_mid` DRAM round-trips.
+- **Verification:**
+  - `diag_qwen4_batched_prefill_parity`: exact top-1 match (`" Paris"`), **`max_diff = 0.00004`**.
+  - `diag_decode_profile_40l` (`M=1`, `top_k=6`): improved from `52.11 ms/tok (19.2 tok/s)` -> **`47.49–48.74 ms/tok (20.5–21.1 tok/s)`**, with `40x_MoE` down `-20.1%` (`42.20 -> 33.72 ms`) and `30x_GDN` down `-15.1%` (`29.66 -> 25.19 ms`).
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **31 tests passed**, 0 warnings.
+
 ### [2026-12-05] Task 42: Cut Prefill Working-Set RAM (~546 MB Peak Saved) & Fix `effort=off` Thinking Leak
 - **Summary:**
   - Reduced `PrefillScratch` Metal shared memory footprint by **96 MB** (`crates/openphoton-metal/src/qwen4_gpu.rs`, `qwen4.rs`): skipped allocating unused `exp_x`, `loop_anchor`, and `loop_prev_exit` buffers when `loop_dir` is `None` (-64 MB), and aliased MoE `down`-projection output onto `exp_sc` (-32 MB).

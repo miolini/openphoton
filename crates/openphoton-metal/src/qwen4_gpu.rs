@@ -524,7 +524,7 @@ impl GpuScratch {
             sh_up: gpu.alloc_shared(EXPERT_INTER * 4)?,
             sh_mid: gpu.alloc_shared(EXPERT_INTER * 4)?,
             sh_out: gpu.alloc_shared(HIDDEN * 4)?,
-            exp_sc: gpu.alloc_shared(TOP_K * HIDDEN * 4)?,
+            exp_sc: gpu.alloc_shared(2 * TOP_K * HIDDEN * 4)?,
             exp_gate: gpu.alloc_shared(TOP_K * EXPERT_INTER * 4)?,
             exp_up: gpu.alloc_shared(TOP_K * EXPERT_INTER * 4)?,
             exp_mid: gpu.alloc_shared(TOP_K * EXPERT_INTER * 4)?,
