@@ -6,6 +6,18 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 46: Concurrent Wave Execution for GDN, Full-Attention, and Interleaved Shared + Routed MoE (`-810` GPU Barriers/Token)
+- **Summary:**
+  - Identified that `candle-metal-kernels` uses `MTLDispatchType::Concurrent` with automatic buffer-pointer hazard barriers, and our reused `scratch.sc` / `scratch.partials` pointers were serializing independent projections (`qkv/z/a/b`, `q/k/v`, `router/sh_gate/sh_up/sh_down/moe8`).
+  - Added lightweight concurrent wave scratch buffers (`sc2`, `sc3`, `partials2`, `partials3`, +1.2 MB total in `crates/openphoton-metal/src/qwen4_gpu.rs`) and wave-split STQ helpers (`encode_stq_spec1_prerot_only`, `encode_stq_spec1_matmul_only`, `encode_stq_spec1_finish_only`, `encode_moe8_interleaved_with_shared` in `metal_gpu.rs`, wired in `qwen4.rs`), overlapping:
+    - GDN: `qkv + z + a + b` across 3 waves (`-150` barriers/tok)
+    - Full-Attention: `q + k + v` across 3 waves (`-60` barriers/tok)
+    - MoE: `router + sh_gate + sh_up` in Waves 1–2 and fully interleaved `sh_expert` (`finish/swiglu/sh_down`) + `moe8_experts` (`gu_prerot/gu_matmul/gu_finish/down_matmul/down_finish`) in Waves 3–7 (`-600` barriers/tok)
+- **Verification:**
+  - `diag_qwen4_batched_prefill_parity`: exact top-1 match (`" Paris"`), **`max_diff = 0.00019`**.
+  - `diag_decode_profile_40l`: **`21.2–21.5 tok/s`** (`46.54–47.25 ms/tok`), with `40x_MoE` down **`-30.2%`** (`42.20 -> 29.47 ms`), `10x_Full` down **`-23.2%`** (`10.43 -> 8.01 ms`), `30x_GDN` down **`-18.5%`** (`29.66 -> 24.17 ms`), and `lm_head` at **`1.16 ms/tok` (`164.7 GB/s`)**.
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **31 tests passed**, 0 warnings; `cargo build --release -p openphoton-cli` succeeded.
+
 ### [2026-12-05] Task 45: Coalesced `mlx_affine_8bit_matmul` + `prime-agent` Multi-Message Static Workspace Prefix Checkpointing
 - **Summary:**
   - Rewrote `M=1` `mlx_affine_8bit_matmul` (`crates/openphoton-metal/src/kernels.metal`) from strided per-group loops (87.5% idle lanes on `hc_up` `in_dim=256`, 2,048B-strided uncoalesced loads on `hc_down` `in_dim=8192`) to word-level coalesced `uint32` + `float4` loads (100% lane utilization + 128B DRAM bursts).

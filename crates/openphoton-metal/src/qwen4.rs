@@ -1891,63 +1891,119 @@ impl Qwen4PhotonEngine {
                         ensure_active(active)?;
                         {
                             let (_, ref enc) = active.as_ref().unwrap();
-                            let pbuf = Some((&scratch.partials, 0usize));
+                            // Concurrent Wave 1: q_prerot + k_prerot + v_prerot in parallel (0 barriers!)
                             self.encode_hc_read_gpu(enc, layer.hc_attn, scratch);
-                            self.gpu.encode_stq_spec1(
+                            self.gpu.encode_stq_spec1_prerot_only(
                                 enc,
                                 &scratch.x_in,
                                 0,
+                                &self.trunk_stq.buf,
+                                q_proj.suh,
+                                &scratch.sc,
+                                HIDDEN,
+                                1,
+                            );
+                            self.gpu.encode_stq_spec1_prerot_only(
+                                enc,
+                                &scratch.x_in,
+                                0,
+                                &self.trunk_stq.buf,
+                                k_proj.suh,
+                                &scratch.sc2,
+                                HIDDEN,
+                                1,
+                            );
+                            self.gpu.encode_stq_spec1_prerot_only(
+                                enc,
+                                &scratch.x_in,
+                                0,
+                                &self.trunk_stq.buf,
+                                v_proj.suh,
+                                &scratch.sc3,
+                                HIDDEN,
+                                1,
+                            );
+                            // Concurrent Wave 2: q_matmul + k_matmul + v_matmul in parallel!
+                            let ks_q = self.gpu.encode_stq_spec1_matmul_only(
+                                enc,
                                 &scratch.sc,
                                 &self.trunk_stq.buf,
                                 q_proj.trellis,
                                 &self.trunk_stq.buf,
-                                q_proj.suh,
-                                &self.trunk_stq.buf,
                                 q_proj.svh,
                                 &scratch.qkv,
                                 0,
-                                pbuf,
+                                Some((&scratch.partials, 0)),
                                 HIDDEN,
                                 8192,
                                 q_proj.n,
                                 1,
                             );
-                            self.gpu.encode_stq_spec1(
+                            let ks_k = self.gpu.encode_stq_spec1_matmul_only(
                                 enc,
-                                &scratch.x_in,
-                                0,
-                                &scratch.sc,
+                                &scratch.sc2,
                                 &self.trunk_stq.buf,
                                 k_proj.trellis,
-                                &self.trunk_stq.buf,
-                                k_proj.suh,
                                 &self.trunk_stq.buf,
                                 k_proj.svh,
                                 &scratch.k_512,
                                 0,
-                                pbuf,
+                                Some((&scratch.partials2, 0)),
                                 HIDDEN,
                                 512,
                                 k_proj.n,
                                 1,
                             );
-                            self.gpu.encode_stq_spec1(
+                            let ks_v = self.gpu.encode_stq_spec1_matmul_only(
                                 enc,
-                                &scratch.x_in,
-                                0,
-                                &scratch.sc,
+                                &scratch.sc3,
                                 &self.trunk_stq.buf,
                                 v_proj.trellis,
-                                &self.trunk_stq.buf,
-                                v_proj.suh,
                                 &self.trunk_stq.buf,
                                 v_proj.svh,
                                 &scratch.v_512,
                                 0,
-                                pbuf,
+                                Some((&scratch.partials3, 0)),
                                 HIDDEN,
                                 512,
                                 v_proj.n,
+                                1,
+                            );
+                            // Concurrent Wave 3: q_finish + k_finish + v_finish in parallel!
+                            self.gpu.encode_stq_spec1_finish_only(
+                                enc,
+                                &scratch.partials,
+                                0,
+                                &self.trunk_stq.buf,
+                                q_proj.svh,
+                                &scratch.qkv,
+                                0,
+                                8192,
+                                ks_q,
+                                1,
+                            );
+                            self.gpu.encode_stq_spec1_finish_only(
+                                enc,
+                                &scratch.partials2,
+                                0,
+                                &self.trunk_stq.buf,
+                                k_proj.svh,
+                                &scratch.k_512,
+                                0,
+                                512,
+                                ks_k,
+                                1,
+                            );
+                            self.gpu.encode_stq_spec1_finish_only(
+                                enc,
+                                &scratch.partials3,
+                                0,
+                                &self.trunk_stq.buf,
+                                v_proj.svh,
+                                &scratch.v_512,
+                                0,
+                                512,
+                                ks_v,
                                 1,
                             );
                         }
@@ -2231,43 +2287,25 @@ impl Qwen4PhotonEngine {
         gs: &GpuGdnState,
         scratch: &GpuScratch,
     ) {
-        let pbuf = Some((&scratch.partials, 0usize));
-        self.gpu.encode_stq_spec1(
+        // Concurrent Wave 1: qkv_prerot + z_prerot + a + b ALL in parallel!
+        self.gpu.encode_stq_spec1_prerot_only(
             enc,
             &scratch.x_in,
             0,
-            &scratch.sc,
-            &self.trunk_stq.buf,
-            qkv.trellis,
             &self.trunk_stq.buf,
             qkv.suh,
-            &self.trunk_stq.buf,
-            qkv.svh,
-            &scratch.qkv,
-            0,
-            pbuf,
+            &scratch.sc,
             HIDDEN,
-            GDN_CONV_DIM,
-            qkv.n,
             1,
         );
-        self.gpu.encode_stq_spec1(
+        self.gpu.encode_stq_spec1_prerot_only(
             enc,
             &scratch.x_in,
             0,
-            &scratch.sc,
-            &self.trunk_stq.buf,
-            z.trellis,
             &self.trunk_stq.buf,
             z.suh,
-            &self.trunk_stq.buf,
-            z.svh,
-            &scratch.z,
-            0,
-            pbuf,
+            &scratch.sc2,
             HIDDEN,
-            4096,
-            z.n,
             1,
         );
         self.gpu.encode_mlx_8bit(
@@ -2304,6 +2342,63 @@ impl Qwen4PhotonEngine {
             1,
             1.0,
         );
+        // Concurrent Wave 2: qkv_matmul + z_matmul in parallel!
+        let ks_qkv = self.gpu.encode_stq_spec1_matmul_only(
+            enc,
+            &scratch.sc,
+            &self.trunk_stq.buf,
+            qkv.trellis,
+            &self.trunk_stq.buf,
+            qkv.svh,
+            &scratch.qkv,
+            0,
+            Some((&scratch.partials, 0)),
+            HIDDEN,
+            GDN_CONV_DIM,
+            qkv.n,
+            1,
+        );
+        let ks_z = self.gpu.encode_stq_spec1_matmul_only(
+            enc,
+            &scratch.sc2,
+            &self.trunk_stq.buf,
+            z.trellis,
+            &self.trunk_stq.buf,
+            z.svh,
+            &scratch.z,
+            0,
+            Some((&scratch.partials2, 0)),
+            HIDDEN,
+            4096,
+            z.n,
+            1,
+        );
+        // Concurrent Wave 3: qkv_finish + z_finish in parallel!
+        self.gpu.encode_stq_spec1_finish_only(
+            enc,
+            &scratch.partials,
+            0,
+            &self.trunk_stq.buf,
+            qkv.svh,
+            &scratch.qkv,
+            0,
+            GDN_CONV_DIM,
+            ks_qkv,
+            1,
+        );
+        self.gpu.encode_stq_spec1_finish_only(
+            enc,
+            &scratch.partials2,
+            0,
+            &self.trunk_stq.buf,
+            z.svh,
+            &scratch.z,
+            0,
+            4096,
+            ks_z,
+            1,
+        );
+        let pbuf = Some((&scratch.partials, 0usize));
         self.gpu.encode_gdn_step(
             enc,
             &scratch.qkv,
@@ -2396,10 +2491,12 @@ impl Qwen4PhotonEngine {
         layer: &LayerOff,
         scratch: &GpuScratch,
     ) {
-        let pbuf = Some((&scratch.partials, 0usize));
         self.encode_hc_read_gpu(enc, layer.hc_mlp, scratch);
+        let ak = self.active_top_k();
+        let exp_raw = &self.expert_shards[layer_idx].buf;
+        let exp_tbl = &self.expert_tables[layer_idx];
 
-        // Router + GPU top-8 softmax
+        // Concurrent Wave 1: router_w + sh_gate_w + sh_gate_prerot + sh_up_prerot ALL in parallel!
         self.gpu.encode_bf16_tn(
             enc,
             &scratch.x_in,
@@ -2413,16 +2510,6 @@ impl Qwen4PhotonEngine {
             1,
             1.0,
         );
-        let ak = self.active_top_k();
-        self.gpu.encode_router_topk8(
-            enc,
-            &scratch.router_256,
-            &scratch.top_ids,
-            &scratch.top_weights,
-            ak,
-        );
-
-        // Shared expert gate + projections
         self.gpu.encode_bf16_tn(
             enc,
             &scratch.x_in,
@@ -2436,80 +2523,86 @@ impl Qwen4PhotonEngine {
             1,
             1.0,
         );
-        self.gpu.encode_stq_spec1(
+        self.gpu.encode_stq_spec1_prerot_only(
             enc,
             &scratch.x_in,
             0,
+            &self.trunk_stq.buf,
+            layer.sh_gate.suh,
+            &scratch.sc,
+            HIDDEN,
+            1,
+        );
+        self.gpu.encode_stq_spec1_prerot_only(
+            enc,
+            &scratch.x_in,
+            0,
+            &self.trunk_stq.buf,
+            layer.sh_up.suh,
+            &scratch.sc2,
+            HIDDEN,
+            1,
+        );
+
+        // Concurrent Wave 2: router_topk8 + sh_gate_matmul + sh_up_matmul ALL in parallel!
+        self.gpu.encode_router_topk8(
+            enc,
+            &scratch.router_256,
+            &scratch.top_ids,
+            &scratch.top_weights,
+            ak,
+        );
+        let ks_shg = self.gpu.encode_stq_spec1_matmul_only(
+            enc,
             &scratch.sc,
             &self.trunk_stq.buf,
             layer.sh_gate.trellis,
             &self.trunk_stq.buf,
-            layer.sh_gate.suh,
-            &self.trunk_stq.buf,
             layer.sh_gate.svh,
             &scratch.sh_gate,
             0,
-            pbuf,
+            Some((&scratch.partials, 0)),
             HIDDEN,
             EXPERT_INTER,
             layer.sh_gate.n,
             1,
         );
-        self.gpu.encode_stq_spec1(
+        let ks_shu = self.gpu.encode_stq_spec1_matmul_only(
             enc,
-            &scratch.x_in,
-            0,
-            &scratch.sc,
+            &scratch.sc2,
             &self.trunk_stq.buf,
             layer.sh_up.trellis,
-            &self.trunk_stq.buf,
-            layer.sh_up.suh,
             &self.trunk_stq.buf,
             layer.sh_up.svh,
             &scratch.sh_up,
             0,
-            pbuf,
+            Some((&scratch.partials2, 0)),
             HIDDEN,
             EXPERT_INTER,
             layer.sh_up.n,
             1,
         );
-        self.gpu.encode_swiglu(
-            enc,
-            &scratch.sh_gate,
-            0,
-            &scratch.sh_up,
-            0,
-            &scratch.sh_mid,
-            0,
-            EXPERT_INTER,
-        );
-        self.gpu.encode_stq_spec1(
-            enc,
-            &scratch.sh_mid,
-            0,
-            &scratch.sc,
-            &self.trunk_stq.buf,
-            layer.sh_down.trellis,
-            &self.trunk_stq.buf,
-            layer.sh_down.suh,
-            &self.trunk_stq.buf,
-            layer.sh_down.svh,
-            &scratch.sh_out,
-            0,
-            pbuf,
-            EXPERT_INTER,
-            HIDDEN,
-            layer.sh_down.n,
-            1,
-        );
 
-        // Active Switch-MoE experts fused in 5 dispatches (down from 10! 768 concurrent TGs in gate+up!)
-        let exp_raw = &self.expert_shards[layer_idx].buf;
-        let exp_tbl = &self.expert_tables[layer_idx];
-        self.gpu.encode_moe8_fused_block(
+        // Concurrent Waves 3..7: interleave sh_expert (finish, swiglu, sh_down) with moe8_experts!
+        self.gpu.encode_moe8_interleaved_with_shared(
             enc,
             &scratch.x_in,
+            &self.trunk_stq.buf,
+            layer.sh_gate.svh,
+            layer.sh_up.svh,
+            layer.sh_down.trellis,
+            layer.sh_down.suh,
+            layer.sh_down.svh,
+            layer.sh_down.n,
+            ks_shg,
+            ks_shu,
+            &scratch.sc,
+            &scratch.partials,
+            &scratch.partials2,
+            &scratch.sh_gate,
+            &scratch.sh_up,
+            &scratch.sh_mid,
+            &scratch.sh_out,
             exp_raw,
             exp_tbl,
             &scratch.top_ids,

@@ -584,6 +584,137 @@ impl MetalGpuContext {
         want.min(it.max(1))
     }
 
+    /// Wave-split helpers for concurrent multi-projection STQ `spec1-w15` execution (`MTLDispatchType::Concurrent`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_stq_spec1_prerot_only(
+        &self,
+        enc: &ComputeCommandEncoder,
+        x_buf: &Buffer,
+        x_off: usize,
+        suh_buf: &Buffer,
+        suh_off: usize,
+        sc_buf: &Buffer,
+        in_dim: usize,
+        m: usize,
+    ) {
+        let pre = PreRotParams {
+            in_dim: in_dim as u32,
+            m: m as u32,
+        };
+        enc.set_compute_pipeline_state(&self.pipe_prerot);
+        enc.set_input_buffer(0, Some(x_buf), x_off);
+        enc.set_input_buffer(1, Some(suh_buf), suh_off);
+        enc.set_output_buffer(2, Some(sc_buf), 0);
+        enc.set_bytes(3, &pre);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: in_dim / 128,
+                height: m,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_stq_spec1_matmul_only(
+        &self,
+        enc: &ComputeCommandEncoder,
+        sc_buf: &Buffer,
+        trellis_buf: &Buffer,
+        trellis_off: usize,
+        svh_buf: &Buffer,
+        svh_off: usize,
+        y_buf: &Buffer,
+        y_off: usize,
+        partials_buf: Option<(&Buffer, usize)>,
+        in_dim: usize,
+        out_dim: usize,
+        n: usize,
+        m: usize,
+    ) -> usize {
+        let (mult, mask) = spec1_w15_params(n);
+        let ksplit = Self::choose_ksplit(in_dim, out_dim, m, partials_buf.is_some());
+        let sp = StqSpec1Params {
+            in_dim: in_dim as u32,
+            out_dim: out_dim as u32,
+            n: n as u32,
+            m: m as u32,
+            mult,
+            mask,
+            ksplit: ksplit as u32,
+        };
+        enc.set_compute_pipeline_state(&self.pipe_stq_spec1);
+        enc.set_input_buffer(0, Some(sc_buf), 0);
+        enc.set_input_buffer(1, Some(trellis_buf), trellis_off);
+        enc.set_input_buffer(2, Some(svh_buf), svh_off);
+        if ksplit == 1 {
+            enc.set_output_buffer(3, Some(y_buf), y_off);
+        } else {
+            let (pbuf, poff) = partials_buf.unwrap();
+            enc.set_output_buffer(3, Some(pbuf), poff);
+        }
+        enc.set_bytes(4, &sp);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: out_dim / 128,
+                height: ksplit,
+                depth: m,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+        ksplit
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_stq_spec1_finish_only(
+        &self,
+        enc: &ComputeCommandEncoder,
+        partials_buf: &Buffer,
+        partials_off: usize,
+        svh_buf: &Buffer,
+        svh_off: usize,
+        y_buf: &Buffer,
+        y_off: usize,
+        out_dim: usize,
+        ksplit: usize,
+        m: usize,
+    ) {
+        if ksplit <= 1 {
+            return;
+        }
+        let fp = KSplitFinishParams {
+            out_dim: out_dim as u32,
+            ksplit: ksplit as u32,
+            m: m as u32,
+        };
+        enc.set_compute_pipeline_state(&self.pipe_stq_finish);
+        enc.set_input_buffer(0, Some(partials_buf), partials_off);
+        enc.set_input_buffer(1, Some(svh_buf), svh_off);
+        enc.set_output_buffer(2, Some(y_buf), y_off);
+        enc.set_bytes(3, &fp);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: out_dim / 128,
+                height: m,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
     /// Encodes `STQ spec1-w15` pre-rotation (`sc = H128(x * suh)`) + zero-barrier K-split streaming matmul.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_stq_spec1(
@@ -1282,6 +1413,231 @@ impl MetalGpuContext {
             enc.dispatch_thread_groups(
                 MTLSize {
                     width: out_dim / 128,
+                    height: ak,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 128,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+        }
+    }
+
+    /// Fully interleaved concurrent `sh_expert` + `moe8_experts` waves (Waves 3..7):
+    /// runs `sh_gate/up_finish + moe8_gu_prerot`, `sh_swiglu + moe8_gu_matmul`,
+    /// `sh_down_prerot + moe8_gu_finish`, `sh_down_matmul + moe8_down_matmul`,
+    /// and `sh_down_finish + moe8_down_finish` in parallel on Apple Silicon's concurrent queue!
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_moe8_interleaved_with_shared(
+        &self,
+        enc: &ComputeCommandEncoder,
+        x_in_buf: &Buffer,
+        trunk_stq_buf: &Buffer,
+        sh_gate_svh: usize,
+        sh_up_svh: usize,
+        sh_down_trellis: usize,
+        sh_down_suh: usize,
+        sh_down_svh: usize,
+        sh_down_n: usize,
+        ks_shg: usize,
+        ks_shu: usize,
+        sc_buf: &Buffer,
+        partials_buf: &Buffer,
+        partials2_buf: &Buffer,
+        sh_gate_buf: &Buffer,
+        sh_up_buf: &Buffer,
+        sh_mid_buf: &Buffer,
+        sh_out_buf: &Buffer,
+        exp_raw_buf: &Buffer,
+        table_buf: &Buffer,
+        top_ids_buf: &Buffer,
+        exp_sc_buf: &Buffer,
+        exp_partials_buf: &Buffer,
+        exp_out_buf: &Buffer,
+        hidden: usize,
+        inter: usize,
+        ksplit_gu: usize,
+        ksplit_down: usize,
+        active_k: usize,
+    ) {
+        let ak = active_k.clamp(1, 8);
+        let mp_gu = MoeProjParams {
+            in_dim: hidden as u32,
+            out_dim: inter as u32,
+            proj_kind: ak as u32,
+            ksplit: ksplit_gu as u32,
+        };
+        let mp_down = MoeProjParams {
+            in_dim: inter as u32,
+            out_dim: hidden as u32,
+            proj_kind: 2,
+            ksplit: ksplit_down as u32,
+        };
+
+        // Wave 3: sh_gate_finish + sh_up_finish + moe8_gu_prerot
+        self.encode_stq_spec1_finish_only(
+            enc,
+            partials_buf,
+            0,
+            trunk_stq_buf,
+            sh_gate_svh,
+            sh_gate_buf,
+            0,
+            inter,
+            ks_shg,
+            1,
+        );
+        self.encode_stq_spec1_finish_only(
+            enc,
+            partials2_buf,
+            0,
+            trunk_stq_buf,
+            sh_up_svh,
+            sh_up_buf,
+            0,
+            inter,
+            ks_shu,
+            1,
+        );
+        enc.set_compute_pipeline_state(&self.pipe_moe8_gu_prerot);
+        enc.set_input_buffer(0, Some(x_in_buf), 0);
+        enc.set_input_buffer(1, Some(exp_raw_buf), 0);
+        enc.set_input_buffer(2, Some(table_buf), 0);
+        enc.set_input_buffer(3, Some(top_ids_buf), 0);
+        enc.set_output_buffer(4, Some(exp_sc_buf), 0);
+        enc.set_bytes(5, &mp_gu);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: hidden / 128,
+                height: ak,
+                depth: 2,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+
+        // Wave 4: sh_swiglu + moe8_gu_matmul
+        self.encode_swiglu(enc, sh_gate_buf, 0, sh_up_buf, 0, sh_mid_buf, 0, inter);
+        enc.set_compute_pipeline_state(&self.pipe_moe8_gu_matmul);
+        enc.set_input_buffer(0, Some(exp_sc_buf), 0);
+        enc.set_input_buffer(1, Some(exp_raw_buf), 0);
+        enc.set_input_buffer(2, Some(table_buf), 0);
+        enc.set_input_buffer(3, Some(top_ids_buf), 0);
+        enc.set_output_buffer(4, Some(exp_partials_buf), 0);
+        enc.set_bytes(5, &mp_gu);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: inter / 128,
+                height: ksplit_gu,
+                depth: ak * 2,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+
+        // Wave 5: sh_down_prerot + moe8_gu_finish
+        self.encode_stq_spec1_prerot_only(
+            enc,
+            sh_mid_buf,
+            0,
+            trunk_stq_buf,
+            sh_down_suh,
+            sc_buf,
+            inter,
+            1,
+        );
+        enc.set_compute_pipeline_state(&self.pipe_moe8_gu_finish);
+        enc.set_input_buffer(0, Some(exp_partials_buf), 0);
+        enc.set_input_buffer(1, Some(exp_raw_buf), 0);
+        enc.set_input_buffer(2, Some(table_buf), 0);
+        enc.set_input_buffer(3, Some(top_ids_buf), 0);
+        enc.set_output_buffer(4, Some(exp_sc_buf), 0);
+        enc.set_bytes(5, &mp_gu);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: inter / 128,
+                height: ak,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+
+        // Wave 6: sh_down_matmul + moe8_down_matmul
+        let ks_shd = self.encode_stq_spec1_matmul_only(
+            enc,
+            sc_buf,
+            trunk_stq_buf,
+            sh_down_trellis,
+            trunk_stq_buf,
+            sh_down_svh,
+            sh_out_buf,
+            0,
+            Some((partials_buf, 0)),
+            inter,
+            hidden,
+            sh_down_n,
+            1,
+        );
+        enc.set_compute_pipeline_state(&self.pipe_moe8_matmul);
+        enc.set_input_buffer(0, Some(exp_sc_buf), 0);
+        enc.set_input_buffer(1, Some(exp_raw_buf), 0);
+        enc.set_input_buffer(2, Some(table_buf), 0);
+        enc.set_input_buffer(3, Some(top_ids_buf), 0);
+        if ksplit_down == 1 {
+            enc.set_output_buffer(4, Some(exp_out_buf), 0);
+        } else {
+            enc.set_output_buffer(4, Some(exp_partials_buf), 0);
+        }
+        enc.set_bytes(5, &mp_down);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: hidden / 128,
+                height: ksplit_down,
+                depth: ak,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+
+        // Wave 7: sh_down_finish + moe8_down_finish
+        self.encode_stq_spec1_finish_only(
+            enc,
+            partials_buf,
+            0,
+            trunk_stq_buf,
+            sh_down_svh,
+            sh_out_buf,
+            0,
+            hidden,
+            ks_shd,
+            1,
+        );
+        if ksplit_down > 1 {
+            enc.set_compute_pipeline_state(&self.pipe_moe8_finish);
+            enc.set_input_buffer(0, Some(exp_partials_buf), 0);
+            enc.set_input_buffer(1, Some(exp_raw_buf), 0);
+            enc.set_input_buffer(2, Some(table_buf), 0);
+            enc.set_input_buffer(3, Some(top_ids_buf), 0);
+            enc.set_output_buffer(4, Some(exp_out_buf), 0);
+            enc.set_bytes(5, &mp_down);
+            enc.dispatch_thread_groups(
+                MTLSize {
+                    width: hidden / 128,
                     height: ak,
                     depth: 1,
                 },

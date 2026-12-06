@@ -467,6 +467,8 @@ pub struct GpuScratch {
     pub hc_inj: Buffer,    // [4]
     pub x_in: Buffer,      // [4096] (holds 2048 or 4096)
     pub sc: Buffer,        // [4096]
+    pub sc2: Buffer,       // [4096] (concurrent wave scratch!)
+    pub sc3: Buffer,       // [4096] (concurrent wave scratch!)
     pub qkv: Buffer,       // [8192]
     pub z: Buffer,         // [4096]
     pub a: Buffer,         // [32]
@@ -489,6 +491,8 @@ pub struct GpuScratch {
     pub exp_mid: Buffer,   // [8 * 512]
     pub exp_out: Buffer,   // [8 * 2048]
     pub partials: Buffer,  // [16 * 8192]
+    pub partials2: Buffer, // [16 * 4096] (concurrent wave partials!)
+    pub partials3: Buffer, // [16 * 512]  (concurrent wave partials!)
     pub exp_partials: Buffer, // [8 * 16 * 2048]
     pub logits: Buffer,    // [248320]
     pub loop_anchor: Buffer, // [8192]
@@ -506,6 +510,8 @@ impl GpuScratch {
             hc_inj: gpu.alloc_shared(HC_COUNT * 4)?,
             x_in: gpu.alloc_shared(4096 * 4)?,
             sc: gpu.alloc_shared(4096 * 4)?,
+            sc2: gpu.alloc_shared(4096 * 4)?,
+            sc3: gpu.alloc_shared(4096 * 4)?,
             qkv: gpu.alloc_shared(GDN_CONV_DIM * 4)?,
             z: gpu.alloc_shared(4096 * 4)?,
             a: gpu.alloc_shared(GDN_V_HEADS * 4)?,
@@ -528,6 +534,8 @@ impl GpuScratch {
             exp_mid: gpu.alloc_shared(TOP_K * EXPERT_INTER * 4)?,
             exp_out: gpu.alloc_shared(TOP_K * HIDDEN * 4)?,
             partials: gpu.alloc_shared(16 * GDN_CONV_DIM * 4)?,
+            partials2: gpu.alloc_shared(16 * 4096 * 4)?,
+            partials3: gpu.alloc_shared(16 * 512 * 4)?,
             exp_partials: gpu.alloc_shared(TOP_K * 16 * HIDDEN * 4)?,
             logits: gpu.alloc_shared(VOCAB_SIZE * 4)?,
             loop_anchor: gpu.alloc_shared(HC_DIM * 4)?,
