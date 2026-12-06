@@ -6,6 +6,18 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 35: Atomic Disk-Backed System Prefix Cache (`~/.cache/openphoton/sys_prefix_cache.bin`)
+- **Summary:**
+  - Implemented pure-Rust crash-safe disk persistence for `Qwen4PhotonEngine`'s pinned `sys_prefix_caches` in `crates/openphoton-metal/src/qwen4.rs`:
+    - Automatically saves pinned system-prompt KV + GDN + PLE snapshots to `~/.cache/openphoton/sys_prefix_cache.bin` (configurable via `OPENPHOTON_PREFIX_CACHE`, or `off` to disable) via buffered LE binary I/O + atomic `.bin.tmp` rename whenever a system prefix is checkpointed (including on client disconnect after system prefill completes).
+    - Automatically loads matching pinned system prefixes on `Qwen4PhotonEngine::load()`, validated against a compatibility signature (`model_dir|loop_dir|top_k`) so stale caches from different model configs are safely ignored.
+    - Trimmed in-memory rolling `prefix_caches` cap from `4 → 2` to keep 32 GB unified RAM pressure low.
+  - Added unit test `disk_prefix_cache_roundtrip` covering serialization, `gpu_dirty_from = 0` reset on reload, and signature mismatch rejection.
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **29 tests passed**, 0 warnings; `cargo build --release -p openphoton-cli` succeeded.
+- **Next Planned Tasks:**
+  - Relaunch `:8090` with disk-backed prefix cache active so `prime-agent` Turn 1 skips the 12.8k-token system prompt prefill across server restarts.
+
 ### [2026-12-05] Task 34: Zero-Flush GPU Full-Attention Decode, Configurable `OPENPHOTON_TOP_K` Switch-MoE & 5×–6× Real `prime-agent` Speedup with Autonomous DeepSWE-mini Verification
 - **Summary:**
   - Eliminated all 10 per-token CPU-GPU pipeline stalls in `step_token_gpu` (`crates/openphoton-metal/src/{kernels.metal,metal_gpu.rs,qwen4.rs}`) via a new `full_attn_qkv_rope_append` Metal kernel (`Grid (18, 1, 1), TG (256, 1, 1)`) + `FullAttnCache::can_fast_gpu_append` + deferred end-of-token 2 KB KV readback. On non-compressing decode steps, all 40 layers + `final_hc` + `lm_head` now execute in ONE continuous GPU CommandBuffer (after Layer 1 PLE).

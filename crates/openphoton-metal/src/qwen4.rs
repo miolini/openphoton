@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -558,6 +558,10 @@ pub struct Qwen4PhotonEngine {
     prefix_cache_tokens_saved: AtomicU64,
     /// Active Switch-MoE top-k experts per token (`1..=8`, default `8` or `OPENPHOTON_TOP_K`).
     active_top_k: AtomicUsize,
+    /// Optional disk path for persisting pinned `sys_prefix_caches` across server restarts.
+    prefix_cache_path: Option<PathBuf>,
+    /// Compatibility signature (`model_dir|loop_dir|top_k`) validated when loading disk prefix cache.
+    prefix_cache_sig: String,
 }
 
 struct RuntimeState {
@@ -725,6 +729,32 @@ impl Qwen4PhotonEngine {
             .and_then(|v| v.parse::<usize>().ok())
             .map(|k| k.clamp(1, TOP_K))
             .unwrap_or(TOP_K);
+        let prefix_cache_path = resolve_prefix_cache_path();
+        let loop_sig = loop_dir
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "none".to_string());
+        let prefix_cache_sig = format!("{}|loop={loop_sig}|top_k={active_top_k}", dir.display());
+        let sys_prefix_caches = match &prefix_cache_path {
+            Some(p) if p.exists() => match load_sys_prefix_cache_disk(p, &prefix_cache_sig) {
+                Ok(entries) => {
+                    if !entries.is_empty() {
+                        let toks: Vec<usize> = entries.iter().map(|e| e.prompt_ids.len()).collect();
+                        eprintln!(
+                            "[PREFIX-CACHE] Loaded {} pinned system prefix(es) from {} (tokens={:?})",
+                            entries.len(),
+                            p.display(),
+                            toks
+                        );
+                    }
+                    entries
+                }
+                Err(e) => {
+                    eprintln!("[PREFIX-CACHE] Ignoring disk cache {} ({e})", p.display());
+                    Vec::new()
+                }
+            },
+            _ => Vec::new(),
+        };
 
         Ok(Self {
             model_dir: dir,
@@ -748,12 +778,14 @@ impl Qwen4PhotonEngine {
                 prefill,
                 gdn_states,
                 gpu_kv_states,
-                sys_prefix_caches: Vec::new(),
+                sys_prefix_caches,
                 prefix_caches: Vec::new(),
             }),
             prefix_cache_hits: AtomicU64::new(0),
             prefix_cache_tokens_saved: AtomicU64::new(0),
             active_top_k: AtomicUsize::new(active_top_k),
+            prefix_cache_path,
+            prefix_cache_sig,
         })
     }
 
@@ -767,6 +799,24 @@ impl Qwen4PhotonEngine {
     pub fn set_active_top_k(&self, k: usize) {
         self.active_top_k
             .store(k.clamp(1, TOP_K), Ordering::Relaxed);
+    }
+
+    fn persist_sys_prefix_cache(&self, entries: &[PrefixCacheEntry]) {
+        if let Some(ref p) = self.prefix_cache_path {
+            let t0 = Instant::now();
+            match save_sys_prefix_cache_disk(p, &self.prefix_cache_sig, entries) {
+                Ok(bytes) => {
+                    eprintln!(
+                        "[PREFIX-CACHE] Saved {} pinned system prefix(es) to {} ({:.1} MB in {:.0}ms)",
+                        entries.len(),
+                        p.display(),
+                        bytes as f64 / (1024.0 * 1024.0),
+                        t0.elapsed().as_secs_f64() * 1000.0,
+                    );
+                }
+                Err(e) => eprintln!("[PREFIX-CACHE] Save failed ({}): {e}", p.display()),
+            }
+        }
     }
 
     pub fn format_chat_prompt(messages: &[(String, String)]) -> String {
@@ -1361,7 +1411,7 @@ impl Qwen4PhotonEngine {
                 });
             }
             if !on_progress(pos, prompt_ids.len()) {
-                // Even if client disconnected mid-prefill, pin any system checkpoint we already completed!
+                // Even if client disconnected mid-prefill, pin & persist any system checkpoint we already completed!
                 if let Some(cp_entry) = sys_checkpoint_entry.take() {
                     rt.sys_prefix_caches
                         .retain(|c| !(c.mode == mode && c.prompt_ids == cp_entry.prompt_ids));
@@ -1369,6 +1419,7 @@ impl Qwen4PhotonEngine {
                     if rt.sys_prefix_caches.len() > 2 {
                         rt.sys_prefix_caches.remove(0);
                     }
+                    self.persist_sys_prefix_cache(&rt.sys_prefix_caches);
                 }
                 return Err("client disconnected during prefill".to_string());
             }
@@ -1400,13 +1451,14 @@ impl Qwen4PhotonEngine {
             while rt.sys_prefix_caches.len() > 2 {
                 rt.sys_prefix_caches.remove(0);
             }
+            self.persist_sys_prefix_cache(&rt.sys_prefix_caches);
         }
         if let Some(entry) = full_entry {
             rt.prefix_caches
                 .retain(|c| !(c.mode == mode && c.prompt_ids == entry.prompt_ids));
             rt.prefix_caches.push(entry);
         }
-        while rt.prefix_caches.len() > 4 {
+        while rt.prefix_caches.len() > 2 {
             rt.prefix_caches.remove(0);
         }
 
@@ -4101,9 +4153,328 @@ fn read_mlx_8bit_row_fast(shard: &GpuShard, off: Mlx8Off, row: usize, cols: usiz
     mlx_affine_8bit_row(&w, &s, &b, 0, cols)
 }
 
+const PREFIX_CACHE_MAGIC: &[u8; 8] = b"OPHTPFX1";
+
+fn resolve_prefix_cache_path() -> Option<PathBuf> {
+    if let Ok(v) = std::env::var("OPENPHOTON_PREFIX_CACHE") {
+        let t = v.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        return Some(PathBuf::from(t));
+    }
+    let home = std::env::var("HOME").ok()?;
+    Some(
+        PathBuf::from(home)
+            .join(".cache")
+            .join("openphoton")
+            .join("sys_prefix_cache.bin"),
+    )
+}
+
+fn write_u32(w: &mut impl Write, v: u32) -> Result<(), String> {
+    w.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())
+}
+
+fn write_u64(w: &mut impl Write, v: u64) -> Result<(), String> {
+    w.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())
+}
+
+fn write_f32_slice(w: &mut impl Write, v: &[f32]) -> Result<(), String> {
+    write_u64(w, v.len() as u64)?;
+    let mut chunk = [0u8; 4096];
+    let mut off = 0usize;
+    for &x in v {
+        chunk[off..off + 4].copy_from_slice(&x.to_le_bytes());
+        off += 4;
+        if off == chunk.len() {
+            w.write_all(&chunk).map_err(|e| e.to_string())?;
+            off = 0;
+        }
+    }
+    if off > 0 {
+        w.write_all(&chunk[..off]).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn read_u32(r: &mut impl Read) -> Result<u32, String> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b).map_err(|e| e.to_string())?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn read_u64(r: &mut impl Read) -> Result<u64, String> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b).map_err(|e| e.to_string())?;
+    Ok(u64::from_le_bytes(b))
+}
+
+fn read_f32_vec_io(r: &mut impl Read) -> Result<Vec<f32>, String> {
+    let len = read_u64(r)? as usize;
+    let mut raw = vec![0u8; len * 4];
+    r.read_exact(&mut raw).map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(len);
+    for ch in raw.as_chunks::<4>().0 {
+        out.push(f32::from_le_bytes(*ch));
+    }
+    Ok(out)
+}
+
+fn write_mode(w: &mut impl Write, mode: ExecutionMode) -> Result<(), String> {
+    match mode {
+        ExecutionMode::Baseline => {
+            w.write_all(&[0u8]).map_err(|e| e.to_string())?;
+            write_u64(w, 0)?;
+            write_u64(w, 0)?;
+            write_u64(w, 0)?;
+        }
+        ExecutionMode::PhotonRecGen {
+            chunk_size,
+            local_window,
+            global_interval,
+        } => {
+            w.write_all(&[1u8]).map_err(|e| e.to_string())?;
+            write_u64(w, chunk_size as u64)?;
+            write_u64(w, local_window as u64)?;
+            write_u64(w, global_interval as u64)?;
+        }
+        ExecutionMode::PhotonHierGen {
+            chunk_size,
+            local_window,
+            global_interval,
+        } => {
+            w.write_all(&[2u8]).map_err(|e| e.to_string())?;
+            write_u64(w, chunk_size as u64)?;
+            write_u64(w, local_window as u64)?;
+            write_u64(w, global_interval as u64)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_mode(r: &mut impl Read) -> Result<ExecutionMode, String> {
+    let mut tag = [0u8; 1];
+    r.read_exact(&mut tag).map_err(|e| e.to_string())?;
+    let a = read_u64(r)? as usize;
+    let b = read_u64(r)? as usize;
+    let c = read_u64(r)? as usize;
+    match tag[0] {
+        0 => Ok(ExecutionMode::Baseline),
+        1 => Ok(ExecutionMode::PhotonRecGen {
+            chunk_size: a,
+            local_window: b,
+            global_interval: c,
+        }),
+        2 => Ok(ExecutionMode::PhotonHierGen {
+            chunk_size: a,
+            local_window: b,
+            global_interval: c,
+        }),
+        t => Err(format!("invalid mode tag {t}")),
+    }
+}
+
+fn save_sys_prefix_cache_disk(
+    path: &Path,
+    sig: &str,
+    entries: &[PrefixCacheEntry],
+) -> Result<u64, String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("bin.tmp");
+    {
+        let f = File::create(&tmp).map_err(|e| e.to_string())?;
+        let mut w = BufWriter::with_capacity(1 << 20, f);
+        w.write_all(PREFIX_CACHE_MAGIC).map_err(|e| e.to_string())?;
+        let sig_b = sig.as_bytes();
+        write_u32(&mut w, sig_b.len() as u32)?;
+        w.write_all(sig_b).map_err(|e| e.to_string())?;
+        write_u32(&mut w, entries.len() as u32)?;
+        for e in entries {
+            write_u32(&mut w, e.prompt_ids.len() as u32)?;
+            for &id in &e.prompt_ids {
+                write_u32(&mut w, id)?;
+            }
+            write_mode(&mut w, e.mode)?;
+            write_u32(&mut w, e.ple_state.prev[0])?;
+            write_u32(&mut w, e.ple_state.prev[1])?;
+            write_u64(&mut w, e.ple_state.seg_pos as u64)?;
+            write_u32(&mut w, e.ple_state.conv_buf.len() as u32)?;
+            for row in &e.ple_state.conv_buf {
+                write_f32_slice(&mut w, row)?;
+            }
+            write_u32(&mut w, e.gdn_snapshots.len() as u32)?;
+            for (&(pass, l), (conv, s)) in &e.gdn_snapshots {
+                write_u64(&mut w, pass as u64)?;
+                write_u64(&mut w, l as u64)?;
+                write_f32_slice(&mut w, conv)?;
+                write_f32_slice(&mut w, s)?;
+            }
+            write_u32(&mut w, e.attn_caches.len() as u32)?;
+            for (&(pass, l), ac) in &e.attn_caches {
+                write_u64(&mut w, pass as u64)?;
+                write_u64(&mut w, l as u64)?;
+                write_f32_slice(&mut w, &ac.sink_k)?;
+                write_f32_slice(&mut w, &ac.sink_v)?;
+                write_f32_slice(&mut w, &ac.coarse_k)?;
+                write_f32_slice(&mut w, &ac.coarse_v)?;
+                write_f32_slice(&mut w, &ac.local_k)?;
+                write_f32_slice(&mut w, &ac.local_v)?;
+                write_u64(&mut w, ac.peak_elements as u64)?;
+                write_u64(&mut w, ac.cumulative_reads as u64)?;
+                write_u64(&mut w, ac.steps as u64)?;
+            }
+            write_f32_slice(&mut w, &e.first_logits)?;
+        }
+        w.flush().map_err(|e| e.to_string())?;
+    }
+    let bytes = std::fs::metadata(&tmp).map_err(|e| e.to_string())?.len();
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+fn load_sys_prefix_cache_disk(
+    path: &Path,
+    expected_sig: &str,
+) -> Result<Vec<PrefixCacheEntry>, String> {
+    let f = File::open(path).map_err(|e| e.to_string())?;
+    let mut r = BufReader::with_capacity(1 << 20, f);
+    let mut magic = [0u8; 8];
+    r.read_exact(&mut magic).map_err(|e| e.to_string())?;
+    if &magic != PREFIX_CACHE_MAGIC {
+        return Err("bad prefix cache magic".to_string());
+    }
+    let sig_len = read_u32(&mut r)? as usize;
+    let mut sig_b = vec![0u8; sig_len];
+    r.read_exact(&mut sig_b).map_err(|e| e.to_string())?;
+    let sig = String::from_utf8(sig_b).map_err(|e| e.to_string())?;
+    if sig != expected_sig {
+        return Err(format!(
+            "signature mismatch: file={sig} vs current={expected_sig}"
+        ));
+    }
+    let n_entries = read_u32(&mut r)? as usize;
+    let mut entries = Vec::with_capacity(n_entries);
+    for _ in 0..n_entries {
+        let n_ids = read_u32(&mut r)? as usize;
+        let mut prompt_ids = Vec::with_capacity(n_ids);
+        for _ in 0..n_ids {
+            prompt_ids.push(read_u32(&mut r)?);
+        }
+        let mode = read_mode(&mut r)?;
+        let prev = [read_u32(&mut r)?, read_u32(&mut r)?];
+        let seg_pos = read_u64(&mut r)? as usize;
+        let n_cb = read_u32(&mut r)? as usize;
+        let mut conv_buf = Vec::with_capacity(n_cb);
+        for _ in 0..n_cb {
+            conv_buf.push(read_f32_vec_io(&mut r)?);
+        }
+        let ple_state = PleState {
+            prev,
+            seg_pos,
+            conv_buf,
+        };
+        let n_gdn = read_u32(&mut r)? as usize;
+        let mut gdn_snapshots = HashMap::with_capacity(n_gdn);
+        for _ in 0..n_gdn {
+            let pass = read_u64(&mut r)? as usize;
+            let l = read_u64(&mut r)? as usize;
+            let conv = read_f32_vec_io(&mut r)?;
+            let s = read_f32_vec_io(&mut r)?;
+            gdn_snapshots.insert((pass, l), (conv, s));
+        }
+        let n_attn = read_u32(&mut r)? as usize;
+        let mut attn_caches = HashMap::with_capacity(n_attn);
+        for _ in 0..n_attn {
+            let pass = read_u64(&mut r)? as usize;
+            let l = read_u64(&mut r)? as usize;
+            let sink_k = read_f32_vec_io(&mut r)?;
+            let sink_v = read_f32_vec_io(&mut r)?;
+            let coarse_k = read_f32_vec_io(&mut r)?;
+            let coarse_v = read_f32_vec_io(&mut r)?;
+            let local_k = read_f32_vec_io(&mut r)?;
+            let local_v = read_f32_vec_io(&mut r)?;
+            let peak_elements = read_u64(&mut r)? as usize;
+            let cumulative_reads = read_u64(&mut r)? as usize;
+            let steps = read_u64(&mut r)? as usize;
+            attn_caches.insert(
+                (pass, l),
+                FullAttnCache {
+                    sink_k,
+                    sink_v,
+                    coarse_k,
+                    coarse_v,
+                    local_k,
+                    local_v,
+                    gpu_dirty_from: 0,
+                    peak_elements,
+                    cumulative_reads,
+                    steps,
+                },
+            );
+        }
+        let first_logits = read_f32_vec_io(&mut r)?;
+        entries.push(PrefixCacheEntry {
+            prompt_ids,
+            mode,
+            ple_state,
+            gdn_snapshots,
+            attn_caches,
+            first_logits,
+        });
+    }
+    Ok(entries)
+}
+
 #[cfg(test)]
 mod diag_tests {
     use super::*;
+
+    #[test]
+    fn disk_prefix_cache_roundtrip() {
+        let tmp = std::env::temp_dir().join("openphoton_test_prefix_cache.bin");
+        let _ = std::fs::remove_file(&tmp);
+        let mut gdn = HashMap::new();
+        gdn.insert((0usize, 1usize), (vec![1.5, -2.25], vec![0.5, 3.0, -4.0]));
+        let mut attn = HashMap::new();
+        let mut ac = FullAttnCache::new();
+        ac.sink_k = vec![0.1; 512];
+        ac.sink_v = vec![0.2; 512];
+        ac.local_k = vec![0.3; 512];
+        ac.local_v = vec![0.4; 512];
+        ac.steps = 2;
+        attn.insert((0usize, 3usize), ac);
+
+        let entry = PrefixCacheEntry {
+            prompt_ids: vec![10, 20, 30, 40],
+            mode: ExecutionMode::PhotonRecGen {
+                chunk_size: 4,
+                local_window: 512,
+                global_interval: 1,
+            },
+            ple_state: PleState {
+                prev: [10, 20],
+                seg_pos: 4,
+                conv_buf: vec![vec![1.0, 2.0]],
+            },
+            gdn_snapshots: gdn,
+            attn_caches: attn,
+            first_logits: vec![0.25, -0.75],
+        };
+
+        let bytes = save_sys_prefix_cache_disk(&tmp, "sig-v1", &[entry]).expect("save");
+        assert!(bytes > 64);
+        let loaded = load_sys_prefix_cache_disk(&tmp, "sig-v1").expect("load");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].prompt_ids, vec![10, 20, 30, 40]);
+        assert_eq!(loaded[0].ple_state.prev, [10, 20]);
+        assert_eq!(loaded[0].attn_caches[&(0, 3)].gpu_dirty_from, 0);
+        assert_eq!(loaded[0].attn_caches[&(0, 3)].steps, 2);
+        assert!(load_sys_prefix_cache_disk(&tmp, "wrong-sig").is_err());
+        let _ = std::fs::remove_file(&tmp);
+    }
 
     #[test]
     #[ignore]
