@@ -60,28 +60,32 @@ pub fn sample_next_token(
     params: &SamplingParams,
     rng: &mut Rng,
 ) -> u32 {
-    if params.temperature <= 1e-5 && (params.repetition_penalty - 1.0).abs() < 1e-5 {
-        let mut best_i = 0u32;
-        let mut best_v = f32::NEG_INFINITY;
-        for (i, &v) in logits.iter().enumerate() {
-            if v > best_v {
-                best_v = v;
-                best_i = i as u32;
-            }
-        }
-        return best_i;
-    }
-
-    let mut adjusted = logits.to_vec();
-    if (params.repetition_penalty - 1.0).abs() > 1e-5 {
+    let has_rep = (params.repetition_penalty - 1.0).abs() > 1e-5 && !recent_tokens.is_empty();
+    // Build a tiny stack-allocated list of penalized tokens (<= 64 entries) — ZERO 1 MB `logits.to_vec()` copy!
+    let mut pen_ids = [0u32; 64];
+    let mut pen_vals = [0.0f32; 64];
+    let mut pen_len = 0usize;
+    if has_rep {
         let window_start = recent_tokens.len().saturating_sub(64);
         for &tok in &recent_tokens[window_start..] {
             let idx = tok as usize;
-            if idx < adjusted.len() {
-                if adjusted[idx] > 0.0 {
-                    adjusted[idx] /= params.repetition_penalty;
+            if idx < logits.len() {
+                if let Some(pos) = pen_ids[..pen_len].iter().position(|&id| id == tok) {
+                    let v = pen_vals[pos];
+                    pen_vals[pos] = if v > 0.0 {
+                        v / params.repetition_penalty
+                    } else {
+                        v * params.repetition_penalty
+                    };
                 } else {
-                    adjusted[idx] *= params.repetition_penalty;
+                    let v = logits[idx];
+                    pen_ids[pen_len] = tok;
+                    pen_vals[pen_len] = if v > 0.0 {
+                        v / params.repetition_penalty
+                    } else {
+                        v * params.repetition_penalty
+                    };
+                    pen_len += 1;
                 }
             }
         }
@@ -90,10 +94,25 @@ pub fn sample_next_token(
     if params.temperature <= 1e-5 {
         let mut best_i = 0u32;
         let mut best_v = f32::NEG_INFINITY;
-        for (i, &v) in adjusted.iter().enumerate() {
-            if v > best_v {
-                best_v = v;
-                best_i = i as u32;
+        if pen_len == 0 {
+            for (i, &v) in logits.iter().enumerate() {
+                if v > best_v {
+                    best_v = v;
+                    best_i = i as u32;
+                }
+            }
+        } else {
+            for (i, &v) in logits.iter().enumerate() {
+                if v > best_v && !pen_ids[..pen_len].contains(&(i as u32)) {
+                    best_v = v;
+                    best_i = i as u32;
+                }
+            }
+            for p in 0..pen_len {
+                if pen_vals[p] > best_v || (pen_vals[p] == best_v && pen_ids[p] < best_i) {
+                    best_v = pen_vals[p];
+                    best_i = pen_ids[p];
+                }
             }
         }
         return best_i;
@@ -101,18 +120,17 @@ pub fn sample_next_token(
 
     let inv_t = 1.0 / params.temperature;
     let k = if params.top_k > 0 {
-        params.top_k.min(adjusted.len())
+        params.top_k.min(logits.len())
     } else {
-        128.min(adjusted.len())
+        128.min(logits.len())
     };
-    // Single-pass zero-allocation top-K scan (10x faster than allocating 248k pairs + select_nth!)
+    // Single-pass zero-copy top-K scan on raw logits (ZERO 1 MB copy, ZERO 248k inv_t multiplies!)
     let mut pairs: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
     let mut min_v = f32::NEG_INFINITY;
     let mut min_pos = 0usize;
-    for (i, &raw) in adjusted.iter().enumerate() {
-        let v = raw * inv_t;
+    let mut push_cand = |id: u32, raw: f32| {
         if pairs.len() < k {
-            pairs.push((i as u32, v));
+            pairs.push((id, raw));
             if pairs.len() == k {
                 min_v = pairs[0].1;
                 min_pos = 0;
@@ -123,8 +141,8 @@ pub fn sample_next_token(
                     }
                 }
             }
-        } else if v > min_v {
-            pairs[min_pos] = (i as u32, v);
+        } else if raw > min_v {
+            pairs[min_pos] = (id, raw);
             min_v = pairs[0].1;
             min_pos = 0;
             for (j, &(_, pv)) in pairs.iter().enumerate().skip(1) {
@@ -134,6 +152,23 @@ pub fn sample_next_token(
                 }
             }
         }
+    };
+    if pen_len == 0 {
+        for (i, &raw) in logits.iter().enumerate() {
+            push_cand(i as u32, raw);
+        }
+    } else {
+        for (i, &raw) in logits.iter().enumerate() {
+            if !pen_ids[..pen_len].contains(&(i as u32)) {
+                push_cand(i as u32, raw);
+            }
+        }
+        for p in 0..pen_len {
+            push_cand(pen_ids[p], pen_vals[p]);
+        }
+    }
+    for (_, v) in &mut pairs {
+        *v *= inv_t;
     }
     pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
 

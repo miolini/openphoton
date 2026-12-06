@@ -6,6 +6,23 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-06] Task 55: 4th 10-Round Decode & Memory-Bandwidth Loop (Branchless 64-Bit STQ Unpack, Hoisted `4096.0f` Scale, Zero-Copy Sampling `-2 MB/tok`, `O(1)` Streaming Detokenizer, `max_diff = 0.00040`)
+- **Summary (10 rounds of independent analysis, planning, implementation & verification):**
+  - **Round 1 — Single-Load 64-Bit `packed_ushort4` STQ Unpack (`kernels.metal`):** Upgraded `unpack_pair_fast` & `unpack_cw1_fast` to issue a single 64-bit `packed_ushort4` load when `i1 == i0 + 1` (and single 32-bit load when `i0 == i1`), halving global load instructions across all STQ matmuls.
+  - **Round 2 — Hoisted `4096.0f` Scale + `float2` Activation Loads + Hardware `rotate()` (`kernels.metal`):** Added `half_sum_raw` and hoisted the exact power-of-2 `* 4096.0f` factor out of the inner `tk` loops of `stq_spec1_matmul`, `moe8_pair1_matmul`, and `moe8_gate_up_matmul` (eliminating 16 FP16 multiplies per `tk` per thread), switched `s0`/`s1` to 64-bit `float2` loads, and replaced manual shift/OR bit rotation with hardware `rotate()`.
+  - **Round 3 — Branchless Lockstep STQ 64-Bit Unpack (`kernels.metal`):** Replaced the 3-way `if/else if/else` in `unpack_pair_fast` / `unpack_cw1_fast` with a branchless `same_word` select inside the `fast64` (`i0 + 1 < word_count`) path, eliminating SIMD divergence across 98.4% of threads (100% uniform in SG1 & SG2).
+  - **Round 4 — 4-Row Memory-Level-Parallelized `hc_up_mix_f32` (`kernels.metal`):** Prefetched all 4 contiguous rows' `packed_uint2` weights and BF16 scales/biases before `simd_sum` reductions across the 81×/tok (`170 MB/tok`) Hyper-Connection up-mix kernel.
+  - **Round 5 — Hardware `uchar4` Unpack + 4-Row Prefetch in 8-Bit Kernels (`kernels.metal`):** Replaced manual shift+mask byte extraction with `dot(float4(as_type<uchar4>(...)), xv)` and 4-row `uint4` prefetch in `hc_down_and_inj_m1`, `mlx_affine_8bit_m1_2row`, `mlx_8bit_gdn_ab_m1`, and `hc_up_mix_f32`.
+  - **Round 6 — Vectorized `bf16x4_to_f32x4` (`kernels.metal`):** Replaced 4× scalar BF16 unpacks with single vector `as_type<float4>(uint4(bits) << 16u)` across `hc_group_norm_f32`, `hc_down_and_inj_m1`, `bf16_router_and_shgate_m1`, and `bf16_matmul_tn_m1_2row`.
+  - **Round 7 — Parallel 256-Thread Top-K Selection in `router_topk8_softmax` (`kernels.metal`):** Replaced the serial `6 × 256` single-thread loop on `tid == 0` with parallel `simd_max` + `simd_min` across 8 simdgroups (`32×` fewer serial ops, freed `1 KB` `vals[256]` SRAM, bit-for-bit identical tie-breaking).
+  - **Round 8 — Zero-Copy `sample_next_token` (`qwen4_gpu.rs`):** Eliminated the hidden `1 MB` `logits.to_vec()` heap allocation + copy (`-2 MB/tok` DRAM bandwidth) on every non-greedy `prime-agent` token using a 64-entry stack-allocated repetition-penalty table, and hoisted `inv_t` multiplication out of the 248k-vocab scan.
+  - **Round 9 — Zero-Allocation Unified-Memory Embedding Write (`metal_gpu.rs`, `qwen4.rs`):** Added scoped `MetalGpuContext::with_buffer_f32_slice_mut` and `read_mlx_8bit_row_into` to dequantize token embeddings directly into `scratch.stream4` (eliminating 5 heap `Vec` allocations/tok).
+  - **Round 10 — `O(1)` Incremental Sliding-Window Detokenization (`qwen4.rs`):** Replaced `O(N^2)` full-history `tokenizer.decode(&generated, false)` on every generated token with a clean sliding-window anchor (`<= 16` tokens/step), eliminating quadratic CPU & String churn during long `--thinking high` generations.
+- **Verification:**
+  - `diag_qwen4_batched_prefill_parity`: exact top-1 match (`" Paris"`), **`max_diff = 0.00040`**.
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **32 tests passed**, 0 warnings; `cargo build --release -p openphoton-cli` succeeded.
+  - Relaunched OpenPhoton server on `127.0.0.1:8090` and verified live in `prime-agent`.
+
 ### [2026-12-06] Task 54: 3rd 10-Round Decode & Memory-Bandwidth Loop (`-360` Dispatches/Tok, `-50%` Full-Attn KV DRAM Bandwidth, `max_diff = 0.00043`)
 - **Summary (10 rounds of independent analysis, planning, implementation & verification):**
   - **Round 1 — Fused Dual/Triple `hadamard128_scale_in` (`kernels.metal`, `metal_gpu.rs`, `qwen4.rs`):** Added `hadamard128_scale_in_dual` (GDN `qkv+z`, MoE `sh_gate+sh_up`) and `hadamard128_scale_in_triple` (Full Attn `q+k+v`), loading `x_in[idx]` once into a register instead of `2×–3×` (`-90` dispatches/tok).

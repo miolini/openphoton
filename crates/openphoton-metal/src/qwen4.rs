@@ -1655,6 +1655,9 @@ impl Qwen4PhotonEngine {
 
         let mut generated = Vec::with_capacity(max_new_tokens);
         let mut full_text = String::new();
+        // O(1) incremental sliding-window detokenization (eliminates O(N^2) decode on long thinking runs!)
+        let mut dec_anchor = 0usize;
+        let mut dec_emitted = 0usize;
 
         for pos in (prompt_ids.len()..).take(max_new_tokens) {
             if next_tok == self.eos_token_id || Some(next_tok) == self.im_end_id {
@@ -1663,20 +1666,26 @@ impl Qwen4PhotonEngine {
             generated.push(next_tok);
             recent.push(next_tok);
 
-            let decoded = self
+            let chunk = self
                 .tokenizer
-                .decode(&generated, false)
+                .decode(&generated[dec_anchor..], false)
                 .map_err(|e| format!("decode: {e}"))?;
-            let delta = if decoded.len() > full_text.len() && decoded.starts_with(&full_text) {
-                &decoded[full_text.len()..]
-            } else {
-                ""
-            };
-            if !delta.is_empty() && !on_token(delta) {
-                full_text = decoded;
-                break;
+            if chunk.len() > dec_emitted && !chunk.ends_with('\u{FFFD}') {
+                let delta = &chunk[dec_emitted..];
+                full_text.push_str(delta);
+                dec_emitted = chunk.len();
+                if !delta.is_empty() && !on_token(delta) {
+                    break;
+                }
+                if generated.len() - dec_anchor >= 16 {
+                    dec_anchor = generated.len() - 2;
+                    dec_emitted = self
+                        .tokenizer
+                        .decode(&generated[dec_anchor..], false)
+                        .map_err(|e| format!("decode: {e}"))?
+                        .len();
+                }
             }
-            full_text = decoded;
 
             // Check stop sequences
             let mut hit_stop = false;
@@ -1801,13 +1810,13 @@ impl Qwen4PhotonEngine {
         gpu_kv_states: &mut HashMap<(usize, usize), GpuKvState>,
         attn_caches: &mut HashMap<(usize, usize), FullAttnCache>,
     ) -> Result<(), String> {
-        // 1. Single-row token embedding -> tile into GPU-resident 4-stream hyper-connection [8192]
-        let emb = read_mlx_8bit_row_fast(&self.trunk, self.embed_off, token_id, HIDDEN);
-        let mut stream4_init = vec![0.0f32; HC_DIM];
-        for s in 0..HC_COUNT {
-            stream4_init[s * HIDDEN..(s + 1) * HIDDEN].copy_from_slice(&emb);
-        }
-        MetalGpuContext::write_f32(&scratch.stream4, &stream4_init);
+        // 1. Single-row token embedding -> write directly into GPU-resident 4-stream hyper-connection [8192] (ZERO heap alloc!)
+        MetalGpuContext::with_buffer_f32_slice_mut(&scratch.stream4, HC_DIM, |s4_dst| {
+            read_mlx_8bit_row_into(&self.trunk, self.embed_off, token_id, &mut s4_dst[..HIDDEN]);
+            for s in 1..HC_COUNT {
+                s4_dst.copy_within(0..HIDDEN, s * HIDDEN);
+            }
+        });
 
         // Pre-sync any dirty compressed KV tails & ensure +1 slot capacity BEFORE opening
         // the single zero-flush CommandBuffer so 100% of decode tokens run with ZERO mid-token stalls!
@@ -4297,6 +4306,28 @@ fn apply_partial_rope(head: &mut [f32], pos: usize) {
         let x1 = head[i + half];
         head[i] = x0 * c - x1 * sn;
         head[i + half] = x0 * sn + x1 * c;
+    }
+}
+
+/// Zero-allocation direct dequantization of an 8-bit MLX embedding row into `dst`.
+fn read_mlx_8bit_row_into(shard: &GpuShard, off: Mlx8Off, row: usize, dst: &mut [f32]) {
+    let cols = dst.len();
+    let groups_per_row = cols / 64;
+    let bytes = shard.bytes();
+    let w_start = off.weight + row * cols;
+    let s_start = off.scales + row * groups_per_row * 2;
+    let b_start = off.biases + row * groups_per_row * 2;
+    for g in 0..groups_per_row {
+        let sb = u16::from_le_bytes([bytes[s_start + g * 2], bytes[s_start + g * 2 + 1]]);
+        let bb = u16::from_le_bytes([bytes[b_start + g * 2], bytes[b_start + g * 2 + 1]]);
+        let scale = f32::from_bits((sb as u32) << 16);
+        let bias = f32::from_bits((bb as u32) << 16);
+        let base = g * 64;
+        let w_slice = &bytes[w_start + base..w_start + base + 64];
+        let d_slice = &mut dst[base..base + 64];
+        for i in 0..64 {
+            d_slice[i] = (w_slice[i] as f32).mul_add(scale, bias);
+        }
     }
 }
 

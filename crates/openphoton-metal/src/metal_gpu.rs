@@ -543,6 +543,25 @@ impl MetalGpuContext {
         unsafe { std::slice::from_raw_parts(buf.contents() as *const f32, len) }
     }
 
+    /// Scoped zero-copy `&mut [f32]` access into a `StorageModeShared` `Buffer` (eliminates per-token embed allocs!).
+    /// Caller must ensure no GPU command buffer is concurrently accessing `buf`.
+    #[allow(unsafe_code)]
+    pub fn with_buffer_f32_slice_mut<R>(
+        buf: &Buffer,
+        len: usize,
+        f: impl FnOnce(&mut [f32]) -> R,
+    ) -> R {
+        let byte_len = len * std::mem::size_of::<f32>();
+        assert!(
+            byte_len <= buf.length(),
+            "with_buffer_f32_slice_mut overflow"
+        );
+        // SAFETY: Metal `StorageModeShared` allocations are page-aligned (>= 4-byte aligned for `f32`),
+        // length >= `byte_len`, and caller holds exclusive CPU access while GPU is idle on `buf`.
+        let slice = unsafe { std::slice::from_raw_parts_mut(buf.contents() as *mut f32, len) };
+        f(slice)
+    }
+
     /// Reads the first `u32` scalar from a `StorageModeShared` `Buffer` (zero heap allocation!).
     /// Caller must ensure all GPU command buffers writing `buf` have completed.
     #[allow(unsafe_code)]

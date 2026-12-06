@@ -8,9 +8,18 @@ inline float bf16_to_f32(ushort bits) {
     return as_type<float>(uint(bits) << 16);
 }
 
+inline float4 bf16x4_to_f32x4(ushort4 bits) {
+    return as_type<float4>(uint4(bits) << 16u);
+}
+
 inline float half_sum_scaled(uint halves) {
     half2 h = as_type<half2>(halves);
     return float((h.x + h.y) * half(4096.0h));
+}
+
+inline float half_sum_raw(uint halves) {
+    half2 h = as_type<half2>(halves);
+    return float(h.x + h.y);
 }
 
 struct UnpackIdx {
@@ -18,6 +27,8 @@ struct UnpackIdx {
     uint i1_2;
     uint shift;
     uint fresh;
+    uint same_word; // 1 if i0 == i1 else 0 (branchless select!)
+    uint fast64;    // 1 if i0 + 1 < word_count (in-bounds 64-bit packed_ushort4 load for 98.4% of threads!)
 };
 
 inline UnpackIdx make_unpack_idx(uint n, uint tid) {
@@ -32,14 +43,24 @@ inline UnpackIdx make_unpack_idx(uint n, uint tid) {
     uint shift = (index1 + 1u) * 32u - bit2;
     uint i0 = (index0 >= word_count) ? (index0 - word_count) : index0;
     uint i1 = (index1 >= word_count) ? (index1 - word_count) : index1;
-    return UnpackIdx { i0 * 2u, i1 * 2u, shift, e1 - e0 };
+    uint same_word = (i0 == i1) ? 1u : 0u;
+    uint fast64 = (i0 + 1u < word_count) ? 1u : 0u;
+    return UnpackIdx { i0 * 2u, i1 * 2u, shift, e1 - e0, same_word, fast64 };
 }
 
 inline void unpack_pair_fast(device const ushort* words, UnpackIdx u, thread ushort& cw0, thread ushort& cw1) {
-    packed_ushort2 p0 = *(device const packed_ushort2*)(words + u.i0_2);
-    packed_ushort2 p1 = *(device const packed_ushort2*)(words + u.i1_2);
-    uint w0 = uint(p0.x) | (uint(p0.y) << 16);
-    uint w1 = uint(p1.x) | (uint(p1.y) << 16);
+    uint w0, w1;
+    if (u.fast64 != 0u) {
+        packed_ushort4 p = *(device const packed_ushort4*)(words + u.i0_2);
+        w0 = uint(p.x) | (uint(p.y) << 16);
+        uint w1_hi = uint(p.z) | (uint(p.w) << 16);
+        w1 = (u.same_word != 0u) ? w0 : w1_hi;
+    } else {
+        packed_ushort2 p0 = *(device const packed_ushort2*)(words + u.i0_2);
+        packed_ushort2 p1 = *(device const packed_ushort2*)(words + u.i1_2);
+        w0 = uint(p0.x) | (uint(p0.y) << 16);
+        w1 = uint(p1.x) | (uint(p1.y) << 16);
+    }
     ulong merged = (ulong(w0) << 32) | ulong(w1);
     uint funnel = uint(merged >> u.shift);
     cw0 = ushort((funnel >> u.fresh) & 0xFFFFu);
@@ -47,10 +68,18 @@ inline void unpack_pair_fast(device const ushort* words, UnpackIdx u, thread ush
 }
 
 inline ushort unpack_cw1_fast(device const ushort* words, UnpackIdx u) {
-    packed_ushort2 p0 = *(device const packed_ushort2*)(words + u.i0_2);
-    packed_ushort2 p1 = *(device const packed_ushort2*)(words + u.i1_2);
-    uint w0 = uint(p0.x) | (uint(p0.y) << 16);
-    uint w1 = uint(p1.x) | (uint(p1.y) << 16);
+    uint w0, w1;
+    if (u.fast64 != 0u) {
+        packed_ushort4 p = *(device const packed_ushort4*)(words + u.i0_2);
+        w0 = uint(p.x) | (uint(p.y) << 16);
+        uint w1_hi = uint(p.z) | (uint(p.w) << 16);
+        w1 = (u.same_word != 0u) ? w0 : w1_hi;
+    } else {
+        packed_ushort2 p0 = *(device const packed_ushort2*)(words + u.i0_2);
+        packed_ushort2 p1 = *(device const packed_ushort2*)(words + u.i1_2);
+        w0 = uint(p0.x) | (uint(p0.y) << 16);
+        w1 = uint(p1.x) | (uint(p1.y) << 16);
+    }
     ulong merged = (ulong(w0) << 32) | ulong(w1);
     return ushort(uint(merged >> u.shift) & 0xFFFFu);
 }
@@ -224,17 +253,16 @@ kernel void stq_spec1_matmul(
     UnpackIdx uidx = make_unpack_idx(p.n, tid);
 
     for (uint tk = tk0; tk < tk1; ++tk) {
-        float s0 = sc_m[tk * 16u + r0];
-        float s1 = sc_m[tk * 16u + r0 + 1u];
+        float2 sv = *(device const float2*)(sc_m + tk * 16u + r0);
         uint base_tile = (tk * ot + tn_base) * p.n;
         ushort cw0, cw1;
         float w0, w1;
 
         #define SPEC1_TILE(IDX, ACC) \
             unpack_pair_fast(trellis + base_tile + (IDX) * p.n, uidx, cw0, cw1); \
-            w0 = half_sum_scaled((uint(cw0 & 0x7FFFu) * p.mult) & p.mask); \
-            w1 = half_sum_scaled((uint(cw1 & 0x7FFFu) * p.mult) & p.mask); \
-            ACC = fma(s0, w0, fma(s1, w1, ACC));
+            w0 = half_sum_raw((uint(cw0 & 0x7FFFu) * p.mult) & p.mask); \
+            w1 = half_sum_raw((uint(cw1 & 0x7FFFu) * p.mult) & p.mask); \
+            ACC = fma(sv.x, w0, fma(sv.y, w1, ACC));
 
         SPEC1_TILE(0u, acc0)
         SPEC1_TILE(1u, acc1)
@@ -247,12 +275,13 @@ kernel void stq_spec1_matmul(
         #undef SPEC1_TILE
     }
 
-    // Lock-free intra-simdgroup reduction (ZERO 4 KB red[8][128] SRAM, ZERO barriers!):
+    // Lock-free intra-simdgroup reduction (ZERO 4 KB red[8][128] SRAM, ZERO barriers!) + hoisted * 4096.0f!
     // All 8 threads for column `c` differ only in tid bits 0, 2, 3 -> XOR masks 1, 4, 8!
     #define SIMD_RED8(A) \
         A += simd_shuffle_xor(A, 1u); \
         A += simd_shuffle_xor(A, 4u); \
-        A += simd_shuffle_xor(A, 8u);
+        A += simd_shuffle_xor(A, 8u); \
+        A *= 4096.0f;
     SIMD_RED8(acc0) SIMD_RED8(acc1) SIMD_RED8(acc2) SIMD_RED8(acc3)
     SIMD_RED8(acc4) SIMD_RED8(acc5) SIMD_RED8(acc6) SIMD_RED8(acc7)
     #undef SIMD_RED8
@@ -756,22 +785,10 @@ kernel void mlx_affine_8bit_m1_2row(
 
         #define ACC_ROW4(W4, S, B, ACC) { \
             uint4 wq = uint4(W4[q]); \
-            float swx = fma(float(wq.x & 0xFFu), xv0.x, \
-                        fma(float((wq.x >> 8) & 0xFFu), xv0.y, \
-                        fma(float((wq.x >> 16) & 0xFFu), xv0.z, \
-                            float((wq.x >> 24) & 0xFFu) * xv0.w))) \
-                      + fma(float(wq.y & 0xFFu), xv1.x, \
-                        fma(float((wq.y >> 8) & 0xFFu), xv1.y, \
-                        fma(float((wq.y >> 16) & 0xFFu), xv1.z, \
-                            float((wq.y >> 24) & 0xFFu) * xv1.w))) \
-                      + fma(float(wq.z & 0xFFu), xv2.x, \
-                        fma(float((wq.z >> 8) & 0xFFu), xv2.y, \
-                        fma(float((wq.z >> 16) & 0xFFu), xv2.z, \
-                            float((wq.z >> 24) & 0xFFu) * xv2.w))) \
-                      + fma(float(wq.w & 0xFFu), xv3.x, \
-                        fma(float((wq.w >> 8) & 0xFFu), xv3.y, \
-                        fma(float((wq.w >> 16) & 0xFFu), xv3.z, \
-                            float((wq.w >> 24) & 0xFFu) * xv3.w))); \
+            float swx = dot(float4(as_type<uchar4>(wq.x)), xv0) \
+                      + dot(float4(as_type<uchar4>(wq.y)), xv1) \
+                      + dot(float4(as_type<uchar4>(wq.z)), xv2) \
+                      + dot(float4(as_type<uchar4>(wq.w)), xv3); \
             ACC = fma(swx, bf16_to_f32(S[g]), fma(sx, bf16_to_f32(B[g]), ACC)); \
         }
         ACC_ROW4(w4_0, s0, b0, acc0)
@@ -845,22 +862,10 @@ kernel void mlx_8bit_gdn_ab_m1(
 
         #define ACC_GDN_AB(W4, S, B, ACC) { \
             uint4 wq = uint4(W4[q]); \
-            float swx = fma(float(wq.x & 0xFFu), xv0.x, \
-                        fma(float((wq.x >> 8) & 0xFFu), xv0.y, \
-                        fma(float((wq.x >> 16) & 0xFFu), xv0.z, \
-                            float((wq.x >> 24) & 0xFFu) * xv0.w))) \
-                      + fma(float(wq.y & 0xFFu), xv1.x, \
-                        fma(float((wq.y >> 8) & 0xFFu), xv1.y, \
-                        fma(float((wq.y >> 16) & 0xFFu), xv1.z, \
-                            float((wq.y >> 24) & 0xFFu) * xv1.w))) \
-                      + fma(float(wq.z & 0xFFu), xv2.x, \
-                        fma(float((wq.z >> 8) & 0xFFu), xv2.y, \
-                        fma(float((wq.z >> 16) & 0xFFu), xv2.z, \
-                            float((wq.z >> 24) & 0xFFu) * xv2.w))) \
-                      + fma(float(wq.w & 0xFFu), xv3.x, \
-                        fma(float((wq.w >> 8) & 0xFFu), xv3.y, \
-                        fma(float((wq.w >> 16) & 0xFFu), xv3.z, \
-                            float((wq.w >> 24) & 0xFFu) * xv3.w))); \
+            float swx = dot(float4(as_type<uchar4>(wq.x)), xv0) \
+                      + dot(float4(as_type<uchar4>(wq.y)), xv1) \
+                      + dot(float4(as_type<uchar4>(wq.z)), xv2) \
+                      + dot(float4(as_type<uchar4>(wq.w)), xv3); \
             ACC = fma(swx, bf16_to_f32(S[g]), fma(sx, bf16_to_f32(B[g]), ACC)); \
         }
         ACC_GDN_AB(w4_0, s0, b0, acc0)
@@ -901,10 +906,10 @@ kernel void hc_down_and_inj_m1(
             ushort4 w1 = ushort4(w4_1[k]);
             ushort4 w2 = ushort4(w4_2[k]);
             ushort4 w3 = ushort4(w4_3[k]);
-            a0 = fma(xv, float4(bf16_to_f32(w0.x), bf16_to_f32(w0.y), bf16_to_f32(w0.z), bf16_to_f32(w0.w)), a0);
-            a1 = fma(xv, float4(bf16_to_f32(w1.x), bf16_to_f32(w1.y), bf16_to_f32(w1.z), bf16_to_f32(w1.w)), a1);
-            a2 = fma(xv, float4(bf16_to_f32(w2.x), bf16_to_f32(w2.y), bf16_to_f32(w2.z), bf16_to_f32(w2.w)), a2);
-            a3 = fma(xv, float4(bf16_to_f32(w3.x), bf16_to_f32(w3.y), bf16_to_f32(w3.z), bf16_to_f32(w3.w)), a3);
+            a0 = fma(xv, bf16x4_to_f32x4(w0), a0);
+            a1 = fma(xv, bf16x4_to_f32x4(w1), a1);
+            a2 = fma(xv, bf16x4_to_f32x4(w2), a2);
+            a3 = fma(xv, bf16x4_to_f32x4(w3), a3);
         }
         float4 sv = float4(
             simd_sum((a0.x + a0.y) + (a0.z + a0.w)),
@@ -943,30 +948,21 @@ kernel void hc_down_and_inj_m1(
         float4 svec = (xv0 + xv1) + (xv2 + xv3);
         float sx = (svec.x + svec.y) + (svec.z + svec.w);
 
-        #define ACC_HCD4(W4, S, B, ACC) { \
-            uint4 wq = uint4(W4[q]); \
-            float swx = fma(float(wq.x & 0xFFu), xv0.x, \
-                        fma(float((wq.x >> 8) & 0xFFu), xv0.y, \
-                        fma(float((wq.x >> 16) & 0xFFu), xv0.z, \
-                            float((wq.x >> 24) & 0xFFu) * xv0.w))) \
-                      + fma(float(wq.y & 0xFFu), xv1.x, \
-                        fma(float((wq.y >> 8) & 0xFFu), xv1.y, \
-                        fma(float((wq.y >> 16) & 0xFFu), xv1.z, \
-                            float((wq.y >> 24) & 0xFFu) * xv1.w))) \
-                      + fma(float(wq.z & 0xFFu), xv2.x, \
-                        fma(float((wq.z >> 8) & 0xFFu), xv2.y, \
-                        fma(float((wq.z >> 16) & 0xFFu), xv2.z, \
-                            float((wq.z >> 24) & 0xFFu) * xv2.w))) \
-                      + fma(float(wq.w & 0xFFu), xv3.x, \
-                        fma(float((wq.w >> 8) & 0xFFu), xv3.y, \
-                        fma(float((wq.w >> 16) & 0xFFu), xv3.z, \
-                            float((wq.w >> 24) & 0xFFu) * xv3.w))); \
+        uint4 wq0 = uint4(w4_0[q]);
+        uint4 wq1 = uint4(w4_1[q]);
+        uint4 wq2 = uint4(w4_2[q]);
+        uint4 wq3 = uint4(w4_3[q]);
+        #define ACC_HCD4(WQ, S, B, ACC) { \
+            float swx = dot(float4(as_type<uchar4>((WQ).x)), xv0) \
+                      + dot(float4(as_type<uchar4>((WQ).y)), xv1) \
+                      + dot(float4(as_type<uchar4>((WQ).z)), xv2) \
+                      + dot(float4(as_type<uchar4>((WQ).w)), xv3); \
             ACC = fma(swx, bf16_to_f32(S[g]), fma(sx, bf16_to_f32(B[g]), ACC)); \
         }
-        ACC_HCD4(w4_0, s0, b0, acc0)
-        ACC_HCD4(w4_1, s1, b1, acc1)
-        ACC_HCD4(w4_2, s2, b2, acc2)
-        ACC_HCD4(w4_3, s3, b3, acc3)
+        ACC_HCD4(wq0, s0, b0, acc0)
+        ACC_HCD4(wq1, s1, b1, acc1)
+        ACC_HCD4(wq2, s2, b2, acc2)
+        ACC_HCD4(wq3, s3, b3, acc3)
         #undef ACC_HCD4
     }
     float4 v = float4(simd_sum(acc0), simd_sum(acc1), simd_sum(acc2), simd_sum(acc3)) * 0.25f;
@@ -1085,10 +1081,10 @@ kernel void bf16_matmul_tn_m1_2row(
         ushort4 w1 = ushort4(w4_1[k]);
         ushort4 w2 = ushort4(w4_2[k]);
         ushort4 w3 = ushort4(w4_3[k]);
-        a0 = fma(xv, float4(bf16_to_f32(w0.x), bf16_to_f32(w0.y), bf16_to_f32(w0.z), bf16_to_f32(w0.w)), a0);
-        a1 = fma(xv, float4(bf16_to_f32(w1.x), bf16_to_f32(w1.y), bf16_to_f32(w1.z), bf16_to_f32(w1.w)), a1);
-        a2 = fma(xv, float4(bf16_to_f32(w2.x), bf16_to_f32(w2.y), bf16_to_f32(w2.z), bf16_to_f32(w2.w)), a2);
-        a3 = fma(xv, float4(bf16_to_f32(w3.x), bf16_to_f32(w3.y), bf16_to_f32(w3.z), bf16_to_f32(w3.w)), a3);
+        a0 = fma(xv, bf16x4_to_f32x4(w0), a0);
+        a1 = fma(xv, bf16x4_to_f32x4(w1), a1);
+        a2 = fma(xv, bf16x4_to_f32x4(w2), a2);
+        a3 = fma(xv, bf16x4_to_f32x4(w3), a3);
     }
     float4 s = float4(
         simd_sum((a0.x + a0.y) + (a0.z + a0.w)),
@@ -1121,7 +1117,7 @@ kernel void bf16_router_and_shgate_m1(
         for (uint k = lane; k < n4; k += 32u) {
             float4 xv = x4[k];
             ushort4 w = ushort4(w4[k]);
-            acc = fma(xv, float4(bf16_to_f32(w.x), bf16_to_f32(w.y), bf16_to_f32(w.z), bf16_to_f32(w.w)), acc);
+            acc = fma(xv, bf16x4_to_f32x4(w), acc);
         }
         float s = simd_sum((acc.x + acc.y) + (acc.z + acc.w));
         if (lane == 0u) sh_gate_out[0] = s;
@@ -1139,10 +1135,10 @@ kernel void bf16_router_and_shgate_m1(
         ushort4 w1 = ushort4(w4_1[k]);
         ushort4 w2 = ushort4(w4_2[k]);
         ushort4 w3 = ushort4(w4_3[k]);
-        a0 = fma(xv, float4(bf16_to_f32(w0.x), bf16_to_f32(w0.y), bf16_to_f32(w0.z), bf16_to_f32(w0.w)), a0);
-        a1 = fma(xv, float4(bf16_to_f32(w1.x), bf16_to_f32(w1.y), bf16_to_f32(w1.z), bf16_to_f32(w1.w)), a1);
-        a2 = fma(xv, float4(bf16_to_f32(w2.x), bf16_to_f32(w2.y), bf16_to_f32(w2.z), bf16_to_f32(w2.w)), a2);
-        a3 = fma(xv, float4(bf16_to_f32(w3.x), bf16_to_f32(w3.y), bf16_to_f32(w3.z), bf16_to_f32(w3.w)), a3);
+        a0 = fma(xv, bf16x4_to_f32x4(w0), a0);
+        a1 = fma(xv, bf16x4_to_f32x4(w1), a1);
+        a2 = fma(xv, bf16x4_to_f32x4(w2), a2);
+        a3 = fma(xv, bf16x4_to_f32x4(w3), a3);
     }
     float4 s = float4(
         simd_sum((a0.x + a0.y) + (a0.z + a0.w)),
@@ -1494,8 +1490,7 @@ kernel void hc_group_norm_f32(
     #pragma unroll
     for (uint i = 0u; i < 4u; ++i) {
         uint idx4 = i * 128u + tid;
-        ushort4 w = ushort4(w4[idx4]);
-        float4 wf = float4(bf16_to_f32(w.x), bf16_to_f32(w.y), bf16_to_f32(w.z), bf16_to_f32(w.w));
+        float4 wf = bf16x4_to_f32x4(ushort4(w4[idx4]));
         n4[idx4] = vals[i] * inv * wf;
     }
 }
@@ -1525,24 +1520,31 @@ kernel void hc_up_mix_f32(
     #pragma unroll
     for (uint s = 0u; s < 4u; ++s) {
         uint row0 = s * 2048u + j0;
-        float4 up_v;
-        #pragma unroll
-        for (uint c = 0u; c < 4u; ++c) {
-            uint row = row0 + c;
-            device const packed_uint2* w2_row = (device const packed_uint2*)(up_w_u32 + row * 64u);
-            uint2 w2 = uint2(w2_row[lane]);
-            float swx = fma(float(w2.x & 0xFFu), xv0.x,
-                        fma(float((w2.x >> 8) & 0xFFu), xv0.y,
-                        fma(float((w2.x >> 16) & 0xFFu), xv0.z,
-                            float((w2.x >> 24) & 0xFFu) * xv0.w)))
-                      + fma(float(w2.y & 0xFFu), xv1.x,
-                        fma(float((w2.y >> 8) & 0xFFu), xv1.y,
-                        fma(float((w2.y >> 16) & 0xFFu), xv1.z,
-                            float((w2.y >> 24) & 0xFFu) * xv1.w)));
-            float sc = bf16_to_f32(up_scales[row * 4u + g]);
-            float bi = bf16_to_f32(up_biases[row * 4u + g]);
-            up_v[c] = simd_sum(fma(swx, sc, sx * bi));
-        }
+        // Issue all 4 contiguous row weight + scale/bias loads together for maximum MLP (81x/tok, 170 MB/tok!)
+        uint2 w2_0 = uint2(((device const packed_uint2*)(up_w_u32 + (row0 + 0u) * 64u))[lane]);
+        uint2 w2_1 = uint2(((device const packed_uint2*)(up_w_u32 + (row0 + 1u) * 64u))[lane]);
+        uint2 w2_2 = uint2(((device const packed_uint2*)(up_w_u32 + (row0 + 2u) * 64u))[lane]);
+        uint2 w2_3 = uint2(((device const packed_uint2*)(up_w_u32 + (row0 + 3u) * 64u))[lane]);
+        float sc0 = bf16_to_f32(up_scales[(row0 + 0u) * 4u + g]);
+        float bi0 = bf16_to_f32(up_biases[(row0 + 0u) * 4u + g]);
+        float sc1 = bf16_to_f32(up_scales[(row0 + 1u) * 4u + g]);
+        float bi1 = bf16_to_f32(up_biases[(row0 + 1u) * 4u + g]);
+        float sc2 = bf16_to_f32(up_scales[(row0 + 2u) * 4u + g]);
+        float bi2 = bf16_to_f32(up_biases[(row0 + 2u) * 4u + g]);
+        float sc3 = bf16_to_f32(up_scales[(row0 + 3u) * 4u + g]);
+        float bi3 = bf16_to_f32(up_biases[(row0 + 3u) * 4u + g]);
+
+        #define HC_UP_DOT(W2, SC, BI) \
+            fma(dot(float4(as_type<uchar4>((W2).x)), xv0) \
+              + dot(float4(as_type<uchar4>((W2).y)), xv1), SC, sx * (BI))
+
+        float p0 = HC_UP_DOT(w2_0, sc0, bi0);
+        float p1 = HC_UP_DOT(w2_1, sc1, bi1);
+        float p2 = HC_UP_DOT(w2_2, sc2, bi2);
+        float p3 = HC_UP_DOT(w2_3, sc3, bi3);
+        #undef HC_UP_DOT
+
+        float4 up_v = float4(simd_sum(p0), simd_sum(p1), simd_sum(p2), simd_sum(p3));
         if (lane == 0u) {
             float4 n4 = *(device const float4*)(normed + row0);
             float4 sig = 1.0f / (1.0f + exp(-up_v));
@@ -1621,28 +1623,44 @@ kernel void router_topk8_softmax(
     float inv_s = 1.0f / ((sg_sum[0] + sg_sum[1] + sg_sum[2] + sg_sum[3])
                         + (sg_sum[4] + sg_sum[5] + sg_sum[6] + sg_sum[7]));
 
-    threadgroup float vals[256];
-    vals[tid] = ev * inv_s;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float val = ev * inv_s;
+    threadgroup float sg_val[8];
+    threadgroup uint sg_idx[8];
+    threadgroup uint tg_best_i;
+    threadgroup float tg_top_w[8];
+    float top_sum = 0.0f;
 
-    if (tid == 0u) {
-        float top_sum = 0.0f;
-        for (uint k = 0u; k < active_k; ++k) {
-            uint best_i = 0u;
-            float best_v = -1.0f;
-            for (uint i = 0u; i < 256u; ++i) {
-                if (vals[i] > best_v) {
-                    best_v = vals[i];
-                    best_i = i;
+    for (uint k = 0u; k < active_k; ++k) {
+        float sm = simd_max(val);
+        uint best_lane_tid = simd_min((val == sm) ? tid : 256u);
+        if (lane == 0u) {
+            sg_val[sg] = sm;
+            sg_idx[sg] = best_lane_tid;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            uint bi = 0u;
+            float bv = -1.0f;
+            for (uint s = 0u; s < 8u; ++s) {
+                if (sg_val[s] > bv) {
+                    bv = sg_val[s];
+                    bi = sg_idx[s];
                 }
             }
-            top_ids[k] = best_i;
-            top_weights[k] = best_v;
-            top_sum += best_v;
-            vals[best_i] = -2.0f;
+            top_ids[k] = bi;
+            tg_top_w[k] = bv;
+            top_sum += bv;
+            tg_best_i = bi;
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == tg_best_i) val = -2.0f;
+    }
+
+    if (tid == 0u) {
         float inv_top = 1.0f / max(top_sum, 1e-9f);
-        for (uint k = 0u; k < active_k; ++k) top_weights[k] *= inv_top;
+        for (uint k = 0u; k < active_k; ++k) {
+            top_weights[k] = tg_top_w[k] * inv_top;
+        }
     }
 }
 
@@ -1755,8 +1773,7 @@ kernel void moe8_pair1_matmul(
     UnpackIdx uidx = make_unpack_idx(n, tid);
 
     for (uint tk = tk0; tk < tk1; ++tk) {
-        float s0 = sc_m[tk * 16u + r0];
-        float s1 = sc_m[tk * 16u + r0 + 1u];
+        float2 sv = *(device const float2*)(sc_m + tk * 16u + r0);
         uint base_tile = (tk * ot + tn_base) * n;
         ushort cw1;
         uint prod, rot_prod;
@@ -1765,10 +1782,10 @@ kernel void moe8_pair1_matmul(
         #define MOE_TILE(IDX, ACC) \
             cw1 = unpack_cw1_fast(trellis + base_tile + (IDX) * n, uidx); \
             prod = uint(cw1) * mult; \
-            rot_prod = (prod << rot) | (prod >> (32u - rot)); \
-            w0 = half_sum_scaled(prod & mask0); \
-            w1 = half_sum_scaled(rot_prod & mask1); \
-            ACC = fma(s0, w0, fma(s1, w1, ACC));
+            rot_prod = rotate(prod, rot); \
+            w0 = half_sum_raw(prod & mask0); \
+            w1 = half_sum_raw(rot_prod & mask1); \
+            ACC = fma(sv.x, w0, fma(sv.y, w1, ACC));
 
         MOE_TILE(0u, acc0)
         MOE_TILE(1u, acc1)
@@ -1781,11 +1798,12 @@ kernel void moe8_pair1_matmul(
         #undef MOE_TILE
     }
 
-    // Lock-free intra-simdgroup reduction (ZERO 4 KB red[8][128] SRAM, ZERO barriers!)
+    // Lock-free intra-simdgroup reduction (ZERO 4 KB red[8][128] SRAM, ZERO barriers!) + hoisted * 4096.0f!
     #define SIMD_RED8(A) \
         A += simd_shuffle_xor(A, 1u); \
         A += simd_shuffle_xor(A, 4u); \
-        A += simd_shuffle_xor(A, 8u);
+        A += simd_shuffle_xor(A, 8u); \
+        A *= 4096.0f;
     SIMD_RED8(acc0) SIMD_RED8(acc1) SIMD_RED8(acc2) SIMD_RED8(acc3)
     SIMD_RED8(acc4) SIMD_RED8(acc5) SIMD_RED8(acc6) SIMD_RED8(acc7)
     #undef SIMD_RED8
@@ -1930,8 +1948,7 @@ kernel void moe8_gate_up_matmul(
     UnpackIdx uidx = make_unpack_idx(n, tid);
 
     for (uint tk = tk0; tk < tk1; ++tk) {
-        float s0 = sc_m[tk * 16u + r0];
-        float s1 = sc_m[tk * 16u + r0 + 1u];
+        float2 sv = *(device const float2*)(sc_m + tk * 16u + r0);
         uint base_tile = (tk * ot + tn_base) * n;
         ushort cw1;
         uint prod, rot_prod;
@@ -1940,10 +1957,10 @@ kernel void moe8_gate_up_matmul(
         #define MOE_GU_TILE(IDX, ACC) \
             cw1 = unpack_cw1_fast(trellis + base_tile + (IDX) * n, uidx); \
             prod = uint(cw1) * mult; \
-            rot_prod = (prod << rot) | (prod >> (32u - rot)); \
-            w0 = half_sum_scaled(prod & mask0); \
-            w1 = half_sum_scaled(rot_prod & mask1); \
-            ACC = fma(s0, w0, fma(s1, w1, ACC));
+            rot_prod = rotate(prod, rot); \
+            w0 = half_sum_raw(prod & mask0); \
+            w1 = half_sum_raw(rot_prod & mask1); \
+            ACC = fma(sv.x, w0, fma(sv.y, w1, ACC));
 
         MOE_GU_TILE(0u, acc0)
         MOE_GU_TILE(1u, acc1)
@@ -1956,11 +1973,12 @@ kernel void moe8_gate_up_matmul(
         #undef MOE_GU_TILE
     }
 
-    // Lock-free intra-simdgroup reduction (ZERO 4 KB red[8][128] SRAM, ZERO barriers!)
+    // Lock-free intra-simdgroup reduction (ZERO 4 KB red[8][128] SRAM, ZERO barriers!) + hoisted * 4096.0f!
     #define SIMD_RED8(A) \
         A += simd_shuffle_xor(A, 1u); \
         A += simd_shuffle_xor(A, 4u); \
-        A += simd_shuffle_xor(A, 8u);
+        A += simd_shuffle_xor(A, 8u); \
+        A *= 4096.0f;
     SIMD_RED8(acc0) SIMD_RED8(acc1) SIMD_RED8(acc2) SIMD_RED8(acc3)
     SIMD_RED8(acc4) SIMD_RED8(acc5) SIMD_RED8(acc6) SIMD_RED8(acc7)
     #undef SIMD_RED8
