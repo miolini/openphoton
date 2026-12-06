@@ -1573,6 +1573,35 @@ kernel void stq_post_hadamard128(
     y[m * p.out_dim + col] = y_blk[tid] * float(svh[col]);
 }
 
+// Fused shared-expert prefill epilogue: post_had(up) + SwiGLU(gate, up) + prerot(down) in ONE dispatch!
+// Eliminates sh_up & sh_mid DRAM round-trips + 80 dispatches per prefill chunk.
+// Grid: (out_dim / 128, M, 1), TG: (128, 1, 1)
+kernel void stq_up_post_swiglu_down_prerot(
+    device const float* up_y_raw [[buffer(0)]],   // [M, inter]
+    device const float* gate_out [[buffer(1)]],   // [M, inter]
+    device const half* up_svh [[buffer(2)]],      // [inter]
+    device const half* down_suh [[buffer(3)]],    // [inter]
+    device float* down_sc [[buffer(4)]],          // [M, inter]
+    constant PostHadParams& p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    uint ob = tgid.x;
+    uint m = tgid.y;
+    if (m >= p.M) return;
+    uint col = ob * 128u + tid;
+    uint idx = m * p.out_dim + col;
+    threadgroup float s_blk[128];
+    s_blk[tid] = up_y_raw[idx];
+    hadamard128_tg(s_blk, tid);
+    float up_v = s_blk[tid] * float(up_svh[col]);
+    float g_v = gate_out[idx];
+    float mid = (g_v / (1.0f + exp(-g_v))) * up_v;
+    s_blk[tid] = mid * float(down_suh[col]);
+    hadamard128_tg(s_blk, tid);
+    down_sc[idx] = s_blk[tid];
+}
+
 // Batched Hyper-Connection Kernels (Grid y = M tokens!)
 kernel void hc_group_norm_batch(
     device const float* stream4 [[buffer(0)]],   // [M, 4 * 2048]
@@ -2817,9 +2846,9 @@ kernel void full_attn_prefill_gpu(
 }
 
 // ============================================================================
-// 13b. GQA-Shared Split-K FlashDecoding for M = 1 (8 Q heads share 1 KV load x 16 splits!)
-//      Stage 1: Grid (2 KV heads, 16 splits, 1), TG (256, 1, 1) -> 32 TGs across 19 GPU cores
-//      Stage 2: Grid (16 Q heads, 1, 1),         TG (256, 1, 1) -> exact LSE merge + gate
+// 13b. Lock-Free half4 32-Thread GQA Split-K FlashDecoding for M = 1 (ZERO barriers!)
+//      Stage 1: Grid (4 Q-groups, 16 splits, 1), TG (32, 1, 1) -> 64 TGs, coalesced half4, 0 barriers!
+//      Stage 2: Grid (32 Hadamard blocks, 1, 1), TG (128, 1, 1) -> LSE merge + gate + fused o_proj prerot!
 // ============================================================================
 struct FullAttnDecodeParams {
     uint kv_len;
@@ -2835,59 +2864,61 @@ kernel void full_attn_decode_gqa_splitk(
     device float* part_m [[buffer(4)]],         // [num_splits, 16]
     device float* part_l [[buffer(5)]],         // [num_splits, 16]
     constant FullAttnDecodeParams& p [[buffer(6)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint3 tgid [[threadgroup_position_in_grid]] // tgid.x = kvh (0..1), tgid.y = split (0..num_splits-1)
+    uint lane [[thread_index_in_threadgroup]],  // 0..31 (1 simdgroup = ZERO barriers!)
+    uint3 tgid [[threadgroup_position_in_grid]] // tgid.x = q_grp (0..3), tgid.y = split (0..num_splits-1)
 ) {
-    uint kvh = tgid.x;
+    uint q_grp = tgid.x;
+    uint kvh = q_grp >> 1;       // 0..1
+    uint q_base = q_grp * 4u;    // 0, 4, 8, 12 (4 Q heads per TG)
     uint sp = tgid.y;
     uint per = (p.kv_len + p.num_splits - 1u) / p.num_splits;
     uint kv0 = sp * per;
     uint kv1 = min(p.kv_len, kv0 + per);
+    uint d_vec = lane * 2u;      // 2 float4s (8 elements) per lane -> 256 dims across 32 lanes!
 
-    float q_reg[8];
-    float acc[8];
-    float m_i[8];
-    float l_i[8];
-    for (uint qg = 0u; qg < 8u; ++qg) {
-        uint h = kvh * 8u + qg;
-        q_reg[qg] = q_all[h * 256u + tid];
-        acc[qg] = 0.0f;
+    float4 q0[4], q1[4];
+    float4 acc0[4], acc1[4];
+    float m_i[4], l_i[4];
+    #pragma unroll
+    for (uint qg = 0u; qg < 4u; ++qg) {
+        device const float4* q4 = (device const float4*)(q_all + (q_base + qg) * 256u);
+        q0[qg] = q4[d_vec];
+        q1[qg] = q4[d_vec + 1u];
+        acc0[qg] = float4(0.0f);
+        acc1[qg] = float4(0.0f);
         m_i[qg] = -INFINITY;
         l_i[qg] = 0.0f;
     }
 
-    threadgroup float sg_sums[8][8];
-    uint sg = tid >> 5;
-    uint lane = tid & 31u;
-
     for (uint kv = kv0; kv < kv1; ++kv) {
-        uint kv_idx = kv * 512u + kvh * 256u + tid;
-        float k_d = float(k_all[kv_idx]);
-        float v_d = float(v_all[kv_idx]);
+        uint kv_base = kv * 512u + kvh * 256u;
+        device const half4* k4 = (device const half4*)(k_all + kv_base);
+        device const half4* v4 = (device const half4*)(v_all + kv_base);
+        float4 kf0 = float4(k4[d_vec]);
+        float4 kf1 = float4(k4[d_vec + 1u]);
+        float4 vf0 = float4(v4[d_vec]);
+        float4 vf1 = float4(v4[d_vec + 1u]);
 
-        for (uint qg = 0u; qg < 8u; ++qg) {
-            float ssum = simd_sum(q_reg[qg] * k_d);
-            if (lane == 0u) sg_sums[qg][sg] = ssum;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (uint qg = 0u; qg < 8u; ++qg) {
-            float dot = (sg_sums[qg][0] + sg_sums[qg][1] + sg_sums[qg][2] + sg_sums[qg][3]
-                       + sg_sums[qg][4] + sg_sums[qg][5] + sg_sums[qg][6] + sg_sums[qg][7]) * p.scale;
-            float new_m = max(m_i[qg], dot);
+        #pragma unroll
+        for (uint qg = 0u; qg < 4u; ++qg) {
+            float dot_v = simd_sum(dot(q0[qg], kf0) + dot(q1[qg], kf1)) * p.scale;
+            float new_m = max(m_i[qg], dot_v);
             float alpha = exp(m_i[qg] - new_m);
-            float prob = exp(dot - new_m);
-            acc[qg] = fma(acc[qg], alpha, prob * v_d);
+            float prob = exp(dot_v - new_m);
+            acc0[qg] = fma(acc0[qg], alpha, prob * vf0);
+            acc1[qg] = fma(acc1[qg], alpha, prob * vf1);
             l_i[qg] = fma(l_i[qg], alpha, prob);
             m_i[qg] = new_m;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    for (uint qg = 0u; qg < 8u; ++qg) {
-        uint h = kvh * 8u + qg;
-        part_out[(sp * 16u + h) * 256u + tid] = acc[qg];
-        if (tid == 0u) {
+    #pragma unroll
+    for (uint qg = 0u; qg < 4u; ++qg) {
+        uint h = q_base + qg;
+        device float4* po4 = (device float4*)(part_out + (sp * 16u + h) * 256u);
+        po4[d_vec] = acc0[qg];
+        po4[d_vec + 1u] = acc1[qg];
+        if (lane == 0u) {
             part_m[sp * 16u + h] = m_i[qg];
             part_l[sp * 16u + h] = l_i[qg];
         }
@@ -2923,6 +2954,47 @@ kernel void full_attn_decode_gqa_reduce(
     uint o_idx = h * 256u + tid;
     float sig_g = 1.0f / (1.0f + exp(-gate_all[o_idx]));
     out_all[o_idx] = (total_acc / max(total_l, 1e-12f)) * sig_g;
+}
+
+// Fused Split-K LSE reduce + sigmoid gate + o_proj suh*Hadamard128 prerot in ONE dispatch!
+// Grid: (32, 1, 1), TG: (128, 1, 1) -> each head (256 dims) = 2 Hadamard-128 blocks!
+kernel void full_attn_decode_gqa_reduce_prerot(
+    device const float* part_out [[buffer(0)]], // [num_splits, 16, 256]
+    device const float* part_m [[buffer(1)]],   // [num_splits, 16]
+    device const float* part_l [[buffer(2)]],   // [num_splits, 16]
+    device const float* gate_all [[buffer(3)]], // [16 * 256]
+    device const half* o_suh [[buffer(4)]],     // [4096]
+    device float* sc_out [[buffer(5)]],         // [4096]
+    constant FullAttnDecodeParams& p [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]],   // 0..127
+    uint3 tgid [[threadgroup_position_in_grid]] // tgid.x = blk (0..31)
+) {
+    uint blk = tgid.x;
+    uint h = blk >> 1;
+    uint d = (blk & 1u) * 128u + tid;
+    float global_m = -INFINITY;
+    for (uint sp = 0u; sp < p.num_splits; ++sp) {
+        float sm = part_m[sp * 16u + h];
+        if (sm > global_m) global_m = sm;
+    }
+    float total_l = 0.0f;
+    float total_acc = 0.0f;
+    for (uint sp = 0u; sp < p.num_splits; ++sp) {
+        float sl = part_l[sp * 16u + h];
+        if (sl > 0.0f) {
+            float w = exp(part_m[sp * 16u + h] - global_m);
+            total_l = fma(w, sl, total_l);
+            total_acc = fma(w, part_out[(sp * 16u + h) * 256u + d], total_acc);
+        }
+    }
+    uint o_idx = h * 256u + d;
+    float sig_g = 1.0f / (1.0f + exp(-gate_all[o_idx]));
+    float val = (total_acc / max(total_l, 1e-12f)) * sig_g;
+
+    threadgroup float s_blk[128];
+    s_blk[tid] = val * float(o_suh[o_idx]);
+    hadamard128_tg(s_blk, tid);
+    sc_out[o_idx] = s_blk[tid];
 }
 
 // ============================================================================

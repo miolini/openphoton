@@ -6,6 +6,20 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 49: Zero-Flush 12.5k-Context Decode Pipeline, Lock-Free `half4` Split-K FlashDecoding + Fused `o_proj` Prerot, and Prefill Shared-Expert Epilogue Fusion
+- **Summary:**
+  - **Zero-Flush Long-Context Decode (`crates/openphoton-metal/src/qwen4.rs`):**
+    - Identified that at 12.5k+ context (`prime-agent`), `FullAttnCache::append` triggered PHOTON `C_1=4` compression every 4th decode token, forcing `step_token_gpu` into 10 mid-token `flush(active)` CPU-GPU stalls + CPU RMSNorm/RoPE fallbacks on 25% of all tokens.
+    - Moved `sync_to_gpu` + `ensure_capacity` pre-check before opening the single CommandBuffer so **100% of decode tokens** execute in ONE zero-flush CommandBuffer across all 40 layers, and added 64-token batch compression hysteresis (`local_window + 64`, compressing exact `C_1=4` chunks in `sync_deferred`) to cut KV re-sync frequency by **16×** while keeping `n_local` strictly bounded in `[512, 576]`.
+  - **Lock-Free `half4` 32-Thread Split-K FlashDecoding + Fused `o_proj` Prerot (`kernels.metal`, `metal_gpu.rs`, `qwen4.rs`):**
+    - Rewrote `full_attn_decode_gqa_splitk` from 256-thread (2 `threadgroup_barrier`s per KV slot = ~4,500 barriers/tok at 3.5k KV) to **32-thread 1-simdgroup** (`4` Q-heads/TG × `16` splits = 64 TGs, coalesced `half4` × 2 loads, **ZERO barriers**).
+    - Added `full_attn_decode_gqa_reduce_prerot` fusing Split-K LSE merge + sigmoid gate + `o_proj suh * Hadamard128` prerot (`-10` dispatches/tok, `-10` barriers/tok).
+  - **Prefill Shared-Expert Epilogue Fusion & Concurrent GDN `a`/`b` Wave (`kernels.metal`, `metal_gpu.rs`, `qwen4.rs`):**
+    - Added `stq_up_post_swiglu_down_prerot` + `encode_stq_spec1_shared_mlp_prefill` fusing `sh_up` post-Hadamard + `SwiGLU` + `sh_down` prerot across all 40 layers (`-80` dispatches/chunk, eliminating `sh_up`/`sh_mid` DRAM round-trips) and overlapped GDN `a`/`b` projections concurrently with `qkv`.
+- **Verification:**
+  - `diag_qwen4_batched_prefill_parity`: exact top-1 match (`" Paris"`), **`max_diff = 0.00045`**.
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **32 tests passed**, 0 warnings; `cargo build --release -p openphoton-cli` succeeded.
+
 ### [2026-12-05] Task 48: Chunkwise Parallel Gated DeltaNet Prefill (`B=32` WY/UT + `simdgroup_float8x8`), Fused MoE Prefill Epilogue, and Single-Read 128-TG Lock-Free GDN Decode
 - **Summary:**
   - **Chunkwise Parallel Gated DeltaNet Prefill (`gdn_chunk_prepare` + `gdn_chunk_recurrence` in `crates/openphoton-metal/src/kernels.metal`, `metal_gpu.rs`, `qwen4.rs`):**

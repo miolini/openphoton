@@ -318,27 +318,6 @@ impl FullAttnCache {
     }
 
     #[inline]
-    fn can_fast_gpu_append(&self, gkv: &GpuKvState, mode: ExecutionMode) -> bool {
-        let len = self.len();
-        if self.gpu_dirty_from != len || gkv.cap <= len {
-            return false;
-        }
-        match mode {
-            ExecutionMode::Baseline => true,
-            ExecutionMode::PhotonRecGen {
-                chunk_size,
-                local_window,
-                ..
-            }
-            | ExecutionMode::PhotonHierGen {
-                chunk_size,
-                local_window,
-                ..
-            } => self.n_sink() < SINK_TOKENS || (self.n_local() + 1) < (local_window + chunk_size),
-        }
-    }
-
-    #[inline]
     fn n_sink(&self) -> usize {
         self.sink_k.len() / Self::STRIDE
     }
@@ -391,22 +370,28 @@ impl FullAttnCache {
                 } else {
                     self.local_k.extend_from_slice(k);
                     self.local_v.extend_from_slice(v);
-                    if self.n_local() >= local_window + chunk_size {
+                    // Batch compression hysteresis (64 tokens = 16 chunks of C_1=4): keeps n_local
+                    // strictly bounded in [local_window, local_window + 64] while cutting GPU KV
+                    // re-sync frequency by 16x (once every 64 tokens instead of every 4 tokens!).
+                    let trigger = local_window + chunk_size.max(64);
+                    if self.n_local() >= trigger {
                         let dirty_idx = self.n_sink() + self.n_coarse();
                         let inv = 1.0 / chunk_size as f32;
-                        let mut avg_k = [0.0f32; Self::STRIDE];
-                        let mut avg_v = [0.0f32; Self::STRIDE];
-                        for c in 0..chunk_size {
-                            let off = c * Self::STRIDE;
-                            for j in 0..Self::STRIDE {
-                                avg_k[j] += self.local_k[off + j] * inv;
-                                avg_v[j] += self.local_v[off + j] * inv;
+                        while self.n_local() >= local_window + chunk_size {
+                            let mut avg_k = [0.0f32; Self::STRIDE];
+                            let mut avg_v = [0.0f32; Self::STRIDE];
+                            for c in 0..chunk_size {
+                                let off = c * Self::STRIDE;
+                                for j in 0..Self::STRIDE {
+                                    avg_k[j] += self.local_k[off + j] * inv;
+                                    avg_v[j] += self.local_v[off + j] * inv;
+                                }
                             }
+                            self.local_k.drain(..chunk_size * Self::STRIDE);
+                            self.local_v.drain(..chunk_size * Self::STRIDE);
+                            self.coarse_k.extend_from_slice(&avg_k);
+                            self.coarse_v.extend_from_slice(&avg_v);
                         }
-                        self.local_k.drain(..chunk_size * Self::STRIDE);
-                        self.local_v.drain(..chunk_size * Self::STRIDE);
-                        self.coarse_k.extend_from_slice(&avg_k);
-                        self.coarse_v.extend_from_slice(&avg_v);
                         self.gpu_dirty_from = self.gpu_dirty_from.min(dirty_idx);
                         compressed = true;
                     } else {
@@ -1769,6 +1754,15 @@ impl Qwen4PhotonEngine {
         }
         MetalGpuContext::write_f32(&scratch.stream4, &stream4_init);
 
+        // Pre-sync any dirty compressed KV tails & ensure +1 slot capacity BEFORE opening
+        // the single zero-flush CommandBuffer so 100% of decode tokens run with ZERO mid-token stalls!
+        for (&key, cache) in attn_caches.iter_mut() {
+            if let Some(gkv) = gpu_kv_states.get_mut(&key) {
+                let cur = cache.sync_to_gpu(&self.gpu, gkv)?;
+                gkv.ensure_capacity(&self.gpu, cur + 1, cur)?;
+            }
+        }
+
         let (core_start, core_end, num_passes) = match &self.loop_manifest {
             Some(m) => (m.core_start, m.core_end, m.num_passes),
             None => (NUM_LAYERS, NUM_LAYERS, 1),
@@ -2009,8 +2003,8 @@ impl Qwen4PhotonEngine {
                         }
                         let cache = attn_caches.get_mut(&(pass, l)).unwrap();
                         let gkv = gpu_kv_states.get_mut(&(pass, l)).unwrap();
-                        if cache.can_fast_gpu_append(gkv, mode) {
-                            // ZERO-FLUSH FAST PATH: Q/K RMSNorm + partial RoPE + direct GPU KV append +
+                        if cache.gpu_dirty_from == cache.len() && gkv.cap > cache.len() {
+                            // ZERO-FLUSH FAST PATH (100% of tokens!): Q/K RMSNorm + partial RoPE + direct GPU KV append +
                             // GQA Split-K FlashDecoding + o_proj + hc_write + MoE ALL in the SAME CommandBuffer!
                             let kv_idx = cache.len();
                             let kv_len = kv_idx + 1;
@@ -2033,7 +2027,7 @@ impl Qwen4PhotonEngine {
                                 RMS_EPS,
                                 ROPE_THETA,
                             );
-                            self.gpu.encode_full_attn_decode_gqa(
+                            self.gpu.encode_full_attn_decode_gqa_fused_prerot(
                                 enc,
                                 &scratch.z,
                                 &scratch.gdn_y,
@@ -2042,28 +2036,37 @@ impl Qwen4PhotonEngine {
                                 &scratch.partials,
                                 &scratch.router_256,
                                 &scratch.k_512,
-                                &scratch.x_in,
+                                &self.trunk_stq.buf,
+                                o_proj.suh,
+                                &scratch.sc,
                                 kv_len,
                                 1.0 / (FULL_HEAD_DIM as f32).sqrt(),
                             );
-                            let pbuf = Some((&scratch.partials, 0usize));
-                            self.gpu.encode_stq_spec1(
+                            let ks_o = self.gpu.encode_stq_spec1_matmul_only(
                                 enc,
-                                &scratch.x_in,
-                                0,
                                 &scratch.sc,
                                 &self.trunk_stq.buf,
                                 o_proj.trellis,
                                 &self.trunk_stq.buf,
-                                o_proj.suh,
+                                o_proj.svh,
+                                &scratch.out_2048,
+                                0,
+                                Some((&scratch.partials, 0)),
+                                4096,
+                                HIDDEN,
+                                o_proj.n,
+                                1,
+                            );
+                            self.gpu.encode_stq_spec1_finish_only(
+                                enc,
+                                &scratch.partials,
+                                0,
                                 &self.trunk_stq.buf,
                                 o_proj.svh,
                                 &scratch.out_2048,
                                 0,
-                                pbuf,
-                                4096,
                                 HIDDEN,
-                                o_proj.n,
+                                ks_o,
                                 1,
                             );
                             self.gpu.encode_hc_write(
@@ -2206,8 +2209,10 @@ impl Qwen4PhotonEngine {
                         MetalGpuContext::read_f32_from_f16_at(&gkv.k_buf, kv_idx * 512, 512);
                     let v_vec =
                         MetalGpuContext::read_f32_from_f16_at(&gkv.v_buf, kv_idx * 512, 512);
-                    cache.append(&k_vec, &v_vec, mode);
-                    cache.gpu_dirty_from = cache.len();
+                    let compressed = cache.append(&k_vec, &v_vec, mode);
+                    if !compressed {
+                        cache.gpu_dirty_from = cache.len();
+                    }
                 }
             };
 
@@ -3048,6 +3053,15 @@ impl Qwen4PhotonEngine {
                 stream4_init[s * HIDDEN..(s + 1) * HIDDEN].copy_from_slice(emb_slice);
             }
             MetalGpuContext::write_f32(&scratch.stream4, &stream4_init);
+
+            // Pre-sync any dirty compressed KV tails & ensure +1 slot capacity BEFORE opening
+            // the single zero-flush CommandBuffer so 100% of decode tokens run with ZERO mid-token stalls!
+            for (&key, cache) in attn_caches.iter_mut() {
+                if let Some(gkv) = gpu_kv_states.get_mut(&key) {
+                    let cur = cache.sync_to_gpu(&self.gpu, gkv)?;
+                    gkv.ensure_capacity(&self.gpu, cur + 1, cur)?;
+                }
+            }
             let ple_tok = ple_tokens.map(|p| p[0]);
 
             let mut run_range_1 = |pass: usize,
@@ -3641,40 +3655,7 @@ impl Qwen4PhotonEngine {
         pf: &PrefillScratch,
         m: usize,
     ) {
-        self.gpu.encode_stq_spec1_prefill(
-            enc,
-            &pf.x_in,
-            &pf.sc,
-            &self.trunk_stq.buf,
-            qkv.trellis,
-            &self.trunk_stq.buf,
-            qkv.suh,
-            &self.trunk_stq.buf,
-            qkv.svh,
-            &pf.y_raw,
-            &pf.qkv,
-            HIDDEN,
-            GDN_CONV_DIM,
-            qkv.n,
-            m,
-        );
-        self.gpu.encode_stq_spec1_prefill(
-            enc,
-            &pf.x_in,
-            &pf.sc,
-            &self.trunk_stq.buf,
-            z.trellis,
-            &self.trunk_stq.buf,
-            z.suh,
-            &self.trunk_stq.buf,
-            z.svh,
-            &pf.y_raw,
-            &pf.z,
-            HIDDEN,
-            4096,
-            z.n,
-            m,
-        );
+        // Launch a + b concurrently with qkv (disjoint output buffers pf.a / pf.b vs pf.sc / pf.qkv)!
         self.gpu.encode_mlx_8bit(
             enc,
             &pf.x_in,
@@ -3708,6 +3689,40 @@ impl Qwen4PhotonEngine {
             32,
             m,
             1.0,
+        );
+        self.gpu.encode_stq_spec1_prefill(
+            enc,
+            &pf.x_in,
+            &pf.sc,
+            &self.trunk_stq.buf,
+            qkv.trellis,
+            &self.trunk_stq.buf,
+            qkv.suh,
+            &self.trunk_stq.buf,
+            qkv.svh,
+            &pf.y_raw,
+            &pf.qkv,
+            HIDDEN,
+            GDN_CONV_DIM,
+            qkv.n,
+            m,
+        );
+        self.gpu.encode_stq_spec1_prefill(
+            enc,
+            &pf.x_in,
+            &pf.sc,
+            &self.trunk_stq.buf,
+            z.trellis,
+            &self.trunk_stq.buf,
+            z.suh,
+            &self.trunk_stq.buf,
+            z.svh,
+            &pf.y_raw,
+            &pf.z,
+            HIDDEN,
+            4096,
+            z.n,
+            m,
         );
         if m >= 32 {
             self.gpu.encode_gdn_chunked(
@@ -3806,65 +3821,28 @@ impl Qwen4PhotonEngine {
             m,
             1.0,
         );
-        self.gpu.encode_stq_spec1_prefill(
+        self.gpu.encode_stq_spec1_shared_mlp_prefill(
             enc,
             &pf.x_in,
             &pf.sc,
+            &pf.y_raw,
+            &pf.sh_gate,
+            &pf.sh_out,
             &self.trunk_stq.buf,
             layer.sh_gate.trellis,
-            &self.trunk_stq.buf,
             layer.sh_gate.suh,
-            &self.trunk_stq.buf,
             layer.sh_gate.svh,
-            &pf.y_raw,
-            &pf.sh_gate,
-            HIDDEN,
-            EXPERT_INTER,
             layer.sh_gate.n,
-            m,
-        );
-        self.gpu.encode_stq_spec1_prefill(
-            enc,
-            &pf.x_in,
-            &pf.sc,
-            &self.trunk_stq.buf,
             layer.sh_up.trellis,
-            &self.trunk_stq.buf,
             layer.sh_up.suh,
-            &self.trunk_stq.buf,
             layer.sh_up.svh,
-            &pf.y_raw,
-            &pf.sh_up,
-            HIDDEN,
-            EXPERT_INTER,
             layer.sh_up.n,
-            m,
-        );
-        self.gpu.encode_swiglu(
-            enc,
-            &pf.sh_gate,
-            0,
-            &pf.sh_up,
-            0,
-            &pf.sh_mid,
-            0,
-            m * EXPERT_INTER,
-        );
-        self.gpu.encode_stq_spec1_prefill(
-            enc,
-            &pf.sh_mid,
-            &pf.sc,
-            &self.trunk_stq.buf,
             layer.sh_down.trellis,
-            &self.trunk_stq.buf,
             layer.sh_down.suh,
-            &self.trunk_stq.buf,
             layer.sh_down.svh,
-            &pf.y_raw,
-            &pf.sh_out,
-            EXPERT_INTER,
-            HIDDEN,
             layer.sh_down.n,
+            HIDDEN,
+            EXPERT_INTER,
             m,
         );
     }

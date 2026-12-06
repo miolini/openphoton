@@ -219,6 +219,7 @@ pub struct MetalGpuContext {
     pub pipe_stq_spec1_p16: ComputePipeline,
     pub pipe_stq_pair1_p16: ComputePipeline,
     pub pipe_stq_post_had: ComputePipeline,
+    pub pipe_stq_up_swiglu_down: ComputePipeline,
     pub pipe_hc_norm_batch: ComputePipeline,
     pub pipe_hc_mix_batch: ComputePipeline,
     pub pipe_hc_write_batch: ComputePipeline,
@@ -236,6 +237,7 @@ pub struct MetalGpuContext {
     pub pipe_full_attn_prefill: ComputePipeline,
     pub pipe_full_attn_dec_split: ComputePipeline,
     pub pipe_full_attn_dec_red: ComputePipeline,
+    pub pipe_full_attn_dec_red_prerot: ComputePipeline,
     pub pipe_moe_batch_scatter: ComputePipeline,
     pub pipe_argmax_s1: ComputePipeline,
     pub pipe_argmax_s2: ComputePipeline,
@@ -297,6 +299,7 @@ impl MetalGpuContext {
             pipe_stq_spec1_p16: load_pipe("stq_spec1_prefill16")?,
             pipe_stq_pair1_p16: load_pipe("stq_pair1_prefill16")?,
             pipe_stq_post_had: load_pipe("stq_post_hadamard128")?,
+            pipe_stq_up_swiglu_down: load_pipe("stq_up_post_swiglu_down_prerot")?,
             pipe_hc_norm_batch: load_pipe("hc_group_norm_batch")?,
             pipe_hc_mix_batch: load_pipe("hc_mix_and_inj_batch")?,
             pipe_hc_write_batch: load_pipe("hc_write_batch")?,
@@ -314,6 +317,7 @@ impl MetalGpuContext {
             pipe_full_attn_prefill: load_pipe("full_attn_prefill_gpu")?,
             pipe_full_attn_dec_split: load_pipe("full_attn_decode_gqa_splitk")?,
             pipe_full_attn_dec_red: load_pipe("full_attn_decode_gqa_reduce")?,
+            pipe_full_attn_dec_red_prerot: load_pipe("full_attn_decode_gqa_reduce_prerot")?,
             pipe_moe_batch_scatter: load_pipe("moe_batch_scatter_hc_write")?,
             pipe_argmax_s1: load_pipe("argmax_stage1")?,
             pipe_argmax_s2: load_pipe("argmax_stage2")?,
@@ -3028,12 +3032,12 @@ impl MetalGpuContext {
         enc.set_bytes(6, &dp);
         enc.dispatch_thread_groups(
             MTLSize {
-                width: 2,
+                width: 4,
                 height: num_splits,
                 depth: 1,
             },
             MTLSize {
-                width: 256,
+                width: 32,
                 height: 1,
                 depth: 1,
             },
@@ -3054,6 +3058,254 @@ impl MetalGpuContext {
             },
             MTLSize {
                 width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    /// Lock-free `half4` 32-thread Split-K FlashDecoding + fused `o_proj suh*Hadamard128` prerot -> `sc_out_buf`!
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_full_attn_decode_gqa_fused_prerot(
+        &self,
+        enc: &ComputeCommandEncoder,
+        q_buf: &Buffer,
+        gate_buf: &Buffer,
+        k_buf: &Buffer,
+        v_buf: &Buffer,
+        part_out_buf: &Buffer,
+        part_m_buf: &Buffer,
+        part_l_buf: &Buffer,
+        o_suh_buf: &Buffer,
+        o_suh_off: usize,
+        sc_out_buf: &Buffer,
+        kv_len: usize,
+        scale: f32,
+    ) {
+        let num_splits: usize = if kv_len >= 512 {
+            16
+        } else if kv_len >= 64 {
+            8
+        } else {
+            1
+        };
+        let dp = FullAttnDecodeParams {
+            kv_len: kv_len as u32,
+            num_splits: num_splits as u32,
+            scale,
+        };
+        enc.set_compute_pipeline_state(&self.pipe_full_attn_dec_split);
+        enc.set_input_buffer(0, Some(q_buf), 0);
+        enc.set_input_buffer(1, Some(k_buf), 0);
+        enc.set_input_buffer(2, Some(v_buf), 0);
+        enc.set_output_buffer(3, Some(part_out_buf), 0);
+        enc.set_output_buffer(4, Some(part_m_buf), 0);
+        enc.set_output_buffer(5, Some(part_l_buf), 0);
+        enc.set_bytes(6, &dp);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 4,
+                height: num_splits,
+                depth: 1,
+            },
+            MTLSize {
+                width: 32,
+                height: 1,
+                depth: 1,
+            },
+        );
+
+        enc.set_compute_pipeline_state(&self.pipe_full_attn_dec_red_prerot);
+        enc.set_input_buffer(0, Some(part_out_buf), 0);
+        enc.set_input_buffer(1, Some(part_m_buf), 0);
+        enc.set_input_buffer(2, Some(part_l_buf), 0);
+        enc.set_input_buffer(3, Some(gate_buf), 0);
+        enc.set_input_buffer(4, Some(o_suh_buf), o_suh_off);
+        enc.set_output_buffer(5, Some(sc_out_buf), 0);
+        enc.set_bytes(6, &dp);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 32,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    /// Fused shared-expert prefill MLP (`sh_gate` + `sh_up` + fused `up_post_swiglu_down_prerot` + `sh_down`)
+    /// eliminating `sh_up`/`sh_mid` DRAM round-trips and 80 dispatches per prefill chunk!
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_stq_spec1_shared_mlp_prefill(
+        &self,
+        enc: &ComputeCommandEncoder,
+        x_buf: &Buffer,
+        sc_buf: &Buffer,
+        y_raw_buf: &Buffer,
+        gate_out_buf: &Buffer,
+        out_buf: &Buffer,
+        trunk_stq_buf: &Buffer,
+        gate_trellis: usize,
+        gate_suh: usize,
+        gate_svh: usize,
+        gate_n: usize,
+        up_trellis: usize,
+        up_suh: usize,
+        up_svh: usize,
+        up_n: usize,
+        down_trellis: usize,
+        down_suh: usize,
+        down_svh: usize,
+        down_n: usize,
+        hidden: usize,
+        inter: usize,
+        m: usize,
+    ) {
+        // 1. sh_gate: prerot -> p16 -> post_had -> gate_out_buf
+        self.encode_stq_spec1_prefill(
+            enc,
+            x_buf,
+            sc_buf,
+            trunk_stq_buf,
+            gate_trellis,
+            trunk_stq_buf,
+            gate_suh,
+            trunk_stq_buf,
+            gate_svh,
+            y_raw_buf,
+            gate_out_buf,
+            hidden,
+            inter,
+            gate_n,
+            m,
+        );
+
+        // 2. sh_up: prerot -> p16 -> y_raw_buf (skip post_had!)
+        let pre_up = PreRotParams {
+            in_dim: hidden as u32,
+            m: m as u32,
+        };
+        enc.set_compute_pipeline_state(&self.pipe_prerot);
+        enc.set_input_buffer(0, Some(x_buf), 0);
+        enc.set_input_buffer(1, Some(trunk_stq_buf), up_suh);
+        enc.set_output_buffer(2, Some(sc_buf), 0);
+        enc.set_bytes(3, &pre_up);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: hidden / 128,
+                height: m,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+
+        let (mult_up, mask_up) = spec1_w15_params(up_n);
+        let sp_up = StqSpec1Params {
+            in_dim: hidden as u32,
+            out_dim: inter as u32,
+            n: up_n as u32,
+            m: m as u32,
+            mult: mult_up,
+            mask: mask_up,
+            ksplit: 1,
+        };
+        enc.set_compute_pipeline_state(&self.pipe_stq_spec1_p16);
+        enc.set_input_buffer(0, Some(sc_buf), 0);
+        enc.set_input_buffer(1, Some(trunk_stq_buf), up_trellis);
+        enc.set_output_buffer(2, Some(y_raw_buf), 0);
+        enc.set_bytes(3, &sp_up);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: inter / 32,
+                height: m.div_ceil(32),
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+
+        // 3. FUSED up post_had + SwiGLU(gate_out, up) + down prerot -> sc_buf!
+        let ph_up = PostHadParams {
+            out_dim: inter as u32,
+            m: m as u32,
+        };
+        enc.set_compute_pipeline_state(&self.pipe_stq_up_swiglu_down);
+        enc.set_input_buffer(0, Some(y_raw_buf), 0);
+        enc.set_input_buffer(1, Some(gate_out_buf), 0);
+        enc.set_input_buffer(2, Some(trunk_stq_buf), up_svh);
+        enc.set_input_buffer(3, Some(trunk_stq_buf), down_suh);
+        enc.set_output_buffer(4, Some(sc_buf), 0);
+        enc.set_bytes(5, &ph_up);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: inter / 128,
+                height: m,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+
+        // 4. sh_down: p16 -> post_had -> out_buf!
+        let (mult_dn, mask_dn) = spec1_w15_params(down_n);
+        let sp_dn = StqSpec1Params {
+            in_dim: inter as u32,
+            out_dim: hidden as u32,
+            n: down_n as u32,
+            m: m as u32,
+            mult: mult_dn,
+            mask: mask_dn,
+            ksplit: 1,
+        };
+        enc.set_compute_pipeline_state(&self.pipe_stq_spec1_p16);
+        enc.set_input_buffer(0, Some(sc_buf), 0);
+        enc.set_input_buffer(1, Some(trunk_stq_buf), down_trellis);
+        enc.set_output_buffer(2, Some(y_raw_buf), 0);
+        enc.set_bytes(3, &sp_dn);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: hidden / 32,
+                height: m.div_ceil(32),
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+
+        let ph_dn = PostHadParams {
+            out_dim: hidden as u32,
+            m: m as u32,
+        };
+        enc.set_compute_pipeline_state(&self.pipe_stq_post_had);
+        enc.set_input_buffer(0, Some(y_raw_buf), 0);
+        enc.set_input_buffer(1, Some(trunk_stq_buf), down_svh);
+        enc.set_output_buffer(2, Some(out_buf), 0);
+        enc.set_bytes(3, &ph_dn);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: hidden / 128,
+                height: m,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
                 height: 1,
                 depth: 1,
             },
