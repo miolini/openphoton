@@ -445,12 +445,12 @@ impl FullAttnCache {
             // Region 1: sink [0..s_end)
             if from < s_end {
                 let start_in = from;
-                MetalGpuContext::write_f32_at(
+                MetalGpuContext::write_f16_from_f32_at(
                     &gkv.k_buf,
                     start_in * Self::STRIDE,
                     &self.sink_k[start_in * Self::STRIDE..],
                 );
-                MetalGpuContext::write_f32_at(
+                MetalGpuContext::write_f16_from_f32_at(
                     &gkv.v_buf,
                     start_in * Self::STRIDE,
                     &self.sink_v[start_in * Self::STRIDE..],
@@ -460,12 +460,12 @@ impl FullAttnCache {
             if from < c_end && nc > 0 {
                 let start_global = from.max(s_end);
                 let start_in = start_global - s_end;
-                MetalGpuContext::write_f32_at(
+                MetalGpuContext::write_f16_from_f32_at(
                     &gkv.k_buf,
                     start_global * Self::STRIDE,
                     &self.coarse_k[start_in * Self::STRIDE..],
                 );
-                MetalGpuContext::write_f32_at(
+                MetalGpuContext::write_f16_from_f32_at(
                     &gkv.v_buf,
                     start_global * Self::STRIDE,
                     &self.coarse_v[start_in * Self::STRIDE..],
@@ -475,12 +475,12 @@ impl FullAttnCache {
             if self.n_local() > 0 {
                 let start_global = from.max(c_end);
                 let start_in = start_global - c_end;
-                MetalGpuContext::write_f32_at(
+                MetalGpuContext::write_f16_from_f32_at(
                     &gkv.k_buf,
                     start_global * Self::STRIDE,
                     &self.local_k[start_in * Self::STRIDE..],
                 );
-                MetalGpuContext::write_f32_at(
+                MetalGpuContext::write_f16_from_f32_at(
                     &gkv.v_buf,
                     start_global * Self::STRIDE,
                     &self.local_v[start_in * Self::STRIDE..],
@@ -2116,8 +2116,10 @@ impl Qwen4PhotonEngine {
                 for &(pass, l, kv_idx) in deferred {
                     let gkv = gpu_kv_states.get(&(pass, l)).unwrap();
                     let cache = attn_caches.get_mut(&(pass, l)).unwrap();
-                    let k_vec = MetalGpuContext::read_f32_at(&gkv.k_buf, kv_idx * 512, 512);
-                    let v_vec = MetalGpuContext::read_f32_at(&gkv.v_buf, kv_idx * 512, 512);
+                    let k_vec =
+                        MetalGpuContext::read_f32_from_f16_at(&gkv.k_buf, kv_idx * 512, 512);
+                    let v_vec =
+                        MetalGpuContext::read_f32_from_f16_at(&gkv.v_buf, kv_idx * 512, 512);
                     cache.append(&k_vec, &v_vec, mode);
                     cache.gpu_dirty_from = cache.len();
                 }
@@ -2753,10 +2755,16 @@ impl Qwen4PhotonEngine {
 
                         // Mirror only the M newly appended post-RoPE (k, v) entries into FullAttnCache
                         // so PHOTON H3 compression & MmapSysPrefixCache stay exact.
-                        let k_new =
-                            MetalGpuContext::read_f32_at(&gkv.k_buf, base_kv * 512, m * 512);
-                        let v_new =
-                            MetalGpuContext::read_f32_at(&gkv.v_buf, base_kv * 512, m * 512);
+                        let k_new = MetalGpuContext::read_f32_from_f16_at(
+                            &gkv.k_buf,
+                            base_kv * 512,
+                            m * 512,
+                        );
+                        let v_new = MetalGpuContext::read_f32_from_f16_at(
+                            &gkv.v_buf,
+                            base_kv * 512,
+                            m * 512,
+                        );
                         let mut any_compressed = false;
                         for t in 0..m {
                             if cache.append(
@@ -3773,9 +3781,9 @@ impl Qwen4PhotonEngine {
             }
         }
 
-        // 2. Write ONLY the `m` new KV vectors (512 KB for M=256!) at offset `base_kv`!
-        MetalGpuContext::write_f32_at(&gkv.k_buf, base_kv * 512, &k_new);
-        MetalGpuContext::write_f32_at(&gkv.v_buf, base_kv * 512, &v_raw_all);
+        // 2. Write ONLY the `m` new KV vectors (256 KB FP16 for M=256!) at offset `base_kv`!
+        MetalGpuContext::write_f16_from_f32_at(&gkv.k_buf, base_kv * 512, &k_new);
+        MetalGpuContext::write_f16_from_f32_at(&gkv.v_buf, base_kv * 512, &v_raw_all);
         if !any_compressed {
             // `gkv` already holds exact `[0..base_kv + m)` matching `cache` -> zero re-sync needed!
             cache.gpu_dirty_from = cache.len();

@@ -494,6 +494,48 @@ impl MetalGpuContext {
         out
     }
 
+    /// Converts `src` (`f32`) to IEEE-754 `f16` and writes at `f16_offset` elements into `buf`.
+    #[allow(unsafe_code)]
+    pub fn write_f16_from_f32_at(buf: &Buffer, f16_offset: usize, src: &[f32]) {
+        let byte_off = f16_offset * std::mem::size_of::<u16>();
+        let byte_len = src.len() * std::mem::size_of::<u16>();
+        assert!(byte_off + byte_len <= buf.length(), "write_f16_at overflow");
+        // SAFETY: `buf` is StorageModeShared with length >= `byte_off + byte_len` and no concurrent GPU writes.
+        unsafe {
+            let dst = (buf.contents().add(byte_off)) as *mut u16;
+            for (i, &v) in src.iter().enumerate() {
+                dst.add(i).write(half::f16::from_f32(v).to_bits());
+            }
+        }
+    }
+
+    /// Reads `len` IEEE-754 `f16` elements starting at `f16_offset` from `buf` and converts to `Vec<f32>`.
+    #[allow(unsafe_code)]
+    pub fn read_f32_from_f16_at(buf: &Buffer, f16_offset: usize, len: usize) -> Vec<f32> {
+        let byte_off = f16_offset * std::mem::size_of::<u16>();
+        let byte_len = len * std::mem::size_of::<u16>();
+        assert!(byte_off + byte_len <= buf.length(), "read_f16_at overflow");
+        let mut out = Vec::with_capacity(len);
+        // SAFETY: `buf` is StorageModeShared with length >= `byte_off + byte_len` and GPU writes have completed.
+        unsafe {
+            let src = (buf.contents().add(byte_off)) as *const u16;
+            for i in 0..len {
+                out.push(half::f16::from_bits(src.add(i).read()).to_f32());
+            }
+        }
+        out
+    }
+
+    /// Copies `byte_len` raw bytes from `src` to `dst` (`StorageModeShared`, offset 0).
+    #[allow(unsafe_code)]
+    pub fn copy_bytes(dst: &Buffer, src: &Buffer, byte_len: usize) {
+        assert!(byte_len <= dst.length() && byte_len <= src.length());
+        // SAFETY: Both buffers are StorageModeShared with length >= `byte_len` and no concurrent GPU access.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.contents(), dst.contents(), byte_len);
+        }
+    }
+
     /// Reads `len` `f32` values from a `StorageModeShared` `Buffer` starting at `f32_offset` floats.
     #[allow(unsafe_code)]
     pub fn read_f32_at(buf: &Buffer, f32_offset: usize, len: usize) -> Vec<f32> {

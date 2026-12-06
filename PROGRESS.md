@@ -6,6 +6,16 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 44: FP16 GPU KV Cache (`half`) + Lock-Free `simd_sum` GDN RMSNorm
+- **Summary:**
+  - Converted persistent Metal GPU Full-Attention KV caches (`GpuKvState.k_buf` / `v_buf` in `crates/openphoton-metal/src/qwen4_gpu.rs`, `metal_gpu.rs`, `qwen4.rs`, `kernels.metal`) from FP32 to **IEEE-754 FP16 (`half`)**, halving GPU KV memory (~78 MB vs ~156 MB at 13.5k context) and halving Full-Attention KV DRAM bandwidth in both FlashAttention-2 prefill (`full_attn_prefill_gpu`) and Split-K FlashDecoding (`full_attn_decode_gqa_splitk`).
+  - Replaced the 7-barrier reduction tree in `gdn_recurrence_step` (`kernels.metal`) with lock-free `simd_sum` + 1 barrier (`-180` barriers/token across 30 GDN layers).
+- **Verification:**
+  - `diag_qwen4_batched_prefill_parity`: exact top-1 match (`" Paris"`), **`max_diff = 0.00022`**.
+  - `diag_decode_profile_40l`: **`20.6 tok/s`** (`48.51 ms/tok`), with `lm_head` at **`1.37 ms/tok` (`139.4 GB/s`)**.
+  - `diag_prefill_profile_40l` (`M=512`, `OPENPHOTON_PREFILL_TOP_K=4`): **`200.0–205.5 tok/s`** sustained at `pos=1024..4096`.
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **31 tests passed**, 0 warnings; `cargo build --release -p openphoton-cli` succeeded.
+
 ### [2026-12-05] Task 43: Hoisted STQ `UnpackIdx` + High-Occupancy `ksplit` + Fused `moe8_gate_up` Decode Block
 - **Summary:**
   - Hoisted loop-invariant STQ bit-unpacking indices (`UnpackIdx` via `make_unpack_idx(n, tid)`) outside `for (tk)` across all 6 STQ Metal kernels (`stq_spec1_matmul`, `stq_pair1_matmul`, `moe8_pair1_matmul`, `stq_spec1_prefill16`, `stq_pair1_prefill16`, `moe_batch_pair1_p16`), added `unpack_cw1_fast` for `pair1` (skipping unused `cw0`), and simplified `half_sum_scaled` with `as_type<half2>` (`crates/openphoton-metal/src/kernels.metal`).

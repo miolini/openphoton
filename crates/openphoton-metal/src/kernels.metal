@@ -645,15 +645,13 @@ kernel void gdn_recurrence_step(
         yv = fma(sv, q_sh[c], yv);
     }
 
-    y_sh[d] = yv;
-    reduce_buf[d] = yv * yv;
+    // Lock-free simd_sum RMSNorm (1 barrier instead of 7!)
+    float ys = simd_sum(yv * yv);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = 64u; s > 0u; s >>= 1) {
-        if (d < s) reduce_buf[d] += reduce_buf[d + s];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    float y_inv = rsqrt(reduce_buf[0] / 128.0f + p.rms_eps);
-    float yn = y_sh[d] * y_inv * bf16_to_f32(norm_w[d]);
+    if (lane32 == 0u) sg_red[sg] = ys;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float y_inv = rsqrt((sg_red[0] + sg_red[1] + sg_red[2] + sg_red[3]) * (1.0f / 128.0f) + p.rms_eps);
+    float yn = yv * y_inv * bf16_to_f32(norm_w[d]);
     float zg = 1.0f / (1.0f + exp(-z[vh * 128u + d]));
     y_out[vh * 128u + d] = yn * zg;
 }
@@ -2020,8 +2018,8 @@ struct FullAttnParams {
 kernel void full_attn_prefill_gpu(
     device const float* q_all [[buffer(0)]],    // [M, 16 * 256] (RMSNorm + RoPE applied)
     device const float* gate_all [[buffer(1)]], // [M, 16 * 256]
-    device const float* k_all [[buffer(2)]],    // [base_kv + M, 2 * 256]
-    device const float* v_all [[buffer(3)]],    // [base_kv + M, 2 * 256]
+    device const half* k_all [[buffer(2)]],     // [base_kv + M, 2 * 256] FP16 KV!
+    device const half* v_all [[buffer(3)]],     // [base_kv + M, 2 * 256] FP16 KV!
     device float* out_all [[buffer(4)]],        // [M, 16 * 256]
     constant FullAttnParams& p [[buffer(5)]],
     uint tid [[thread_index_in_threadgroup]],   // 0..127 (4 simdgroups x 32 lanes)
@@ -2089,7 +2087,7 @@ kernel void full_attn_prefill_gpu(
             uint k_base = (kv0 + ld_row) * 512u + kvh * 256u + d0 + ld_col;
             for (uint j = 0u; j < 8u; ++j) {
                 Q_tg[ld_row][ld_col + j] = q_ld_valid ? q_all[q_base + j] : 0.0f;
-                KV_tg[ld_col + j][ld_row] = kv_ld_valid ? k_all[k_base + j] : 0.0f;
+                KV_tg[ld_col + j][ld_row] = kv_ld_valid ? float(k_all[k_base + j]) : 0.0f;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2144,7 +2142,7 @@ kernel void full_attn_prefill_gpu(
             uint d0 = di * 32u;
             uint v_base = (kv0 + ld_row) * 512u + kvh * 256u + d0 + ld_col;
             for (uint j = 0u; j < 8u; ++j) {
-                KV_tg[ld_row][ld_col + j] = kv_ld_valid ? v_all[v_base + j] : 0.0f;
+                KV_tg[ld_row][ld_col + j] = kv_ld_valid ? float(v_all[v_base + j]) : 0.0f;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2229,8 +2227,8 @@ struct FullAttnDecodeParams {
 
 kernel void full_attn_decode_gqa_splitk(
     device const float* q_all [[buffer(0)]],    // [16 * 256]
-    device const float* k_all [[buffer(1)]],    // [kv_len, 2 * 256]
-    device const float* v_all [[buffer(2)]],    // [kv_len, 2 * 256]
+    device const half* k_all [[buffer(1)]],     // [kv_len, 2 * 256] FP16 KV!
+    device const half* v_all [[buffer(2)]],     // [kv_len, 2 * 256] FP16 KV!
     device float* part_out [[buffer(3)]],       // [num_splits, 16, 256]
     device float* part_m [[buffer(4)]],         // [num_splits, 16]
     device float* part_l [[buffer(5)]],         // [num_splits, 16]
@@ -2262,8 +2260,8 @@ kernel void full_attn_decode_gqa_splitk(
 
     for (uint kv = kv0; kv < kv1; ++kv) {
         uint kv_idx = kv * 512u + kvh * 256u + tid;
-        float k_d = k_all[kv_idx];
-        float v_d = v_all[kv_idx];
+        float k_d = float(k_all[kv_idx]);
+        float v_d = float(v_all[kv_idx]);
 
         for (uint qg = 0u; qg < 8u; ++qg) {
             float ssum = simd_sum(q_reg[qg] * k_d);
@@ -2752,8 +2750,8 @@ kernel void full_attn_qkv_rope_append(
     device const bfloat* k_norm_w [[buffer(4)]],  // [256]
     device float* q_out [[buffer(5)]],            // [M, 16 * 256]
     device float* gate_out [[buffer(6)]],         // [M, 16 * 256]
-    device float* k_cache [[buffer(7)]],          // [cap, 512]
-    device float* v_cache [[buffer(8)]],          // [cap, 512]
+    device half* k_cache [[buffer(7)]],           // [cap, 512] FP16 KV!
+    device half* v_cache [[buffer(8)]],           // [cap, 512] FP16 KV!
     constant FullAttnPrepParams& p [[buffer(9)]],
     uint tid [[thread_index_in_threadgroup]],
     uint3 tgid [[threadgroup_position_in_grid]]
@@ -2772,7 +2770,7 @@ kernel void full_attn_qkv_rope_append(
         uint kvh = hid - 16u;
         uint kv_in_off = t * 512u + kvh * 256u + tid;
         val = k_in[kv_in_off];
-        v_cache[kv_idx * 512u + kvh * 256u + tid] = v_in[kv_in_off];
+        v_cache[kv_idx * 512u + kvh * 256u + tid] = half(v_in[kv_in_off]);
     }
 
     float ss = simd_sum(val * val);
@@ -2809,7 +2807,7 @@ kernel void full_attn_qkv_rope_append(
         q_out[t * 4096u + hid * 256u + tid] = out_v;
     } else {
         uint kvh = hid - 16u;
-        k_cache[kv_idx * 512u + kvh * 256u + tid] = out_v;
+        k_cache[kv_idx * 512u + kvh * 256u + tid] = half(out_v);
     }
 }
 
