@@ -388,23 +388,21 @@ kernel void mlx_affine_8bit_matmul(
     device const ushort* b_row = biases_bf16 + r * groups_per_row;
 
     if (m_cnt == 1u) {
-        device const float* x_row = x + m0 * p.in_dim;
+        device const float4* x4 = (device const float4*)(x + m0 * p.in_dim);
         float acc = 0.0f;
-        for (uint g = lane; g < groups_per_row; g += 32u) {
+        // 100% coalesced word-level loop (128B bursts + 100% lane utilization even for in_dim=256!)
+        for (uint w = lane; w < words_per_row; w += 32u) {
+            uint g = w >> 4;
             float scale = bf16_to_f32(s_row[g]);
             float bias = bf16_to_f32(b_row[g]);
-            float sum_wx = 0.0f, sum_x = 0.0f;
-            for (uint wi = 0u; wi < 16u; ++wi) {
-                uint word = w_row[g * 16u + wi];
-                uint base = g * 64u + wi * 4u;
-                float x0 = x_row[base], x1 = x_row[base + 1u], x2 = x_row[base + 2u], x3 = x_row[base + 3u];
-                sum_wx = fma(float(word & 0xFFu), x0, sum_wx);
-                sum_wx = fma(float((word >> 8) & 0xFFu), x1, sum_wx);
-                sum_wx = fma(float((word >> 16) & 0xFFu), x2, sum_wx);
-                sum_wx = fma(float((word >> 24) & 0xFFu), x3, sum_wx);
-                sum_x += x0 + x1 + x2 + x3;
-            }
-            acc += sum_wx * scale + sum_x * bias;
+            uint word = w_row[w];
+            float4 xv = x4[w];
+            float swx = fma(float(word & 0xFFu), xv.x,
+                        fma(float((word >> 8) & 0xFFu), xv.y,
+                        fma(float((word >> 16) & 0xFFu), xv.z,
+                            float((word >> 24) & 0xFFu) * xv.w)));
+            float sx = (xv.x + xv.y) + (xv.z + xv.w);
+            acc = fma(swx, scale, fma(sx, bias, acc));
         }
         acc = simd_sum(acc);
         if (lane == 0u) y[m0 * p.out_dim + r] = acc * p.out_scale;

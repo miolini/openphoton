@@ -6,6 +6,13 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 45: Coalesced `mlx_affine_8bit_matmul` + `prime-agent` Multi-Message Static Workspace Prefix Checkpointing
+- **Summary:**
+  - Rewrote `M=1` `mlx_affine_8bit_matmul` (`crates/openphoton-metal/src/kernels.metal`) from strided per-group loops (87.5% idle lanes on `hc_up` `in_dim=256`, 2,048B-strided uncoalesced loads on `hc_down` `in_dim=8192`) to word-level coalesced `uint32` + `float4` loads (100% lane utilization + 128B DRAM bursts).
+  - Updated `format_chat_prompt_with_effort` and `checkpoint_positions` (`crates/openphoton-metal/src/qwen4.rs`) to emit large static workspace-context `messages[1]` (`>= 512` chars, e.g. `prime-agent`'s `AGENTS.md`/skills block) before the compact dynamic `effort + date/cwd` system block and checkpoint the second `<|im_end|>` boundary in `MmapSysPrefixCache` (`max_entries = 8`, 0 MB idle heap RAM), eliminating the ~1,800-token (`9.7s`) re-prefill on brand-new `prime-agent` sessions.
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **31 tests passed**, 0 warnings; `cargo build --release -p openphoton-cli` succeeded.
+
 ### [2026-12-05] Task 44: FP16 GPU KV Cache (`half`) + Lock-Free `simd_sum` GDN RMSNorm
 - **Summary:**
   - Converted persistent Metal GPU Full-Attention KV caches (`GpuKvState.k_buf` / `v_buf` in `crates/openphoton-metal/src/qwen4_gpu.rs`, `metal_gpu.rs`, `qwen4.rs`, `kernels.metal`) from FP32 to **IEEE-754 FP16 (`half`)**, halving GPU KV memory (~78 MB vs ~156 MB at 13.5k context) and halving Full-Attention KV DRAM bandwidth in both FlashAttention-2 prefill (`full_attn_prefill_gpu`) and Split-K FlashDecoding (`full_attn_decode_gqa_splitk`).

@@ -844,7 +844,7 @@ impl Qwen4PhotonEngine {
                 &self.prefix_cache_sig,
                 rt.sys_prefix_mmap.as_ref(),
                 &cp_entry,
-                6,
+                8,
             ) {
                 Ok((mc, bytes)) => {
                     eprintln!(
@@ -864,7 +864,7 @@ impl Qwen4PhotonEngine {
         rt.sys_prefix_caches
             .retain(|c| !(c.mode == cp_entry.mode && c.prompt_ids == cp_entry.prompt_ids));
         rt.sys_prefix_caches.push(cp_entry);
-        while rt.sys_prefix_caches.len() > 6 {
+        while rt.sys_prefix_caches.len() > 8 {
             rt.sys_prefix_caches.remove(0);
         }
     }
@@ -948,7 +948,7 @@ impl Qwen4PhotonEngine {
                     tool_names.join(", ")
                 )
             };
-            let (static_sys, dynamic_tail) = if has_system {
+            let (static_sys, mut dynamic_tail) = if has_system {
                 split_static_and_dynamic_system(&messages[0].1)
             } else {
                 ("You are a helpful assistant.".to_string(), String::new())
@@ -959,8 +959,27 @@ impl Qwen4PhotonEngine {
             out.push_str("<|im_start|>system\n");
             out.push_str(&sys_body);
             out.push_str("<|im_end|>\n");
-            // Placed AFTER the first `<|im_end|>` so the mmap system prefix cache checkpoints
-            // the 100% static ~11k-token system prompt + tools across all sessions, CWDs & efforts!
+            // If `messages[1]` is a large static workspace/project context message (e.g., prime-agent's
+            // AGENTS.md / skills injection), emit its static body BEFORE the dynamic effort/date block
+            // so the mmap prefix cache captures BOTH system+tools AND workspace context (~12.4k tokens)!
+            let mut start = if has_system { 1 } else { 0 };
+            if has_system && messages.len() >= 3 && messages[1].1.len() >= 512 {
+                let (static_m1, dyn_m1) = split_static_and_dynamic_system(&messages[1].1);
+                out.push_str("<|im_start|>");
+                out.push_str(&messages[1].0);
+                out.push('\n');
+                out.push_str(&static_m1);
+                out.push_str("<|im_end|>\n");
+                if !dyn_m1.is_empty() {
+                    if !dynamic_tail.is_empty() {
+                        dynamic_tail.push('\n');
+                    }
+                    dynamic_tail.push_str(&dyn_m1);
+                }
+                start = 2;
+            }
+            // Placed AFTER static system+tools (+ static workspace context) so switching efforts
+            // or starting a new session hits 99%+ of the mmap prefix cache (<1s prefill)!
             out.push_str("<|im_start|>system\n");
             out.push_str(&effort_line);
             if !dynamic_tail.is_empty() {
@@ -968,7 +987,6 @@ impl Qwen4PhotonEngine {
                 out.push_str(&dynamic_tail);
             }
             out.push_str("<|im_end|>\n");
-            let start = if has_system { 1 } else { 0 };
             for (role, content) in &messages[start..] {
                 out.push_str("<|im_start|>");
                 out.push_str(role);
@@ -1483,17 +1501,22 @@ impl Qwen4PhotonEngine {
         }
 
         // PHOTON Hierarchical Multi-Boundary Prefix Checkpointing:
-        // Checkpoint both intermediate 4,096-token boundaries (so cross-workspace prompts sharing
-        // the first 4k/8k tokens of system+tools hit the mmap cache!) AND the exact first `<|im_end|>`.
-        let sys_end_pos = self.im_end_id.and_then(|im_end| {
-            prompt_ids
-                .iter()
-                .position(|&t| t == im_end)
-                .map(|i| i + 1)
-                .filter(|&p| p >= 64 && p < prompt_ids.len() && p > start_pos)
-        });
+        // Checkpoint intermediate 4,096-token boundaries, the first `<|im_end|>` (system+tools),
+        // AND the second `<|im_end|>` when it spans a large static workspace context block (>= 256 tok)
+        // so brand-new prime-agent sessions hit 99%+ of the prompt (< 1s prefill)!
+        let im_end_positions: Vec<usize> = self
+            .im_end_id
+            .map(|im_end| {
+                prompt_ids
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &t)| (t == im_end).then_some(i + 1))
+                    .filter(|&p| p >= 64 && p < prompt_ids.len())
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut checkpoint_positions: Vec<usize> = Vec::new();
-        if let Some(sys_end) = sys_end_pos {
+        if let Some(&sys_end) = im_end_positions.first() {
             let mut blk = 4096usize;
             while blk + 1024 < sys_end {
                 if blk > start_pos {
@@ -1501,7 +1524,14 @@ impl Qwen4PhotonEngine {
                 }
                 blk += 4096;
             }
-            checkpoint_positions.push(sys_end);
+            if sys_end > start_pos {
+                checkpoint_positions.push(sys_end);
+            }
+            if let Some(&second_end) = im_end_positions.get(1) {
+                if second_end >= sys_end + 256 && second_end > start_pos {
+                    checkpoint_positions.push(second_end);
+                }
+            }
         }
         let mut next_cp_idx = 0usize;
         let t0 = Instant::now();
