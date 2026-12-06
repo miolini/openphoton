@@ -27,8 +27,6 @@ struct UnpackIdx {
     uint i1_2;
     uint shift;
     uint fresh;
-    uint same_word; // 1 if i0 == i1 else 0 (branchless select!)
-    uint fast64;    // 1 if i0 + 1 < word_count (in-bounds 64-bit packed_ushort4 load for 98.4% of threads!)
 };
 
 inline UnpackIdx make_unpack_idx(uint n, uint tid) {
@@ -43,24 +41,14 @@ inline UnpackIdx make_unpack_idx(uint n, uint tid) {
     uint shift = (index1 + 1u) * 32u - bit2;
     uint i0 = (index0 >= word_count) ? (index0 - word_count) : index0;
     uint i1 = (index1 >= word_count) ? (index1 - word_count) : index1;
-    uint same_word = (i0 == i1) ? 1u : 0u;
-    uint fast64 = (i0 + 1u < word_count) ? 1u : 0u;
-    return UnpackIdx { i0 * 2u, i1 * 2u, shift, e1 - e0, same_word, fast64 };
+    return UnpackIdx { i0 * 2u, i1 * 2u, shift, e1 - e0 };
 }
 
 inline void unpack_pair_fast(device const ushort* words, UnpackIdx u, thread ushort& cw0, thread ushort& cw1) {
-    uint w0, w1;
-    if (u.fast64 != 0u) {
-        packed_ushort4 p = *(device const packed_ushort4*)(words + u.i0_2);
-        w0 = uint(p.x) | (uint(p.y) << 16);
-        uint w1_hi = uint(p.z) | (uint(p.w) << 16);
-        w1 = (u.same_word != 0u) ? w0 : w1_hi;
-    } else {
-        packed_ushort2 p0 = *(device const packed_ushort2*)(words + u.i0_2);
-        packed_ushort2 p1 = *(device const packed_ushort2*)(words + u.i1_2);
-        w0 = uint(p0.x) | (uint(p0.y) << 16);
-        w1 = uint(p1.x) | (uint(p1.y) << 16);
-    }
+    packed_ushort2 p0 = *(device const packed_ushort2*)(words + u.i0_2);
+    packed_ushort2 p1 = *(device const packed_ushort2*)(words + u.i1_2);
+    uint w0 = uint(p0.x) | (uint(p0.y) << 16);
+    uint w1 = uint(p1.x) | (uint(p1.y) << 16);
     ulong merged = (ulong(w0) << 32) | ulong(w1);
     uint funnel = uint(merged >> u.shift);
     cw0 = ushort((funnel >> u.fresh) & 0xFFFFu);
@@ -68,18 +56,10 @@ inline void unpack_pair_fast(device const ushort* words, UnpackIdx u, thread ush
 }
 
 inline ushort unpack_cw1_fast(device const ushort* words, UnpackIdx u) {
-    uint w0, w1;
-    if (u.fast64 != 0u) {
-        packed_ushort4 p = *(device const packed_ushort4*)(words + u.i0_2);
-        w0 = uint(p.x) | (uint(p.y) << 16);
-        uint w1_hi = uint(p.z) | (uint(p.w) << 16);
-        w1 = (u.same_word != 0u) ? w0 : w1_hi;
-    } else {
-        packed_ushort2 p0 = *(device const packed_ushort2*)(words + u.i0_2);
-        packed_ushort2 p1 = *(device const packed_ushort2*)(words + u.i1_2);
-        w0 = uint(p0.x) | (uint(p0.y) << 16);
-        w1 = uint(p1.x) | (uint(p1.y) << 16);
-    }
+    packed_ushort2 p0 = *(device const packed_ushort2*)(words + u.i0_2);
+    packed_ushort2 p1 = *(device const packed_ushort2*)(words + u.i1_2);
+    uint w0 = uint(p0.x) | (uint(p0.y) << 16);
+    uint w1 = uint(p1.x) | (uint(p1.y) << 16);
     ulong merged = (ulong(w0) << 32) | ulong(w1);
     return ushort(uint(merged >> u.shift) & 0xFFFFu);
 }

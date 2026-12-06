@@ -6,6 +6,18 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-06] Task 68: Fix Divergent `fast64` Unpack & 256-Col `lm_head` Register-Spill Regressions (**`30.5 tok/s`** 40L M=1, **`130.4 tok/s`** 72L M=256 Prefill, **`4,202 ms`** 72L Serial — All-Time Records!)
+- **Root Cause (Git Bisect across `a0adaf9..a81258d`):**
+  - `04471f3` (Task 55) added a runtime `if (u.fast64 != 0u)` + `packed_ushort4` branch in `unpack_pair_fast` and `unpack_cw1_fast`, causing per-tile warp divergence across all STQ matmuls (`32.86 -> 51.65 ms/tok`).
+  - `52eb080` (Task 57) doubled `stq_spec1_lmhead_m1` to 256 cols/TG (16 FP32 accumulators), causing register spilling on Apple M2 Pro (`lm_head 1.46 -> 4.69–8.14 ms/tok`).
+- **Fix:**
+  - Restored branchless 2× `packed_ushort2` `unpack_pair_fast` / `unpack_cw1_fast` in `kernels.metal` (`69.98 -> 35.04 ms/tok`, **`2.00×` faster**).
+  - Routed `lm_head` back to the 128-col/TG 8-accumulator `pipe_stq_spec1` in `metal_gpu.rs` (`35.04 -> 32.78 ms/tok`, **`30.5 tok/s`**).
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `32/32` workspace tests PASS.
+  - `diag_decode_profile_40l`: **`32.78 ms/tok` (`30.5 tok/s`)** (`30x_GDN=19.28ms`, `10x_Full=7.25ms`, `40x_MoE=20.70ms`, `lm_head=2.62ms`) — **`2.13×` faster** than `69.98 ms/tok`.
+  - `diag_qwen4_batched_prefill_parity`: exact top-1 `" Paris"` (`max_diff = 0.00041`), 72L serial **`4,202.1 ms`** (all-time record, vs `4,556.1 ms` at Task 53), 72L M=256 prefill **`130.4 tok/s`** (all-time record, vs `127.7 tok/s` at Task 53).
+
 ### [2026-12-06] Task 67 (100-Round Campaign — Phase 10, Rounds 91–100): Final `exp2` Audit, Dead `hadamard128_tg` Removal, Release Build & Live `prime-agent` Deployment (`max_diff = 0.00041`)
 - **Summary (Rounds 91–100 of 100):**
   - **R91–R94 & R96:** Replaced all remaining hot-path `exp()` calls with single-SFU `exp2()` across `gdn_recurrence_step_fast`, `full_attn_decode_gqa_reduce`, `full_attn_decode_gqa_reduce_prerot`, `stq_up_post_swiglu_down_prerot`, `moe_batch_up_swiglu_down_prerot`, `moe8_accum_and_hc_write`, `silu_mul_f32`, and `silu_inplace_f32`.

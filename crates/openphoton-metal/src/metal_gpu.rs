@@ -991,27 +991,6 @@ impl MetalGpuContext {
             mask,
             ksplit: ksplit as u32,
         };
-        if ksplit == 1 && m == 1 && out_dim >= 16384 && out_dim.is_multiple_of(256) {
-            enc.set_compute_pipeline_state(&self.pipe_stq_spec1_lmhead);
-            enc.set_input_buffer(0, Some(sc_buf), 0);
-            enc.set_input_buffer(1, Some(trellis_buf), trellis_off);
-            enc.set_input_buffer(2, Some(svh_buf), svh_off);
-            enc.set_output_buffer(3, Some(y_buf), y_off);
-            enc.set_bytes(4, &sp);
-            enc.dispatch_thread_groups(
-                MTLSize {
-                    width: out_dim / 256,
-                    height: 1,
-                    depth: 1,
-                },
-                MTLSize {
-                    width: 128,
-                    height: 1,
-                    depth: 1,
-                },
-            );
-            return 1;
-        }
         if ksplit == 1 {
             enc.set_compute_pipeline_state(&self.pipe_stq_spec1);
             enc.set_input_buffer(0, Some(sc_buf), 0);
@@ -1244,27 +1223,6 @@ impl MetalGpuContext {
             mask,
             ksplit: ksplit as u32,
         };
-        if ksplit == 1 && m == 1 && out_dim >= 16384 && out_dim.is_multiple_of(256) {
-            enc.set_compute_pipeline_state(&self.pipe_stq_spec1_lmhead);
-            enc.set_input_buffer(0, Some(sc_buf), 0);
-            enc.set_input_buffer(1, Some(trellis_buf), trellis_off);
-            enc.set_input_buffer(2, Some(svh_buf), svh_off);
-            enc.set_output_buffer(3, Some(y_buf), y_off);
-            enc.set_bytes(4, &sp);
-            enc.dispatch_thread_groups(
-                MTLSize {
-                    width: out_dim / 256,
-                    height: 1,
-                    depth: 1,
-                },
-                MTLSize {
-                    width: 128,
-                    height: 1,
-                    depth: 1,
-                },
-            );
-            return;
-        }
         if ksplit == 1 {
             enc.set_compute_pipeline_state(&self.pipe_stq_spec1);
             enc.set_input_buffer(0, Some(sc_buf), 0);
