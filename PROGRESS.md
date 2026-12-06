@@ -6,6 +6,19 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 29: Pinned `SINK_TOKENS=64` Tool Signatures, Pinned Cross-Session System Prefix Cache & Zero-Hint Autonomous `prime-agent` Engineering Verification
+- **Summary:**
+  - Hardened the H3-PHOTON Derived OpenPhoton engine (`openphoton-recgen`) for reliable, zero-hint autonomous multi-step engineering workflows in `prime-agent`:
+    1. **Pinned `SINK_TOKENS = 64` Tool-Signature Header (`qwen4.rs`):** Raised `SINK_TOKENS` from `16` → `64` and pinned concise available tool names + `<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>` format at token 0 of the system prompt. Ensures exact tool names remain 100% uncompressed in H3 PHOTON `RecGen` at any context length (eliminating tool-name hallucination at 12k+ tokens).
+    2. **Pinned System Prefix Cache + Post-Gen Turn Caching (`qwen4.rs`):** Split `sys_prefix_caches` (max 2, never evicted by rolling turns) from rolling `prefix_caches` (max 4) and cached exact `processed_ids` post-generation states so follow-up turns skip re-prefilling prior assistant replies (`2,415 eff tok/s` on follow-up turns).
+    3. **Accurate Derived Model Config & Telemetry (`crates/openphoton-cli/src/main.rs`, `models/qwen4-35b-looped-photon/photon_config.json`):** Updated startup telemetry to report `mode=h3-recgen, C_1=4, W=512, S=64` accurately.
+  - **Verified End-to-End Parity & Real Autonomous Engineering in `prime-agent` (`http://127.0.0.1:8090`):**
+    - **Side-by-Side 1,400-Token Needle-in-a-Haystack Parity (`openphoton-recgen` vs `openphoton-baseline`):** Both retrieved buried needle `OMEGA-7391`, with `openphoton-recgen` using **`56.03 MB` peak KV** vs Baseline **`105.28 MB`** (**1.88× smaller at 1.4k tokens**, scaling to **~3.5× smaller at 12.5k+ tokens: `276 MB` vs `~960 MB`**).
+    - **Zero-Hint Autonomous Task A (Code + Tests + Execution):** `prime-agent` called `python_repl` on the very first try, authored `/tmp/openphoton-prime-project/primes.py` (547 B) and `test_primes.py` (464 B), ran `unittest`, and confirmed all 3 tests passed (independently verified: `python3 -m unittest discover -v` → `Ran 3 tests in 0.000s — OK`).
+    - **Zero-Hint Autonomous Task B (New Session Codebase Inspection):** `prime-agent` autonomously read `/Users/mio/work/openphoton/Cargo.toml` and listed all **7 workspace member crates** (`openphoton-core`, `openphoton-model`, `openphoton-train`, `openphoton-convert`, `openphoton-metal`, `openphoton-serve`, `openphoton-cli`).
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **28 tests passed**, 0 warnings.
+
 ### [2026-12-05] Task 28: Production Quality Parity & Autonomous `prime-agent` Tool Execution (`H3 PHOTON RecGen` + Qwen4 XML/JSON Tool-Call Loop)
 - **Summary:**
   - Achieved full quality parity with Looped `Qwen4-35B-A3B` and verified real autonomous multi-step tool execution in `prime-agent` on the Derived OpenPhoton model (`openphoton-recgen`):

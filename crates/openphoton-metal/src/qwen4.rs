@@ -33,7 +33,7 @@ use crate::qwen4_gpu::{
 };
 use crate::stq::{mlx_affine_8bit_row, pair1_w16_params};
 
-const SINK_TOKENS: usize = 16;
+const SINK_TOKENS: usize = 64;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct LoopManifest {
@@ -391,7 +391,9 @@ struct RuntimeState {
     scratch: GpuScratch,
     prefill: PrefillScratch,
     gdn_states: HashMap<(usize, usize), GpuGdnState>,
-    /// Multi-entry prefix cache (keeps system-prompt checkpoint + recent turn snapshots, max 4).
+    /// Pinned system-prompt + tools prefix checkpoints (max 2; never evicted by rolling turns!).
+    sys_prefix_caches: Vec<PrefixCacheEntry>,
+    /// Multi-entry rolling turn prefix cache (keeps recent prompt & post-gen snapshots, max 4).
     prefix_caches: Vec<PrefixCacheEntry>,
 }
 
@@ -562,6 +564,7 @@ impl Qwen4PhotonEngine {
                 scratch,
                 prefill,
                 gdn_states,
+                sys_prefix_caches: Vec::new(),
                 prefix_caches: Vec::new(),
             }),
             prefix_cache_hits: AtomicU64::new(0),
@@ -582,14 +585,43 @@ impl Qwen4PhotonEngine {
         let mut out = String::new();
         let has_system = messages.first().is_some_and(|(r, _)| r == "system");
         if let Some(tools) = tools_json {
+            // Pin concise tool names at the very top of the system prompt (inside SINK_TOKENS=64)
+            // so H3 PHOTON RecGen preserves exact tool signatures at 100% resolution at any context length!
+            let mut tool_names = Vec::new();
+            let mut rem = tools;
+            while let Some(idx) = rem.find("\"name\"") {
+                let after = &rem[idx + 6..];
+                if let Some(colon) = after.find(':') {
+                    let v = after[colon + 1..].trim_start();
+                    if let Some(rest_q) = v.strip_prefix('"') {
+                        if let Some(end_q) = rest_q.find('"') {
+                            let name = &rest_q[..end_q];
+                            if !name.is_empty() && !tool_names.contains(&name.to_string()) {
+                                tool_names.push(name.to_string());
+                            }
+                            rem = &rest_q[end_q + 1..];
+                            continue;
+                        }
+                    }
+                }
+                rem = after;
+            }
+            let pin_header = if tool_names.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "Available tools: {}. Always call ONLY these exact tool names using <tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>.\n\n",
+                    tool_names.join(", ")
+                )
+            };
             let sys_body = if has_system {
                 format!(
-                    "{}\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{{\"name\": <function-name>, \"arguments\": <args-json-object>}}\n</tool_call>",
+                    "{pin_header}{}\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{}\n</tools>\n\nFor each function call, return a function call within <tool_call></tool_call> XML tags:\n<tool_call>\n<function=FUNCTION_NAME>\n<parameter=PARAM_NAME>\nPARAM_VALUE\n</parameter>\n</function>\n</tool_call>",
                     messages[0].1, tools
                 )
             } else {
                 format!(
-                    "You are a helpful assistant.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{{\"name\": <function-name>, \"arguments\": <args-json-object>}}\n</tool_call>",
+                    "{pin_header}You are a helpful assistant.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{}\n</tools>\n\nFor each function call, return a function call within <tool_call></tool_call> XML tags:\n<tool_call>\n<function=FUNCTION_NAME>\n<parameter=PARAM_NAME>\nPARAM_VALUE\n</parameter>\n</function>\n</tool_call>",
                     tools
                 )
             };
@@ -1004,23 +1036,34 @@ impl Qwen4PhotonEngine {
         }
         let mut ple_state = PleState::new(self.eos_token_id);
 
-        // Find longest matching prefix cache entry (hits BOTH multi-turn continuation AND system+tools checkpoint!)
+        // Find longest matching prefix cache entry across BOTH pinned system checkpoints & rolling turns!
         let mut start_pos = 0usize;
         let mut last_logits: Option<Vec<f32>> = None;
         let best_match = rt
-            .prefix_caches
+            .sys_prefix_caches
             .iter()
             .enumerate()
-            .filter(|(_, c)| {
+            .map(|(i, c)| (true, i, c))
+            .chain(
+                rt.prefix_caches
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| (false, i, c)),
+            )
+            .filter(|(_, _, c)| {
                 c.mode == mode
                     && prompt_ids.len() >= c.prompt_ids.len()
                     && prompt_ids[..c.prompt_ids.len()] == c.prompt_ids[..]
                     && (c.prompt_ids.len() < prompt_ids.len() || !c.first_logits.is_empty())
             })
-            .max_by_key(|(_, c)| c.prompt_ids.len())
-            .map(|(i, _)| i);
-        if let Some(idx) = best_match {
-            let cached = &rt.prefix_caches[idx];
+            .max_by_key(|(_, _, c)| c.prompt_ids.len())
+            .map(|(is_sys, i, _)| (is_sys, i));
+        if let Some((is_sys, idx)) = best_match {
+            let cached = if is_sys {
+                &rt.sys_prefix_caches[idx]
+            } else {
+                &rt.prefix_caches[idx]
+            };
             ple_state = cached.ple_state.clone();
             attn_caches = cached.attn_caches.clone();
             for (key, (conv, s)) in &cached.gdn_snapshots {
@@ -1116,11 +1159,13 @@ impl Qwen4PhotonEngine {
                 });
             }
             if !on_progress(pos, prompt_ids.len()) {
-                // Even if client disconnected mid-prefill, keep any system checkpoint we already completed!
+                // Even if client disconnected mid-prefill, pin any system checkpoint we already completed!
                 if let Some(cp_entry) = sys_checkpoint_entry.take() {
-                    rt.prefix_caches.push(cp_entry);
-                    if rt.prefix_caches.len() > 4 {
-                        rt.prefix_caches.remove(0);
+                    rt.sys_prefix_caches
+                        .retain(|c| !(c.mode == mode && c.prompt_ids == cp_entry.prompt_ids));
+                    rt.sys_prefix_caches.push(cp_entry);
+                    if rt.sys_prefix_caches.len() > 2 {
+                        rt.sys_prefix_caches.remove(0);
                     }
                 }
                 return Err("client disconnected during prefill".to_string());
@@ -1147,9 +1192,12 @@ impl Qwen4PhotonEngine {
             None
         };
         if let Some(cp_entry) = sys_checkpoint_entry {
-            rt.prefix_caches
+            rt.sys_prefix_caches
                 .retain(|c| !(c.mode == mode && c.prompt_ids == cp_entry.prompt_ids));
-            rt.prefix_caches.push(cp_entry);
+            rt.sys_prefix_caches.push(cp_entry);
+            while rt.sys_prefix_caches.len() > 2 {
+                rt.sys_prefix_caches.remove(0);
+            }
         }
         if let Some(entry) = full_entry {
             rt.prefix_caches
@@ -1162,6 +1210,7 @@ impl Qwen4PhotonEngine {
 
         let mut rng = Rng::seed_from_u64(sampling.seed);
         let mut recent: Vec<u32> = prompt_ids.to_vec();
+        let mut processed_ids: Vec<u32> = prompt_ids.to_vec();
         let mut next_tok = sample_next_token(
             last_logits.as_deref().ok_or("missing prefill logits")?,
             &recent,
@@ -1225,7 +1274,30 @@ impl Qwen4PhotonEngine {
                     &mut attn_caches,
                 )?
                 .ok_or("missing decode logits")?;
+            processed_ids.push(next_tok);
             next_tok = sample_next_token(&logits, &recent, sampling, &mut rng);
+        }
+
+        // Save post-generation state (`processed_ids`) so multi-turn follow-ups skip re-prefilling our own reply!
+        if processed_ids.len() > prompt_ids.len() + 3 {
+            let mut gdn_snapshots = HashMap::with_capacity(rt.gdn_states.len());
+            for (&k, gs) in &rt.gdn_states {
+                gdn_snapshots.insert(k, gs.snapshot());
+            }
+            let post_entry = PrefixCacheEntry {
+                prompt_ids: processed_ids,
+                mode,
+                ple_state,
+                gdn_snapshots,
+                attn_caches: attn_caches.clone(),
+                first_logits: Vec::new(),
+            };
+            rt.prefix_caches
+                .retain(|c| !(c.mode == mode && c.prompt_ids == post_entry.prompt_ids));
+            rt.prefix_caches.push(post_entry);
+            while rt.prefix_caches.len() > 4 {
+                rt.prefix_caches.remove(0);
+            }
         }
 
         let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;

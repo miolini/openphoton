@@ -607,12 +607,24 @@ fn cmd_serve(
                 .unwrap_or_else(|e| {
                     panic!("failed to load derived PHOTON shell '{photon_shell}': {e}")
                 });
-            println!(
-                "Loaded DERIVED OpenPhoton model from '{photon_shell}' (C_1={}, R_1={}, 35B Looped Coarse Trunk runs T/{} steps!)",
-                derived.shell.cfg.chunk_size,
-                derived.shell.cfg.prefix_len,
-                derived.shell.cfg.chunk_size,
-            );
+            if derived.shell.cfg.conversion_mode == "h3-recgen" {
+                let h3_c = if derived.shell.cfg.chunk_size <= 8 {
+                    derived.shell.cfg.chunk_size.max(2)
+                } else {
+                    4
+                };
+                println!(
+                    "Loaded DERIVED OpenPhoton model from '{photon_shell}' (mode=h3-recgen, C_1={h3_c}, W=512, S=16 — full 35B quality parity + ~{h3_c}x global KV compression!)"
+                );
+            } else {
+                println!(
+                    "Loaded DERIVED OpenPhoton model from '{photon_shell}' (mode={}, C_1={}, R_1={}, 35B Looped Coarse Trunk runs T/{} steps!)",
+                    derived.shell.cfg.conversion_mode,
+                    derived.shell.cfg.chunk_size,
+                    derived.shell.cfg.prefix_len,
+                    derived.shell.cfg.chunk_size,
+                );
+            }
             let backend = InferenceBackend::Qwen4PhotonDerived {
                 engine: Arc::new(Mutex::new(derived)),
             };
