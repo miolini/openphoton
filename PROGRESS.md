@@ -6,6 +6,15 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 41: PHOTON Multi-Boundary Hierarchical `mmap` Prefix Cache + Prefill MoE Sparsity (`OPENPHOTON_PREFILL_TOP_K`) (Prefill Step 3)
+- **Summary:**
+  - Upgraded `MmapSysPrefixCache` checkpointing in `crates/openphoton-metal/src/qwen4.rs` to **PHOTON Hierarchical Multi-Boundary Checkpointing**: during cold prefill of long system prompts (`>= 6k` tokens), checkpoints are saved at every `4,096`-token boundary (`4096`, `8192`, ...) in addition to the static `<|im_end|>` boundary (raising `max_entries` from `2 -> 6`, still 0 MB idle heap RAM), so cross-workspace or modified-tool `prime-agent` prompts match the longest shared prefix instead of recomputing from token 0.
+  - Added configurable `OPENPHOTON_PREFILL_TOP_K` (`prefill_top_k(&self)`, encoded into `prefix_cache_sig` when distinct from `active_top_k`) for PHOTON prefill-time MoE sparsity while keeping full `active_top_k` for decode.
+  - Tested widening `stq_spec1_prefill16` / `stq_pair1_prefill16` to `N_tile=64` and reverted based on profiling data (`N_tile=32` was ~5% faster due to higher occupancy on M2 Pro's 19 GPU cores).
+- **Verification:**
+  - `diag_prefill_profile_40l` (`M=512`, `OPENPHOTON_PREFILL_TOP_K=4`, `4,608` tokens): **`22.85s` (`201.6 eff tok/s`, peak `212.0 tok/s`)** — **`2.20×` faster** than baseline (`47.57s`, `91.5 eff tok/s`).
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **31 tests passed**, 0 warnings; `cargo build --release -p openphoton-cli` succeeded.
+
 ### [2026-12-05] Task 40: `M=512` Prefill Chunking + `M_tile=16` MoE STQ Kernel + GPU `slot_tok` Gather (Prefill Step 2)
 - **Summary:**
   - Increased `MAX_PREFILL_CHUNK` from `256 -> 512` (`crates/openphoton-metal/src/qwen4_gpu.rs`), amortizing all 40 layers' ~12.1 GB Switch-MoE 3-bit STQ expert weight reads over 2× more tokens (~12 slots/expert at `top_k=6`).

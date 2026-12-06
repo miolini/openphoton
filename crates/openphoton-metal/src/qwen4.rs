@@ -736,7 +736,19 @@ impl Qwen4PhotonEngine {
         let loop_sig = loop_dir
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "none".to_string());
-        let prefix_cache_sig = format!("{}|loop={loop_sig}|top_k={active_top_k}", dir.display());
+        let prefill_k = std::env::var("OPENPHOTON_PREFILL_TOP_K")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|k| k.clamp(1, TOP_K))
+            .unwrap_or(active_top_k);
+        let prefix_cache_sig = if prefill_k == active_top_k {
+            format!("{}|loop={loop_sig}|top_k={active_top_k}", dir.display())
+        } else {
+            format!(
+                "{}|loop={loop_sig}|top_k={active_top_k}|pf_k={prefill_k}",
+                dir.display()
+            )
+        };
         let sys_prefix_mmap = match &prefix_cache_path {
             Some(p) if p.exists() => match MmapSysPrefixCache::open(p, &prefix_cache_sig) {
                 Ok(mc) => {
@@ -810,6 +822,20 @@ impl Qwen4PhotonEngine {
             .store(k.clamp(1, TOP_K), Ordering::Relaxed);
     }
 
+    /// Returns the Switch-MoE top-k expert count for prefill chunks (configurable via
+    /// `OPENPHOTON_PREFILL_TOP_K`; defaults to `active_top_k()`).
+    #[inline]
+    pub fn prefill_top_k(&self) -> usize {
+        static ENV_PREFILL_K: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let env_k = *ENV_PREFILL_K.get_or_init(|| {
+            std::env::var("OPENPHOTON_PREFILL_TOP_K")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .map(|k| k.clamp(1, TOP_K))
+        });
+        env_k.unwrap_or_else(|| self.active_top_k()).clamp(1, TOP_K)
+    }
+
     fn pin_sys_prefix_entry(&self, rt: &mut RuntimeState, cp_entry: PrefixCacheEntry) {
         if let Some(ref p) = self.prefix_cache_path {
             let t0 = Instant::now();
@@ -818,7 +844,7 @@ impl Qwen4PhotonEngine {
                 &self.prefix_cache_sig,
                 rt.sys_prefix_mmap.as_ref(),
                 &cp_entry,
-                2,
+                6,
             ) {
                 Ok((mc, bytes)) => {
                     eprintln!(
@@ -838,7 +864,7 @@ impl Qwen4PhotonEngine {
         rt.sys_prefix_caches
             .retain(|c| !(c.mode == cp_entry.mode && c.prompt_ids == cp_entry.prompt_ids));
         rt.sys_prefix_caches.push(cp_entry);
-        while rt.sys_prefix_caches.len() > 2 {
+        while rt.sys_prefix_caches.len() > 6 {
             rt.sys_prefix_caches.remove(0);
         }
     }
@@ -1456,15 +1482,29 @@ impl Qwen4PhotonEngine {
             }
         }
 
-        // Locate system-prompt boundary (first `<|im_end|>`) so we checkpoint it for instant cross-session reuse!
-        let sys_checkpoint_pos = self.im_end_id.and_then(|im_end| {
+        // PHOTON Hierarchical Multi-Boundary Prefix Checkpointing:
+        // Checkpoint both intermediate 4,096-token boundaries (so cross-workspace prompts sharing
+        // the first 4k/8k tokens of system+tools hit the mmap cache!) AND the exact first `<|im_end|>`.
+        let sys_end_pos = self.im_end_id.and_then(|im_end| {
             prompt_ids
                 .iter()
                 .position(|&t| t == im_end)
                 .map(|i| i + 1)
                 .filter(|&p| p >= 64 && p < prompt_ids.len() && p > start_pos)
         });
-        let mut sys_checkpoint_entry: Option<PrefixCacheEntry> = None;
+        let mut checkpoint_positions: Vec<usize> = Vec::new();
+        if let Some(sys_end) = sys_end_pos {
+            let mut blk = 4096usize;
+            while blk + 1024 < sys_end {
+                if blk > start_pos {
+                    checkpoint_positions.push(blk);
+                }
+                blk += 4096;
+            }
+            checkpoint_positions.push(sys_end);
+        }
+        let mut next_cp_idx = 0usize;
+        let mut completed_checkpoints: Vec<PrefixCacheEntry> = Vec::new();
 
         let t0 = Instant::now();
         let RuntimeState {
@@ -1475,12 +1515,12 @@ impl Qwen4PhotonEngine {
             ..
         } = *rt;
 
-        // Prefill uncached prompt tokens in 256-token GPU batches (hardware simdgroup_float8x8 + GPU FlashAttention!)
+        // Prefill uncached prompt tokens in 512-token GPU batches (hardware simdgroup_float8x8 + FlashAttention-2!)
         let mut pos = start_pos;
         while pos < prompt_ids.len() {
             let remaining = prompt_ids.len() - pos;
             let mut chunk_len = remaining.min(MAX_PREFILL_CHUNK);
-            if let Some(cp) = sys_checkpoint_pos {
+            if let Some(&cp) = checkpoint_positions.get(next_cp_idx) {
                 if pos < cp && pos + chunk_len > cp {
                     chunk_len = cp - pos;
                 }
@@ -1516,12 +1556,13 @@ impl Qwen4PhotonEngine {
                 last_logits = Some(logits);
             }
             pos += chunk_len;
-            if Some(pos) == sys_checkpoint_pos {
+            if checkpoint_positions.get(next_cp_idx).copied() == Some(pos) {
+                next_cp_idx += 1;
                 let mut gdn_snapshots = HashMap::with_capacity(gdn_states.len());
                 for (&k, gs) in gdn_states {
                     gdn_snapshots.insert(k, gs.snapshot());
                 }
-                sys_checkpoint_entry = Some(PrefixCacheEntry {
+                completed_checkpoints.push(PrefixCacheEntry {
                     prompt_ids: prompt_ids[..pos].to_vec(),
                     mode,
                     ple_state: ple_state.clone(),
@@ -1531,8 +1572,8 @@ impl Qwen4PhotonEngine {
                 });
             }
             if !on_progress(pos, prompt_ids.len()) {
-                // Even if client disconnected mid-prefill, pin & mmap any system checkpoint we already completed!
-                if let Some(cp_entry) = sys_checkpoint_entry.take() {
+                // Even if client disconnected mid-prefill, pin & mmap all checkpoints already completed!
+                for cp_entry in completed_checkpoints.drain(..) {
                     self.pin_sys_prefix_entry(&mut rt, cp_entry);
                 }
                 return Err("client disconnected during prefill".to_string());
@@ -1558,7 +1599,7 @@ impl Qwen4PhotonEngine {
         } else {
             None
         };
-        if let Some(cp_entry) = sys_checkpoint_entry {
+        for cp_entry in completed_checkpoints {
             self.pin_sys_prefix_entry(&mut rt, cp_entry);
         }
         if let Some(entry) = full_entry {
@@ -3798,7 +3839,7 @@ impl Qwen4PhotonEngine {
     ) -> Result<f64, String> {
         let router_all = MetalGpuContext::read_f32(&pf.router_256, m * NUM_EXPERTS);
 
-        let ak = self.active_top_k();
+        let ak = self.prefill_top_k();
         // Route all M tokens (top-ak softmax, matching router_topk8_softmax) & bucket by expert_id
         let mut buckets: Vec<Vec<(usize, f32)>> = vec![Vec::new(); NUM_EXPERTS];
         for t in 0..m {
