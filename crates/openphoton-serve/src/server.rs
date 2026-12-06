@@ -427,7 +427,157 @@ fn extract_raw_tools_json(body: &str) -> Option<String> {
     None
 }
 
-/// Parses Qwen4 `<tool_call>{"name": ..., "arguments": ...}</tool_call>` blocks from model output.
+/// Escapes raw unescaped newlines/tabs inside JSON string literals so models that emit
+/// multiline code inside `"command": "...\n..."` still parse cleanly as valid JSON.
+fn sanitize_json_string_newlines(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut in_str = false;
+    let mut esc = false;
+    for ch in s.chars() {
+        if in_str {
+            if esc {
+                out.push(ch);
+                esc = false;
+            } else if ch == '\\' {
+                out.push(ch);
+                esc = true;
+            } else if ch == '"' {
+                out.push(ch);
+                in_str = false;
+            } else if ch == '\n' {
+                out.push_str("\\n");
+            } else if ch == '\r' {
+                out.push_str("\\r");
+            } else if ch == '\t' {
+                out.push_str("\\t");
+            } else {
+                out.push(ch);
+            }
+        } else {
+            if ch == '"' {
+                in_str = true;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Tries to parse a JSON tool-call object `{"name": "...", "arguments": {...}}`.
+fn parse_json_tool_call_obj(block: &str) -> Option<(String, String)> {
+    let clean = sanitize_json_string_newlines(block.trim());
+    let jv = parse_json(&clean).ok()?;
+    let name = jv.get("name").and_then(|v| v.as_str())?;
+    if name.is_empty() {
+        return None;
+    }
+    let args = if let Some(a_str) = jv.get("arguments").and_then(|v| v.as_str()) {
+        a_str.to_string()
+    } else if let Some(idx) = clean.find("\"arguments\"") {
+        let tail = &clean[idx + 11..];
+        if let Some(colon) = tail.find(':') {
+            let val_part = tail[colon + 1..].trim();
+            // Extract balanced `{...}` object for arguments
+            if let Some(obj_start) = val_part.find('{') {
+                let obj_s = &val_part[obj_start..];
+                let mut depth = 0i32;
+                let mut in_str = false;
+                let mut esc = false;
+                let mut end_idx = None;
+                for (i, ch) in obj_s.char_indices() {
+                    if in_str {
+                        if esc {
+                            esc = false;
+                        } else if ch == '\\' {
+                            esc = true;
+                        } else if ch == '"' {
+                            in_str = false;
+                        }
+                        continue;
+                    }
+                    match ch {
+                        '"' => in_str = true,
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                end_idx = Some(i);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                end_idx
+                    .map(|ei| obj_s[..=ei].to_string())
+                    .unwrap_or_else(|| "{}".to_string())
+            } else {
+                "{}".to_string()
+            }
+        } else {
+            "{}".to_string()
+        }
+    } else {
+        "{}".to_string()
+    };
+    Some((name.to_string(), args))
+}
+
+/// Parses Qwen4 XML `<function=NAME><parameter=KEY>VALUE</parameter>...</function>` into `(name, json_args)`.
+fn parse_qwen4_xml_function(block: &str) -> Option<(String, String)> {
+    let f_start = block.find("<function=")?;
+    let after_eq = &block[f_start + "<function=".len()..];
+    let gt = after_eq.find('>')?;
+    let name = after_eq[..gt].trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let body_start = &after_eq[gt + 1..];
+    let body = match body_start.find("</function>") {
+        Some(end) => &body_start[..end],
+        None => body_start,
+    };
+    let mut kv_pairs = Vec::new();
+    let mut rem = body;
+    while let Some(p_start) = rem.find("<parameter=") {
+        let after_p = &rem[p_start + "<parameter=".len()..];
+        let Some(p_gt) = after_p.find('>') else {
+            break;
+        };
+        let key = after_p[..p_gt].trim();
+        let val_rest = &after_p[p_gt + 1..];
+        let (val_raw, next_rem) = match val_rest.find("</parameter>") {
+            Some(p_end) => (
+                &val_rest[..p_end],
+                &val_rest[p_end + "</parameter>".len()..],
+            ),
+            None => (val_rest, ""),
+        };
+        // Strip single leading/trailing newline that Qwen4 emits around parameter values
+        let val = val_raw
+            .strip_prefix('\n')
+            .unwrap_or(val_raw)
+            .strip_suffix('\n')
+            .unwrap_or(val_raw.strip_prefix('\n').unwrap_or(val_raw));
+        // If `val` is already valid JSON boolean/number/array/object, keep it raw; otherwise quote as JSON string
+        let json_val = if matches!(val, "true" | "false" | "null")
+            || val.parse::<i64>().is_ok()
+            || ((val.starts_with('{') && val.ends_with('}'))
+                || (val.starts_with('[') && val.ends_with(']')))
+                && parse_json(val).is_ok()
+        {
+            val.to_string()
+        } else {
+            escape_json_str(val)
+        };
+        kv_pairs.push(format!("{}:{}", escape_json_str(key), json_val));
+        rem = next_rem;
+    }
+    Some((name, format!("{{{}}}", kv_pairs.join(","))))
+}
+
+/// Parses Qwen4 `<tool_call>...</tool_call>` (both JSON and `<function=...>` XML) and bare
+/// `<function=...>...</function>` blocks from model output.
 fn parse_qwen4_tool_calls(raw: &str) -> (String, Vec<(String, String)>) {
     let mut content = String::new();
     let mut calls = Vec::new();
@@ -437,32 +587,92 @@ fn parse_qwen4_tool_calls(raw: &str) -> (String, Vec<(String, String)>) {
         let after_start = &rest[start + "<tool_call>".len()..];
         if let Some(end) = after_start.find("</tool_call>") {
             let block = after_start[..end].trim();
-            if let Ok(jv) = parse_json(block) {
-                if let Some(name) = jv.get("name").and_then(|v| v.as_str()) {
-                    let args = if let Some(a_str) = jv.get("arguments").and_then(|v| v.as_str()) {
-                        a_str.to_string()
-                    } else if let Some(idx) = block.find("\"arguments\"") {
-                        let tail = &block[idx + 11..];
-                        if let Some(colon) = tail.find(':') {
-                            let val_part = tail[colon + 1..].trim();
-                            val_part.trim_end_matches('}').trim().to_string() + "}"
-                        } else {
-                            "{}".to_string()
-                        }
-                    } else {
-                        "{}".to_string()
-                    };
-                    calls.push((name.to_string(), args));
-                }
+            if let Some(xml_call) = parse_qwen4_xml_function(block) {
+                calls.push(xml_call);
+            } else if let Some(json_call) = parse_json_tool_call_obj(block) {
+                calls.push(json_call);
             }
             rest = &after_start[end + "</tool_call>".len()..];
         } else {
-            content.push_str(&rest[start..]);
+            // Unclosed `<tool_call>` with complete `<function=...>...</function>`
+            if let Some(xml_call) = parse_qwen4_xml_function(after_start) {
+                calls.push(xml_call);
+                rest = "";
+            } else {
+                content.push_str(&rest[start..]);
+                rest = "";
+            }
+            break;
+        }
+    }
+    // Also parse any bare `<function=...>...</function>` blocks in remaining text
+    while let Some(f_start) = rest.find("<function=") {
+        content.push_str(&rest[..f_start]);
+        let after_f = &rest[f_start..];
+        if let Some(f_end) = after_f.find("</function>") {
+            let block = &after_f[..f_end + "</function>".len()];
+            if let Some(xml_call) = parse_qwen4_xml_function(block) {
+                calls.push(xml_call);
+            }
+            rest = &after_f[f_end + "</function>".len()..];
+        } else {
+            content.push_str(after_f);
             rest = "";
             break;
         }
     }
     content.push_str(rest);
+    // Fallback: if no tagged tool calls were found, check for bare `{"name": ..., "arguments": ...}`
+    if calls.is_empty() && content.contains("\"name\"") && content.contains("\"arguments\"") {
+        let mut clean_content = String::new();
+        let mut rem = content.as_str();
+        while let Some(brace) = rem.find('{') {
+            clean_content.push_str(&rem[..brace]);
+            let cand = &rem[brace..];
+            let mut depth = 0i32;
+            let mut in_str = false;
+            let mut esc = false;
+            let mut end_idx = None;
+            for (i, ch) in cand.char_indices() {
+                if in_str {
+                    if esc {
+                        esc = false;
+                    } else if ch == '\\' {
+                        esc = true;
+                    } else if ch == '"' {
+                        in_str = false;
+                    }
+                    continue;
+                }
+                match ch {
+                    '"' => in_str = true,
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end_idx = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(ei) = end_idx {
+                let obj_str = &cand[..=ei];
+                if let Some(tc) = parse_json_tool_call_obj(obj_str) {
+                    calls.push(tc);
+                    rem = &cand[ei + 1..];
+                    continue;
+                }
+            }
+            clean_content.push('{');
+            rem = &cand[1..];
+        }
+        clean_content.push_str(rem);
+        if !calls.is_empty() {
+            return (clean_content.trim().to_string(), calls);
+        }
+    }
     (content.trim().to_string(), calls)
 }
 
@@ -489,6 +699,28 @@ fn extract_messages(req: &JsonValue) -> Vec<(String, String)> {
                                 text.push('\n');
                             }
                             text.push_str(t);
+                        }
+                    }
+                }
+            }
+            // Reconstruct Qwen4 `<tool_call>` blocks from OpenAI assistant `tool_calls` arrays
+            // so multi-step autonomous tool loops preserve exact call history!
+            if role == "assistant" {
+                if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) {
+                    for tc in tcs {
+                        if let Some(f) = tc.get("function") {
+                            let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                            let args = f.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}");
+                            if !name.is_empty() {
+                                if !text.is_empty() {
+                                    text.push('\n');
+                                }
+                                text.push_str(&format!(
+                                    "<tool_call>\n{{\"name\": {}, \"arguments\": {}}}\n</tool_call>",
+                                    escape_json_str(name),
+                                    args
+                                ));
+                            }
                         }
                     }
                 }
@@ -968,9 +1200,36 @@ fn handle_chat_completions(
                 let hb = format!(": prefill {done}/{total}\n\n");
                 stream_hb.write_all(hb.as_bytes()).is_ok() && stream_hb.flush().is_ok()
             };
+            let mut in_tool_call = false;
             let mut on_tok = |delta: &str| {
-                if has_tools && delta.contains("<tool_call>") {
-                    return true;
+                if has_tools {
+                    if delta.contains("<tool_call>") || delta.contains("<function=") {
+                        in_tool_call = true;
+                        let tag = if delta.contains("<tool_call>") {
+                            "<tool_call>"
+                        } else {
+                            "<function="
+                        };
+                        if let Some(before) = delta.split(tag).next() {
+                            if !before.is_empty() {
+                                let chunk = format!(
+                                    "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
+                                    escape_json_str(&id),
+                                    escape_json_str(model_id),
+                                    escape_json_str(before),
+                                );
+                                let _ = stream.write_all(chunk.as_bytes());
+                                let _ = stream.flush();
+                            }
+                        }
+                        return true;
+                    }
+                    if in_tool_call {
+                        if delta.contains("</tool_call>") || delta.contains("</function>") {
+                            in_tool_call = false;
+                        }
+                        return true;
+                    }
                 }
                 let chunk = format!(
                     "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
@@ -1564,6 +1823,22 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "bash");
         assert!(calls[0].1.contains("\"cmd\""));
+
+        // Qwen4 XML `<function=NAME><parameter=KEY>VALUE</parameter></function>` format
+        let xml_raw = "<tool_call>\n<function=python_repl>\n<parameter=code>\nprint(1 + 2)\n</parameter>\n</function>\n</tool_call>";
+        let (xml_c, xml_calls) = parse_qwen4_tool_calls(xml_raw);
+        assert!(xml_c.is_empty());
+        assert_eq!(xml_calls.len(), 1);
+        assert_eq!(xml_calls[0].0, "python_repl");
+        assert_eq!(xml_calls[0].1, r#"{"code":"print(1 + 2)"}"#);
+
+        // Bare JSON tool call with raw unescaped newlines inside string literal
+        let bare_raw = "Let me run it:\n{\"name\": \"bash\", \"arguments\": {\"command\": \"python3 -c \\\"\nprint(42)\n\\\"\"}}";
+        let (bare_c, bare_calls) = parse_qwen4_tool_calls(bare_raw);
+        assert_eq!(bare_c, "Let me run it:");
+        assert_eq!(bare_calls.len(), 1);
+        assert_eq!(bare_calls[0].0, "bash");
+        assert!(parse_json(&bare_calls[0].1).is_ok());
 
         let req_body = r#"{"model":"openphoton-recgen","temperature":0.6,"top_p":0.9,"top_k":40,"repetition_penalty":1.1,"stop":["<|im_end|>"],"tools":[{"type":"function","function":{"name":"bash"}}]}"#;
         let jv = parse_json(req_body).unwrap();

@@ -33,7 +33,7 @@ use crate::qwen4_gpu::{
 };
 use crate::stq::{mlx_affine_8bit_row, pair1_w16_params};
 
-const SINK_TOKENS: usize = 4;
+const SINK_TOKENS: usize = 16;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct LoopManifest {

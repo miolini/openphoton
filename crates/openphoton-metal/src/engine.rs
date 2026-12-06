@@ -41,17 +41,17 @@ pub enum ExecutionMode {
 impl ExecutionMode {
     pub fn default_recgen() -> Self {
         Self::PhotonRecGen {
-            local_window: 128,
+            local_window: 512,
             chunk_size: 4,
-            global_interval: 5, // 6 global compressed layers + 24 bounded-local layers out of 30
+            global_interval: 4,
         }
     }
 
     pub fn default_hiergen() -> Self {
         Self::PhotonHierGen {
-            local_window: 256,
+            local_window: 512,
             chunk_size: 2,
-            global_interval: 3, // 10 global compressed layers + 20 bounded-local layers out of 30
+            global_interval: 3,
         }
     }
 }
