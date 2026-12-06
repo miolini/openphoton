@@ -1762,7 +1762,7 @@ impl Qwen4PhotonDerivedEngine {
                 let decoded = self
                     .trunk
                     .tokenizer
-                    .decode(&generated, true)
+                    .decode(&generated, false)
                     .map_err(|e| format!("decode: {e}"))?;
                 let delta = if decoded.len() > full_text.len() && decoded.starts_with(&full_text) {
                     &decoded[full_text.len()..]
