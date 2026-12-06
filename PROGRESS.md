@@ -6,6 +6,13 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-06] Task 61 (100-Round Campaign — Phase 4, Rounds 31–40): HC Prefetch/exp2, 8-Bit Prefetch & `-43M` MoE/lm_head FP32 Muls (`max_diff = 0.00036`)
+- **Summary (Rounds 31–40 of 100):**
+  - **R31–R32 & R39:** Prefetched `normed` before `simd_sum`, simplified `sx` reduction (`7 -> 3` ops), and switched `hc_up_mix_f32` & `hc_down_and_inj_m1` to hardware `exp2` + `#pragma unroll(2)`.
+  - **R33–R35:** Added 4-row `uint4` + BF16 scale/bias prefetch + `#pragma unroll(2)` + `exp2` SiLU in `mlx_affine_8bit_m1_2row` & `mlx_8bit_gdn_ab_m1`.
+  - **R36–R38 & R40:** Moved `* 4096.0f` inside `(tid & 13u) == 0u` across `moe8_down_matmul_ks`, `moe8_gate_up_matmul`, and `stq_spec1_lmhead_m1` (`-43M` wasted FP32 muls/tok).
+- **Verification:** `fmt`, `clippy`, 32/32 workspace tests PASS; 72L parity `max_diff = 0.00036` (`" Paris"`).
+
 ### [2026-12-06] Task 60 (100-Round Campaign — Phase 3, Rounds 21–30): `-17.92 MB/tok` MoE Partials, Router/SwiGLU `exp2` & MLP `stream4` RMW (`max_diff = 0.00038`)
 - **Summary (Rounds 21–30 of 100):**
   - **R21–R22:** `#pragma unroll(2)` in `bf16_router_and_shgate_m1` and single-SFU `exp2` softmax in `router_topk8_softmax`.
