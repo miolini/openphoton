@@ -15,6 +15,7 @@ openphoton-model = { path = "../openphoton-model" }
 openphoton-train = { path = "../openphoton-train" }
 openphoton-convert = { path = "../openphoton-convert" }
 openphoton-serve = { path = "../openphoton-serve" }
+serde_json = "1"
 
 [lints]
 workspace = true

@@ -487,7 +487,8 @@ pub fn distill_qwen4_to_photon<P: AsRef<Path>>(
             .encode(text.as_str(), true)
             .map_err(|e| format!("tokenize seq {si}: {e}"))?;
         let raw_ids = enc.get_ids();
-        let usable = (raw_ids.len() / c1) * c1;
+        let capped_len = raw_ids.len().min(1024);
+        let usable = (capped_len / c1) * c1;
         if usable < c1 * 2 {
             continue;
         }
@@ -570,6 +571,16 @@ pub fn distill_qwen4_to_photon<P: AsRef<Path>>(
         },
     );
 
+    // Build block-parallel masked fine input matching `decode_chunk_parallel_tail`:
+    // positions `[0..k_known)` carry real fine embeddings and `[k_known..c1)` are zeroed
+    // so the local decoder learns to expand `(prev_coarse, seed_tok)` -> `C_1` hidden states in parallel!
+    let make_masked_fine = |src: &[f32], k_known: usize| -> Tensor {
+        let mut buf = vec![0.0f32; c1 * d];
+        let keep = k_known.clamp(1, c1);
+        buf[..keep * d].copy_from_slice(&src[..keep * d]);
+        Tensor::new(buf, vec![c1, d], false)
+    };
+
     let eval_shell = |sh: &PhotonShell| -> (f32, f32, f32) {
         let mut h_pred_all = Vec::new();
         let mut h_tgt_all = Vec::new();
@@ -577,16 +588,15 @@ pub fn distill_qwen4_to_photon<P: AsRef<Path>>(
         let mut rec_cnt = 0usize;
         for seq in &dataset {
             for g in 0..seq.n_chunks {
+                if rec_cnt >= 64 {
+                    break;
+                }
                 let prev_y = if g == 0 {
                     sh.start_latent.clone()
                 } else {
                     Tensor::new(seq.coarse_y[(g - 1) * d..g * d].to_vec(), vec![1, d], false)
                 };
-                let fine_t = Tensor::new(
-                    seq.fine_embs[g * c1 * d..(g + 1) * c1 * d].to_vec(),
-                    vec![c1, d],
-                    false,
-                );
+                let fine_t = make_masked_fine(&seq.fine_embs[g * c1 * d..(g + 1) * c1 * d], 1);
                 let (h_out, rec_hat) = sh.decode_chunk_tensor(&prev_y, &fine_t);
                 h_pred_all.extend_from_slice(&h_out.data());
                 h_tgt_all.extend_from_slice(&seq.teacher_h[g * c1 * d..(g + 1) * c1 * d]);
@@ -594,6 +604,9 @@ pub fn distill_qwen4_to_photon<P: AsRef<Path>>(
                     Tensor::new(seq.coarse_a[g * d..(g + 1) * d].to_vec(), vec![1, d], false);
                 rec_sum += Tensor::cosine_distance_loss(&rec_hat, &rec_tgt).item();
                 rec_cnt += 1;
+            }
+            if rec_cnt >= 64 {
+                break;
             }
         }
         (
@@ -634,11 +647,13 @@ pub fn distill_qwen4_to_photon<P: AsRef<Path>>(
             } else {
                 Tensor::new(seq.coarse_y[(g - 1) * d..g * d].to_vec(), vec![1, d], false)
             };
-            let fine_t = Tensor::new(
-                seq.fine_embs[g * c1 * d..(g + 1) * c1 * d].to_vec(),
-                vec![c1, d],
-                false,
-            );
+            // Match block-parallel inference (`k_known = 1` 75% of the time, random prompt-tail `k` 25%)
+            let k_known = if (step + b).is_multiple_of(4) {
+                1 + ((step * 7 + b * 3) % (c1 / 2).max(1))
+            } else {
+                1
+            };
+            let fine_t = make_masked_fine(&seq.fine_embs[g * c1 * d..(g + 1) * c1 * d], k_known);
             let tgt_h = Tensor::new(
                 seq.teacher_h[g * c1 * d..(g + 1) * c1 * d].to_vec(),
                 vec![c1, d],

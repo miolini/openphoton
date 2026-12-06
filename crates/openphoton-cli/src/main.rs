@@ -439,8 +439,10 @@ fn cmd_convert_qwen4(
     qwen4_dir: &str,
     loop_dir: &str,
     chunk_size: usize,
+    prefix_len: usize,
     local_dim: usize,
     steps: usize,
+    max_seqs: usize,
     corpus_path: &str,
     out_dir: &str,
 ) {
@@ -462,16 +464,52 @@ fn cmd_convert_qwen4(
     let corpus_texts = if corpus_path.is_empty() {
         default_distill_corpus()
     } else {
-        let raw = fs::read_to_string(corpus_path)
-            .unwrap_or_else(|e| panic!("failed to read corpus '{corpus_path}': {e}"));
-        raw.split("\n\n")
+        let mut seqs: Vec<String> = Vec::new();
+        for part in corpus_path
+            .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect()
+        {
+            let raw = fs::read_to_string(part)
+                .unwrap_or_else(|e| panic!("failed to read corpus '{part}': {e}"));
+            if part.ends_with(".jsonl") {
+                for line in raw.lines() {
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                        let prompt = v.get("prompt").and_then(|x| x.as_str()).unwrap_or("");
+                        let answer = v.get("answer").and_then(|x| x.as_str()).unwrap_or("");
+                        if !prompt.is_empty() && !answer.is_empty() {
+                            seqs.push(format!(
+                                "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n{answer}<|im_end|>\n"
+                            ));
+                        } else if let Some(txt) = v.get("text").and_then(|x| x.as_str()) {
+                            if !txt.is_empty() {
+                                seqs.push(txt.to_string());
+                            }
+                        }
+                    }
+                }
+            } else {
+                for s in raw.split("\n\n").map(str::trim).filter(|s| !s.is_empty()) {
+                    seqs.push(s.to_string());
+                }
+            }
+        }
+        // Stride-sample across all loaded trajectories so every file/domain is evenly represented!
+        if max_seqs > 0 && seqs.len() > max_seqs {
+            let stride = (seqs.len() / max_seqs).max(1);
+            seqs = seqs.into_iter().step_by(stride).take(max_seqs).collect();
+        }
+        seqs
     };
     let cfg = PhotonShellConfig {
+        architecture: "openphoton-h2-qwen4-35b-looped".to_string(),
+        conversion_mode: "h2-coarse-shell".to_string(),
         chunk_size,
+        prefix_len,
         local_dim,
         local_inter: local_dim * 2,
         local_heads: (local_dim / 64).max(2),
@@ -796,13 +834,16 @@ fn main() {
         "convert-qwen4" => {
             let qwen4_dir = parse_str_flag(&args[2..], "--qwen4-dir", "");
             let loop_dir = parse_str_flag(&args[2..], "--loop-dir", "");
-            let chunk_size = parse_usize_flag(&args[2..], "--chunk-size", 4);
-            let local_dim = parse_usize_flag(&args[2..], "--local-dim", 256);
-            let steps = parse_usize_flag(&args[2..], "--steps", 150);
+            let chunk_size = parse_usize_flag(&args[2..], "--chunk-size", 32);
+            let prefix_len = parse_usize_flag(&args[2..], "--prefix-len", 8);
+            let local_dim = parse_usize_flag(&args[2..], "--local-dim", 384);
+            let steps = parse_usize_flag(&args[2..], "--steps", 250);
+            let max_seqs = parse_usize_flag(&args[2..], "--max-seqs", 24);
             let corpus = parse_str_flag(&args[2..], "--corpus", "");
             let out = parse_str_flag(&args[2..], "--out", "models/qwen4-35b-looped-photon");
             cmd_convert_qwen4(
-                qwen4_dir, loop_dir, chunk_size, local_dim, steps, corpus, out,
+                qwen4_dir, loop_dir, chunk_size, prefix_len, local_dim, steps, max_seqs, corpus,
+                out,
             );
         }
         "verify-recgen" => cmd_verify_recgen(),

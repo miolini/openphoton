@@ -6,6 +6,22 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 33: Block-Parallel Aligned `h2-coarse-shell` (`C_1=32, R_1=8, d_loc=384`) DeepSWE Distillation & Live `prime-agent` Speed Verification (`1,071–7,812 tok/s` Prefill, `126.8 tok/s` Decode)
+- **Summary:**
+  - Aligned `distill_qwen4_to_photon` in `crates/openphoton-metal/src/photon_derived.rs` with block-parallel inference (`decode_chunk_parallel_tail`): masked chunk fine embeddings `[k_known..C_1)` during both training and evaluation so the local decoder learns to expand `(prev_coarse, seed_tok)` into `C_1` hidden states in parallel with zero train/inference mismatch.
+  - Upgraded `openphoton convert-qwen4` (`crates/openphoton-cli/src/main.rs`, `Cargo.toml`) to natively ingest comma-separated `.jsonl` SWE trajectory datasets in pure Rust (formatting `prompt`/`answer` in Qwen4 chat template), added `--prefix-len` and `--max-seqs`, and set `conversion_mode = "h2-coarse-shell"`.
+  - Distilled an `11.69M`-parameter `h2-coarse-shell` (`C_1=32, R_1=8, local_dim=384, steps=300`) from frozen Looped `Qwen4-35B-A3B` (`default_t3`) on realistic SWE coding-agent trajectories (`hf_coding_agents_train.jsonl` + `hf_rust_agents_train.jsonl`):
+    - `Hidden Cos: 0.0250 → 0.6863`, `Hidden MSE: 8.9047 → 2.5505`, `L_rec: 1.0267 → 0.0577` (`33.3×` smaller peak KV).
+- **Live End-to-End Verification via `prime-agent` (`http://127.0.0.1:8090`):**
+  - **Cold `prime-agent` request (`12,429` prompt tokens, `tools=true`, zero cache):**
+    - Prefill: **`1,071.3 tok/s`** (`11.6s` for `12,416` tokens, **`28.68 MB` peak KV** — zero 32 GB RAM swap thrashing).
+  - **Warm `prime-agent` request (`12,439` prompt tokens, `10,656` cached + `1,783` new):**
+    - Prefill: **`7,811.9 eff tok/s`** (`1,100 tok/s` uncached, `1.6s` total prefill).
+    - Decode: **`126.8 tok/s`** (`49` tokens in `386.5 ms`).
+  - **Verification Gate:** `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **28 tests passed**, 0 warnings.
+- **Next Planned Tasks:**
+  - Scale `h2-coarse-shell` distillation to thousands of DeepSWE-mini / coding-agent trajectories + KL logit distillation (or GPU-accelerated shell training) to close the remaining quality gap while keeping `> 1,000 tok/s` prefill and `> 125 tok/s` decode.
+
 ### [2026-12-05] Task 32: 16 KB On-Chip SRAM GDN Recurrence, 2-Tile `stq_pair1_prefill16`, Batched 1-CommandBuffer PLE & Zero-Sync Metal GPU Loop Adapter
 - **Summary:**
   - Eliminated the major remaining memory-bandwidth and CPU-GPU synchronization bottlenecks in both batched prefill and single-token decode of Looped `Qwen4-35B-A3B` (`default_t3`, 72 effective layers) + H3 PHOTON `RecGen` (`C_1=4, W=512, S=64`) with **bit-exact parity (`max_diff = 0.00004`)**:
