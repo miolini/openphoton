@@ -51,6 +51,17 @@ struct StqPair1Params {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct KSplitFinishMultiParams {
+    out0: u32,
+    out1: u32,
+    out2: u32,
+    ks0: u32,
+    ks1: u32,
+    ks2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct KSplitFinishParams {
     out_dim: u32,
     ksplit: u32,
@@ -193,15 +204,22 @@ pub struct MetalGpuContext {
     pub device: Device,
     queue: CommandQueue,
     pub pipe_prerot: ComputePipeline,
+    pub pipe_prerot_dual: ComputePipeline,
+    pub pipe_prerot_triple: ComputePipeline,
     pub pipe_stq_spec1: ComputePipeline,
     pub pipe_stq_pair1: ComputePipeline,
     pub pipe_stq_finish: ComputePipeline,
+    pub pipe_stq_finish_dual: ComputePipeline,
+    pub pipe_stq_finish_triple: ComputePipeline,
     pub pipe_stq_finish_hc_write: ComputePipeline,
     pub pipe_stq_sh_gu_finish: ComputePipeline,
     pub pipe_mlx_8bit: ComputePipeline,
     pub pipe_mlx_8bit_2row: ComputePipeline,
+    pub pipe_mlx_8bit_gdn_ab: ComputePipeline,
+    pub pipe_hc_down_inj: ComputePipeline,
     pub pipe_bf16_tn: ComputePipeline,
     pub pipe_bf16_tn_2row: ComputePipeline,
+    pub pipe_bf16_router_shgate: ComputePipeline,
     pub pipe_swiglu: ComputePipeline,
     pub pipe_silu: ComputePipeline,
     pub pipe_gdn_step: ComputePipeline,
@@ -279,15 +297,22 @@ impl MetalGpuContext {
 
         Ok(Self {
             pipe_prerot: load_pipe("hadamard128_scale_in")?,
+            pipe_prerot_dual: load_pipe("hadamard128_scale_in_dual")?,
+            pipe_prerot_triple: load_pipe("hadamard128_scale_in_triple")?,
             pipe_stq_spec1: load_pipe("stq_spec1_matmul")?,
             pipe_stq_pair1: load_pipe("stq_pair1_matmul")?,
             pipe_stq_finish: load_pipe("stq_finish_ksplit")?,
+            pipe_stq_finish_dual: load_pipe("stq_finish_ksplit_dual")?,
+            pipe_stq_finish_triple: load_pipe("stq_finish_ksplit_triple")?,
             pipe_stq_finish_hc_write: load_pipe("stq_finish_hc_write")?,
             pipe_stq_sh_gu_finish: load_pipe("stq_sh_gu_finish_swiglu_prerot")?,
             pipe_mlx_8bit: load_pipe("mlx_affine_8bit_matmul")?,
             pipe_mlx_8bit_2row: load_pipe("mlx_affine_8bit_m1_2row")?,
+            pipe_mlx_8bit_gdn_ab: load_pipe("mlx_8bit_gdn_ab_m1")?,
+            pipe_hc_down_inj: load_pipe("hc_down_and_inj_m1")?,
             pipe_bf16_tn: load_pipe("bf16_matmul_tn")?,
             pipe_bf16_tn_2row: load_pipe("bf16_matmul_tn_m1_2row")?,
+            pipe_bf16_router_shgate: load_pipe("bf16_router_and_shgate_m1")?,
             pipe_swiglu: load_pipe("swiglu_f32")?,
             pipe_silu: load_pipe("silu_inplace_f32")?,
             pipe_gdn_step: load_pipe("gdn_recurrence_step")?,
@@ -658,6 +683,76 @@ impl MetalGpuContext {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn encode_stq_spec1_prerot_dual(
+        &self,
+        enc: &ComputeCommandEncoder,
+        x_buf: &Buffer,
+        x_off: usize,
+        suh_buf: &Buffer,
+        suh0_off: usize,
+        suh1_off: usize,
+        sc0_buf: &Buffer,
+        sc1_buf: &Buffer,
+        in_dim: usize,
+    ) {
+        enc.set_compute_pipeline_state(&self.pipe_prerot_dual);
+        enc.set_input_buffer(0, Some(x_buf), x_off);
+        enc.set_input_buffer(1, Some(suh_buf), suh0_off);
+        enc.set_input_buffer(2, Some(suh_buf), suh1_off);
+        enc.set_output_buffer(3, Some(sc0_buf), 0);
+        enc.set_output_buffer(4, Some(sc1_buf), 0);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: in_dim / 128,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_stq_spec1_prerot_triple(
+        &self,
+        enc: &ComputeCommandEncoder,
+        x_buf: &Buffer,
+        x_off: usize,
+        suh_buf: &Buffer,
+        suh0_off: usize,
+        suh1_off: usize,
+        suh2_off: usize,
+        sc0_buf: &Buffer,
+        sc1_buf: &Buffer,
+        sc2_buf: &Buffer,
+        in_dim: usize,
+    ) {
+        enc.set_compute_pipeline_state(&self.pipe_prerot_triple);
+        enc.set_input_buffer(0, Some(x_buf), x_off);
+        enc.set_input_buffer(1, Some(suh_buf), suh0_off);
+        enc.set_input_buffer(2, Some(suh_buf), suh1_off);
+        enc.set_input_buffer(3, Some(suh_buf), suh2_off);
+        enc.set_output_buffer(4, Some(sc0_buf), 0);
+        enc.set_output_buffer(5, Some(sc1_buf), 0);
+        enc.set_output_buffer(6, Some(sc2_buf), 0);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: in_dim / 128,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn encode_stq_spec1_matmul_only(
         &self,
         enc: &ComputeCommandEncoder,
@@ -709,6 +804,112 @@ impl MetalGpuContext {
             },
         );
         ksplit
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_stq_spec1_finish_dual(
+        &self,
+        enc: &ComputeCommandEncoder,
+        p0_buf: &Buffer,
+        svh_buf: &Buffer,
+        svh0_off: usize,
+        y0_buf: &Buffer,
+        out0: usize,
+        ks0: usize,
+        p1_buf: &Buffer,
+        svh1_off: usize,
+        y1_buf: &Buffer,
+        out1: usize,
+        ks1: usize,
+    ) {
+        if ks0 <= 1 && ks1 <= 1 {
+            return;
+        }
+        let mp = KSplitFinishMultiParams {
+            out0: out0 as u32,
+            out1: out1 as u32,
+            out2: 0,
+            ks0: ks0 as u32,
+            ks1: ks1 as u32,
+            ks2: 0,
+        };
+        enc.set_compute_pipeline_state(&self.pipe_stq_finish_dual);
+        enc.set_input_buffer(0, Some(p0_buf), 0);
+        enc.set_input_buffer(1, Some(svh_buf), svh0_off);
+        enc.set_output_buffer(2, Some(y0_buf), 0);
+        enc.set_input_buffer(3, Some(p1_buf), 0);
+        enc.set_input_buffer(4, Some(svh_buf), svh1_off);
+        enc.set_output_buffer(5, Some(y1_buf), 0);
+        enc.set_bytes(6, &mp);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: (out0 + out1) / 128,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_stq_spec1_finish_triple(
+        &self,
+        enc: &ComputeCommandEncoder,
+        p0_buf: &Buffer,
+        svh_buf: &Buffer,
+        svh0_off: usize,
+        y0_buf: &Buffer,
+        out0: usize,
+        ks0: usize,
+        p1_buf: &Buffer,
+        svh1_off: usize,
+        y1_buf: &Buffer,
+        out1: usize,
+        ks1: usize,
+        p2_buf: &Buffer,
+        svh2_off: usize,
+        y2_buf: &Buffer,
+        out2: usize,
+        ks2: usize,
+    ) {
+        if ks0 <= 1 && ks1 <= 1 && ks2 <= 1 {
+            return;
+        }
+        let mp = KSplitFinishMultiParams {
+            out0: out0 as u32,
+            out1: out1 as u32,
+            out2: out2 as u32,
+            ks0: ks0 as u32,
+            ks1: ks1 as u32,
+            ks2: ks2 as u32,
+        };
+        enc.set_compute_pipeline_state(&self.pipe_stq_finish_triple);
+        enc.set_input_buffer(0, Some(p0_buf), 0);
+        enc.set_input_buffer(1, Some(svh_buf), svh0_off);
+        enc.set_output_buffer(2, Some(y0_buf), 0);
+        enc.set_input_buffer(3, Some(p1_buf), 0);
+        enc.set_input_buffer(4, Some(svh_buf), svh1_off);
+        enc.set_output_buffer(5, Some(y1_buf), 0);
+        enc.set_input_buffer(6, Some(p2_buf), 0);
+        enc.set_input_buffer(7, Some(svh_buf), svh2_off);
+        enc.set_output_buffer(8, Some(y2_buf), 0);
+        enc.set_bytes(9, &mp);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: (out0 + out1 + out2) / 128,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -969,6 +1170,48 @@ impl MetalGpuContext {
 
     /// Encodes MLX 8-bit affine matmul (`y = x @ W^T * out_scale`).
     #[allow(clippy::too_many_arguments)]
+    pub fn encode_mlx_8bit_gdn_ab(
+        &self,
+        enc: &ComputeCommandEncoder,
+        x_buf: &Buffer,
+        w_buf: &Buffer,
+        wa_off: usize,
+        sa_off: usize,
+        ba_off: usize,
+        wb_off: usize,
+        sb_off: usize,
+        bb_off: usize,
+        ya_buf: &Buffer,
+        yb_buf: &Buffer,
+        in_dim: usize,
+    ) {
+        let d = in_dim as u32;
+        enc.set_compute_pipeline_state(&self.pipe_mlx_8bit_gdn_ab);
+        enc.set_input_buffer(0, Some(x_buf), 0);
+        enc.set_input_buffer(1, Some(w_buf), wa_off);
+        enc.set_input_buffer(2, Some(w_buf), sa_off);
+        enc.set_input_buffer(3, Some(w_buf), ba_off);
+        enc.set_input_buffer(4, Some(w_buf), wb_off);
+        enc.set_input_buffer(5, Some(w_buf), sb_off);
+        enc.set_input_buffer(6, Some(w_buf), bb_off);
+        enc.set_output_buffer(7, Some(ya_buf), 0);
+        enc.set_output_buffer(8, Some(yb_buf), 0);
+        enc.set_bytes(9, &d);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 16,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 32,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn encode_mlx_8bit(
         &self,
         enc: &ComputeCommandEncoder,
@@ -1059,6 +1302,40 @@ impl MetalGpuContext {
     }
 
     /// Encodes BF16 linear matmul (`y = x @ W^T * out_scale`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_bf16_router_and_shgate(
+        &self,
+        enc: &ComputeCommandEncoder,
+        x_buf: &Buffer,
+        w_buf: &Buffer,
+        router_w_off: usize,
+        sh_gate_w_off: usize,
+        router_out_buf: &Buffer,
+        sh_gate_out_buf: &Buffer,
+        in_dim: usize,
+    ) {
+        let d = in_dim as u32;
+        enc.set_compute_pipeline_state(&self.pipe_bf16_router_shgate);
+        enc.set_input_buffer(0, Some(x_buf), 0);
+        enc.set_input_buffer(1, Some(w_buf), router_w_off);
+        enc.set_input_buffer(2, Some(w_buf), sh_gate_w_off);
+        enc.set_output_buffer(3, Some(router_out_buf), 0);
+        enc.set_output_buffer(4, Some(sh_gate_out_buf), 0);
+        enc.set_bytes(5, &d);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 65,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 32,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn encode_bf16_tn(
         &self,
@@ -1290,8 +1567,7 @@ impl MetalGpuContext {
             },
         );
 
-        // Stage 2a: Fused RMSNorm + sigmoid(z) + out_proj suh*Hadamard128 -> sc_out_buf
-        // CONCURRENT WITH Stage 2b: gdn_shift_conv (disjoint buffers)!
+        // Stage 2: Fused RMSNorm + sigmoid(z) + out_proj suh*Hadamard128 + float4 conv_buf shift (-30 dispatches/tok)!
         enc.set_compute_pipeline_state(&self.pipe_gdn_post_prerot);
         enc.set_input_buffer(0, Some(y_raw_buf), 0);
         enc.set_input_buffer(1, Some(z_buf), 0);
@@ -1299,6 +1575,8 @@ impl MetalGpuContext {
         enc.set_input_buffer(3, Some(out_suh_buf), out_suh_off);
         enc.set_output_buffer(4, Some(sc_out_buf), 0);
         enc.set_bytes(5, &gp);
+        enc.set_input_buffer(6, Some(qkv_buf), 0);
+        enc.set_output_buffer(7, Some(conv_buf), 0);
         enc.dispatch_thread_groups(
             MTLSize {
                 width: 32,
@@ -1307,22 +1585,6 @@ impl MetalGpuContext {
             },
             MTLSize {
                 width: 128,
-                height: 1,
-                depth: 1,
-            },
-        );
-
-        enc.set_compute_pipeline_state(&self.pipe_gdn_shift);
-        enc.set_input_buffer(0, Some(qkv_buf), 0);
-        enc.set_output_buffer(1, Some(conv_buf), 0);
-        enc.dispatch_thread_groups(
-            MTLSize {
-                width: 8192 / 256,
-                height: 1,
-                depth: 1,
-            },
-            MTLSize {
-                width: 256,
                 height: 1,
                 depth: 1,
             },
@@ -1407,36 +1669,44 @@ impl MetalGpuContext {
             },
         );
 
-        // Wave 2 (Concurrent): hc_down + fused SiLU (out_scale = -0.25) || hc_inj + fused 2*sigmoid (out_scale = -0.25)!
+        // Wave 2: Fused hc_down + SiLU (TGs 0..63) || hc_inj + 2*sigmoid (TG 64) in 1 dispatch (-80 dispatches/tok)!
         let _ = (hc_up_buf, hc_inj_raw_buf);
-        self.encode_mlx_8bit(
-            enc,
-            hc_normed_buf,
-            0,
-            trunk_buf,
-            down_w_off,
-            trunk_buf,
-            down_s_off,
-            trunk_buf,
-            down_b_off,
-            hc_down_buf,
-            0,
-            8192,
-            256,
-            1,
-            -0.25,
-        );
         if let Some(inj_off) = inject_w_off {
-            self.encode_bf16_tn(
+            enc.set_compute_pipeline_state(&self.pipe_hc_down_inj);
+            enc.set_input_buffer(0, Some(hc_normed_buf), 0);
+            enc.set_input_buffer(1, Some(trunk_buf), down_w_off);
+            enc.set_input_buffer(2, Some(trunk_buf), down_s_off);
+            enc.set_input_buffer(3, Some(trunk_buf), down_b_off);
+            enc.set_input_buffer(4, Some(trunk_buf), inj_off);
+            enc.set_output_buffer(5, Some(hc_down_buf), 0);
+            enc.set_output_buffer(6, Some(inj_out_buf), 0);
+            enc.dispatch_thread_groups(
+                MTLSize {
+                    width: 65,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 32,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+        } else {
+            self.encode_mlx_8bit(
                 enc,
                 hc_normed_buf,
                 0,
                 trunk_buf,
-                inj_off,
-                inj_out_buf,
+                down_w_off,
+                trunk_buf,
+                down_s_off,
+                trunk_buf,
+                down_b_off,
+                hc_down_buf,
                 0,
                 8192,
-                4,
+                256,
                 1,
                 -0.25,
             );
@@ -1647,7 +1917,7 @@ impl MetalGpuContext {
         ksplit_gu: usize,
         ksplit_down: usize,
         active_k: usize,
-    ) {
+    ) -> usize {
         let ak = active_k.clamp(1, 8);
         let mp_gu = MoeProjParams {
             in_dim: hidden as u32,
@@ -1700,7 +1970,7 @@ impl MetalGpuContext {
             MTLSize {
                 width: hidden / 128,
                 height: ak,
-                depth: 2,
+                depth: 1,
             },
             MTLSize {
                 width: 128,
@@ -1745,19 +2015,7 @@ impl MetalGpuContext {
             },
         );
 
-        // Wave 5: sh_down_finish (writes sh_out_buf) || moe8_gu_finish (writes exp_sc_buf)!
-        self.encode_stq_spec1_finish_only(
-            enc,
-            partials_buf,
-            0,
-            trunk_stq_buf,
-            sh_down_svh,
-            sh_out_buf,
-            0,
-            hidden,
-            ks_shd,
-            1,
-        );
+        // Wave 5: moe8_gu_finish (writes exp_sc_buf)! sh_down_finish is fused directly into Wave 7!
         enc.set_compute_pipeline_state(&self.pipe_moe8_gu_finish);
         enc.set_input_buffer(0, Some(exp_partials_buf), 0);
         enc.set_input_buffer(1, Some(exp_raw_buf), 0);
@@ -1798,6 +2056,7 @@ impl MetalGpuContext {
                 depth: 1,
             },
         );
+        ks_shd
     }
 
     /// Fully fused `M=1` Switch-MoE block: `gate+up` in parallel (`2 * ak` slices = 768 TGs!) ->
@@ -1838,7 +2097,7 @@ impl MetalGpuContext {
             MTLSize {
                 width: hidden / 128,
                 height: ak,
-                depth: 2,
+                depth: 1,
             },
             MTLSize {
                 width: 128,
@@ -1930,15 +2189,18 @@ impl MetalGpuContext {
         table_buf: &Buffer,
         top_ids_buf: &Buffer,
         top_weights_buf: &Buffer,
-        sh_out_buf: &Buffer,
+        sh_partials_buf: &Buffer,
+        trunk_stq_buf: &Buffer,
+        sh_down_svh_off: usize,
         sh_gate_1_buf: &Buffer,
         inj_buf: &Buffer,
+        ks_shd: usize,
         ksplit_down: usize,
         active_k: usize,
     ) {
         let ak = active_k.clamp(1, 8) as u32;
         let mp = MoeProjParams {
-            in_dim: 512,
+            in_dim: ks_shd as u32,
             out_dim: 2048,
             proj_kind: ak,
             ksplit: ksplit_down as u32,
@@ -1950,10 +2212,11 @@ impl MetalGpuContext {
         enc.set_input_buffer(3, Some(table_buf), 0);
         enc.set_input_buffer(4, Some(top_ids_buf), 0);
         enc.set_input_buffer(5, Some(top_weights_buf), 0);
-        enc.set_input_buffer(6, Some(sh_out_buf), 0);
-        enc.set_input_buffer(7, Some(sh_gate_1_buf), 0);
-        enc.set_input_buffer(8, Some(inj_buf), 0);
-        enc.set_bytes(9, &mp);
+        enc.set_input_buffer(6, Some(sh_partials_buf), 0);
+        enc.set_input_buffer(7, Some(trunk_stq_buf), sh_down_svh_off);
+        enc.set_input_buffer(8, Some(sh_gate_1_buf), 0);
+        enc.set_input_buffer(9, Some(inj_buf), 0);
+        enc.set_bytes(10, &mp);
         enc.dispatch_thread_groups(
             MTLSize {
                 width: 2048 / 128,
@@ -3109,7 +3372,7 @@ impl MetalGpuContext {
         enc.set_bytes(6, &dp);
         enc.dispatch_thread_groups(
             MTLSize {
-                width: 4,
+                width: 2,
                 height: num_splits,
                 depth: 1,
             },
@@ -3181,7 +3444,7 @@ impl MetalGpuContext {
         enc.set_bytes(6, &dp);
         enc.dispatch_thread_groups(
             MTLSize {
-                width: 4,
+                width: 2,
                 height: num_splits,
                 depth: 1,
             },

@@ -6,6 +6,23 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-06] Task 54: 3rd 10-Round Decode & Memory-Bandwidth Loop (`-360` Dispatches/Tok, `-50%` Full-Attn KV DRAM Bandwidth, `max_diff = 0.00043`)
+- **Summary (10 rounds of independent analysis, planning, implementation & verification):**
+  - **Round 1 — Fused Dual/Triple `hadamard128_scale_in` (`kernels.metal`, `metal_gpu.rs`, `qwen4.rs`):** Added `hadamard128_scale_in_dual` (GDN `qkv+z`, MoE `sh_gate+sh_up`) and `hadamard128_scale_in_triple` (Full Attn `q+k+v`), loading `x_in[idx]` once into a register instead of `2×–3×` (`-90` dispatches/tok).
+  - **Round 2 — Fused `bf16_router_and_shgate_m1` (`kernels.metal`, `metal_gpu.rs`, `qwen4.rs`):** Merged the 1-TG `sh_gate_w` projection into the 4-row vectorized `router_w` dispatch (`Grid: (65, 1, 1)`, `packed_ushort4` + `float4`), eliminating `40` tiny 1-TG dispatches/tok and vectorizing `sh_gate_w`.
+  - **Round 3 — Fused 4-Row `mlx_8bit_gdn_ab_m1` (`kernels.metal`, `metal_gpu.rs`, `qwen4.rs`):** Replaced two 1-row fallback dispatches (`out_dim = 32 < 64`) for GDN `a` & `b` with one 4-row `packed_uint4` + `float4` dispatch (`Grid: (16, 1, 1)`), eliminating `30` dispatches/tok and cutting `x_in` L2 traffic `4×` (`-11.5 MB/tok`).
+  - **Round 4 — Fused Hyper-Connection Wave 2 `hc_down_and_inj_m1` (`kernels.metal`, `metal_gpu.rs`):** Merged `hc_inj` (`[8192->4]`, previously 4 separate TGs reading `hc_normed` `4×`) as TG 64 alongside `hc_down` (`[8192->256]`, TGs 0..63), eliminating `80` tiny dispatches/tok and `-7.7 MB/tok` of `hc_normed` L2 traffic.
+  - **Round 5 — Vectorized `float4` GDN Conv1d + Fused `gdn_shift_conv` (`kernels.metal`, `metal_gpu.rs`):** Vectorized `q`/`k` `conv_buf` + `qkv_raw` loads in `gdn_recurrence_step_fast` to 128-bit `float4` bursts (`4×` fewer load instructions) and fused `float4` `conv_buf` shifting directly into `gdn_post_norm_gate_prerot` (`-30` dispatches/tok).
+  - **Round 6 — 8:1 GQA Single-Read `full_attn_decode_gqa_splitk` (`kernels.metal`, `metal_gpu.rs`):** Upgraded FlashDecoding from 4 Q heads/TG (`Grid: (4, num_splits)`) to all **8 Q heads per KV head in one TG** (`Grid: (2, num_splits)`), pre-scaling `Q` once outside the KV loop — **cutting Full-Attention KV cache DRAM reads in HALF (`-50%`, `-36 to -72 MB/tok` at 12.5k context)**.
+  - **Round 7 — Simdgroup-0 Split-K LSE Broadcast + Hardware `sincos` (`kernels.metal`):** Computed `part_m`/`part_l` LSE weights once in simdgroup 0 via `simd_max`/`simd_sum` in `full_attn_decode_gqa_reduce` and `full_attn_decode_gqa_reduce_prerot` (`128×` fewer `exp()` calls, `16×` fewer `part_m/l` loads) and switched partial RoPE to single-instruction `sincos`.
+  - **Round 8 — Fused Dual-Slice `moe8_gate_up_prerot` (`kernels.metal`, `metal_gpu.rs`):** Merged `gate` and `up` expert prerotations into one TG per `(blk, slot)` (`Grid: (16, ak, 1)` vs `(16, ak, 2)`), halving TG launches (`-3,840` TGs/tok), `x_in` reads, and `ExpertMeta` reads.
+  - **Round 9 — Fused `sh_down_finish` into `moe8_finish_down_accum_hc_write` (`kernels.metal`, `metal_gpu.rs`, `qwen4.rs`):** Reduced `sh_down` ksplit partials + Hadamard + `svh` + `sigmoid(sh_gate_1)` directly inside Wave 7, eliminating `40` `sh_down_finish` dispatches/tok and all `sh_out_buf` DRAM traffic.
+  - **Round 10 — Fused Dual/Triple `stq_finish_ksplit` (`kernels.metal`, `metal_gpu.rs`, `qwen4.rs`):** Added `stq_finish_ksplit_dual` (GDN `qkv+z`, `-30` dispatches/tok) and `stq_finish_ksplit_triple` (Full Attn `q+k+v`, `-20` dispatches/tok) -> **-360 total kernel dispatches eliminated per decode token**.
+- **Verification:**
+  - `diag_qwen4_batched_prefill_parity`: exact top-1 match (`" Paris"`), **`max_diff = 0.00043`**.
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **32 tests passed**, 0 warnings; `cargo build --release -p openphoton-cli` succeeded.
+  - Relaunched OpenPhoton server on `127.0.0.1:8090` and verified live in `prime-agent`.
+
 ### [2026-12-06] Task 53: 2nd 10-Iteration Decode & Memory-Bandwidth Loop (Zero-SRAM `SIMD_RED8`, 2-Barrier `hadamard128_reg`, 4-Row/4-Col Shared-Activation Kernels, `lm_head` **183.7 GB/s**, `max_diff = 0.00050`)
 - **Summary (2nd 10-iteration systematic decode & bandwidth campaign):**
   - **Iter 1 — 4-Column `hc_up_mix_f32` (`kernels.metal`, `metal_gpu.rs`):** Processes 4 contiguous output columns per TG (`Grid: (512, 1, 1)` vs `2048`), sharing `hc_down` reads across 4 columns with coalesced `float4` writes (81×/tok).

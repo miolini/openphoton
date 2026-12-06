@@ -1934,37 +1934,20 @@ impl Qwen4PhotonEngine {
                         ensure_active(active)?;
                         {
                             let (_, ref enc) = active.as_ref().unwrap();
-                            // Concurrent Wave 1: q_prerot + k_prerot + v_prerot in parallel (0 barriers!)
+                            // Concurrent Wave 1: fused triple q+k+v prerot (1 x_in read instead of 3!)
                             self.encode_hc_read_gpu(enc, layer.hc_attn, scratch);
-                            self.gpu.encode_stq_spec1_prerot_only(
+                            self.gpu.encode_stq_spec1_prerot_triple(
                                 enc,
                                 &scratch.x_in,
                                 0,
                                 &self.trunk_stq.buf,
                                 q_proj.suh,
-                                &scratch.sc,
-                                HIDDEN,
-                                1,
-                            );
-                            self.gpu.encode_stq_spec1_prerot_only(
-                                enc,
-                                &scratch.x_in,
-                                0,
-                                &self.trunk_stq.buf,
                                 k_proj.suh,
-                                &scratch.sc2,
-                                HIDDEN,
-                                1,
-                            );
-                            self.gpu.encode_stq_spec1_prerot_only(
-                                enc,
-                                &scratch.x_in,
-                                0,
-                                &self.trunk_stq.buf,
                                 v_proj.suh,
+                                &scratch.sc,
+                                &scratch.sc2,
                                 &scratch.sc3,
                                 HIDDEN,
-                                1,
                             );
                             // Concurrent Wave 2: q_matmul + k_matmul + v_matmul in parallel!
                             let ks_q = self.gpu.encode_stq_spec1_matmul_only(
@@ -2012,42 +1995,25 @@ impl Qwen4PhotonEngine {
                                 v_proj.n,
                                 1,
                             );
-                            // Concurrent Wave 3: q_finish + k_finish + v_finish in parallel!
-                            self.gpu.encode_stq_spec1_finish_only(
+                            // Concurrent Wave 3: fused triple q+k+v finish in 1 dispatch (-20 dispatches/tok)!
+                            self.gpu.encode_stq_spec1_finish_triple(
                                 enc,
                                 &scratch.partials,
-                                0,
                                 &self.trunk_stq.buf,
                                 q_proj.svh,
                                 &scratch.qkv,
-                                0,
                                 8192,
                                 ks_q,
-                                1,
-                            );
-                            self.gpu.encode_stq_spec1_finish_only(
-                                enc,
                                 &scratch.partials2,
-                                0,
-                                &self.trunk_stq.buf,
                                 k_proj.svh,
                                 &scratch.k_512,
-                                0,
                                 512,
                                 ks_k,
-                                1,
-                            );
-                            self.gpu.encode_stq_spec1_finish_only(
-                                enc,
                                 &scratch.partials3,
-                                0,
-                                &self.trunk_stq.buf,
                                 v_proj.svh,
                                 &scratch.v_512,
-                                0,
                                 512,
                                 ks_v,
-                                1,
                             );
                         }
                         let cache = attn_caches.get_mut(&(pass, l)).unwrap();
@@ -2332,60 +2298,31 @@ impl Qwen4PhotonEngine {
         gs: &GpuGdnState,
         scratch: &GpuScratch,
     ) {
-        // Concurrent Wave 1: qkv_prerot + z_prerot + a + b ALL in parallel!
-        self.gpu.encode_stq_spec1_prerot_only(
+        // Concurrent Wave 1: fused dual qkv+z prerot + a + b ALL in parallel!
+        self.gpu.encode_stq_spec1_prerot_dual(
             enc,
             &scratch.x_in,
             0,
             &self.trunk_stq.buf,
             qkv.suh,
-            &scratch.sc,
-            HIDDEN,
-            1,
-        );
-        self.gpu.encode_stq_spec1_prerot_only(
-            enc,
-            &scratch.x_in,
-            0,
-            &self.trunk_stq.buf,
             z.suh,
+            &scratch.sc,
             &scratch.sc2,
             HIDDEN,
-            1,
         );
-        self.gpu.encode_mlx_8bit(
+        self.gpu.encode_mlx_8bit_gdn_ab(
             enc,
             &scratch.x_in,
-            0,
             &self.trunk.buf,
             a.weight,
-            &self.trunk.buf,
             a.scales,
-            &self.trunk.buf,
             a.biases,
-            &scratch.a,
-            0,
-            HIDDEN,
-            32,
-            1,
-            1.0,
-        );
-        self.gpu.encode_mlx_8bit(
-            enc,
-            &scratch.x_in,
-            0,
-            &self.trunk.buf,
             b.weight,
-            &self.trunk.buf,
             b.scales,
-            &self.trunk.buf,
             b.biases,
+            &scratch.a,
             &scratch.b,
-            0,
             HIDDEN,
-            32,
-            1,
-            1.0,
         );
         // Concurrent Wave 2: qkv_matmul + z_matmul in parallel!
         let ks_qkv = self.gpu.encode_stq_spec1_matmul_only(
@@ -2418,30 +2355,20 @@ impl Qwen4PhotonEngine {
             z.n,
             1,
         );
-        // Concurrent Wave 3: qkv_finish + z_finish in parallel!
-        self.gpu.encode_stq_spec1_finish_only(
+        // Concurrent Wave 3: fused dual qkv+z finish in 1 dispatch (-30 dispatches/tok)!
+        self.gpu.encode_stq_spec1_finish_dual(
             enc,
             &scratch.partials,
-            0,
             &self.trunk_stq.buf,
             qkv.svh,
             &scratch.qkv,
-            0,
             GDN_CONV_DIM,
             ks_qkv,
-            1,
-        );
-        self.gpu.encode_stq_spec1_finish_only(
-            enc,
             &scratch.partials2,
-            0,
-            &self.trunk_stq.buf,
             z.svh,
             &scratch.z,
-            0,
             4096,
             ks_z,
-            1,
         );
         self.gpu.encode_gdn_step_fused_prerot(
             enc,
@@ -2548,52 +2475,27 @@ impl Qwen4PhotonEngine {
         let exp_raw = &self.expert_shards[layer_idx].buf;
         let exp_tbl = &self.expert_tables[layer_idx];
 
-        // Concurrent Wave 1: router_w + sh_gate_w + sh_gate_prerot + sh_up_prerot ALL in parallel!
-        self.gpu.encode_bf16_tn(
+        // Concurrent Wave 1: fused (router_w + sh_gate_w) + fused dual (sh_gate + sh_up prerot)!
+        self.gpu.encode_bf16_router_and_shgate(
             enc,
             &scratch.x_in,
-            0,
             &self.trunk.buf,
             layer.router_w,
-            &scratch.router_256,
-            0,
-            HIDDEN,
-            NUM_EXPERTS,
-            1,
-            1.0,
-        );
-        self.gpu.encode_bf16_tn(
-            enc,
-            &scratch.x_in,
-            0,
-            &self.trunk.buf,
             layer.sh_gate_w,
+            &scratch.router_256,
             &scratch.sh_gate_1,
-            0,
             HIDDEN,
-            1,
-            1,
-            1.0,
         );
-        self.gpu.encode_stq_spec1_prerot_only(
+        self.gpu.encode_stq_spec1_prerot_dual(
             enc,
             &scratch.x_in,
             0,
             &self.trunk_stq.buf,
             layer.sh_gate.suh,
-            &scratch.sc,
-            HIDDEN,
-            1,
-        );
-        self.gpu.encode_stq_spec1_prerot_only(
-            enc,
-            &scratch.x_in,
-            0,
-            &self.trunk_stq.buf,
             layer.sh_up.suh,
+            &scratch.sc,
             &scratch.sc2,
             HIDDEN,
-            1,
         );
 
         // Concurrent Wave 2: router_topk8 + sh_gate_matmul + sh_up_matmul ALL in parallel!
@@ -2635,8 +2537,8 @@ impl Qwen4PhotonEngine {
             1,
         );
 
-        // Concurrent Waves 3..7: interleave sh_expert (finish, swiglu, sh_down) with moe8_experts!
-        self.gpu.encode_moe8_interleaved_with_shared(
+        // Concurrent Waves 3..6: interleave sh_expert with moe8_experts (sh_down_finish fused into Wave 7)!
+        let ks_shd = self.gpu.encode_moe8_interleaved_with_shared(
             enc,
             &scratch.x_in,
             &self.trunk_stq.buf,
@@ -2675,9 +2577,12 @@ impl Qwen4PhotonEngine {
             exp_tbl,
             &scratch.top_ids,
             &scratch.top_weights,
-            &scratch.sh_out,
+            &scratch.partials,
+            &self.trunk_stq.buf,
+            layer.sh_down.svh,
             &scratch.sh_gate_1,
             &scratch.hc_inj,
+            ks_shd,
             8,
             ak,
         );
