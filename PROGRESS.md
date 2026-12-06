@@ -6,6 +6,17 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 30: Persistent Flat Metal GPU `FullAttnCache` & GPU Single-Token Decode Attention (Eliminates 22k-Context Slowdown)
+- **Summary:**
+  - Diagnosed real 22k-context `prime-agent` session slowdown (`3.2–3.7 tok/s` decode, `22–32 tok/s` incremental prefill) to two `FullAttnCache` bottlenecks: `Vec<Vec<f32>>` CPU pointer-chasing decode attention across 18 full-attention layers (`~108k` heap allocations) and 432 MB/chunk fresh Metal buffer allocations in `prepare_full_attn_kv_gpu`.
+  - Fixed both across `metal_gpu.rs`, `qwen4_gpu.rs`, and `qwen4.rs`:
+    1. **Flat Contiguous `FullAttnCache` + Incremental `gpu_dirty_from` Sync:** Replaced `Vec<Vec<f32>>` with flat contiguous `Vec<f32>` regions (`sink`, `coarse`, `local`) and added `MetalGpuContext::write_f32_at` + persistent growable `GpuKvState` Metal buffers (`4,096` initial entries, auto-doubling) per `(pass, layer)` in `RuntimeState`. Normal decode steps now upload only **2 KB** (1 new KV entry) instead of flattening/copying 24 MB.
+    2. **100% Metal GPU Single-Token Decode Attention:** Replaced CPU `compute_full_attn_kv` with `prepare_single_full_attn_kv_gpu` + GPU `encode_full_attn_prefill` inside the same `CommandBuffer` as `o_proj + hc_write + MoE`, eliminating all CPU decode attention and keeping decode speed flat at 22k–32k+ context.
+    3. **Zero-Allocation Batched Prefill KV:** Updated `prepare_full_attn_kv_gpu` to write only the `m` new KV vectors (`512 KB` for `M = 256`) directly into persistent `GpuKvState`, eliminating **432 MB/chunk** of Metal buffer alloc/free overhead.
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **28 tests passed**, 0 warnings.
+  - `OPENPHOTON_PROFILE=1 cargo test --release -p openphoton-metal diag_qwen4_batched_prefill_parity -- --ignored --nocapture` — passed (`max_diff = 0.00004`, top-1 `" Paris"`, `89.4 tok/s` at `M = 256`).
+
 ### [2026-12-05] Task 29: Pinned `SINK_TOKENS=64` Tool Signatures, Pinned Cross-Session System Prefix Cache & Zero-Hint Autonomous `prime-agent` Engineering Verification
 - **Summary:**
   - Hardened the H3-PHOTON Derived OpenPhoton engine (`openphoton-recgen`) for reliable, zero-hint autonomous multi-step engineering workflows in `prime-agent`:

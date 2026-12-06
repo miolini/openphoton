@@ -407,6 +407,58 @@ impl GpuGdnState {
     }
 }
 
+/// Persistent growable Metal GPU KV cache buffers for one `(pass, layer)` Full-Attention block.
+/// Eliminates per-chunk 432 MB Metal buffer allocations and CPU pointer-chasing decode attention!
+pub struct GpuKvState {
+    pub k_buf: Buffer, // [cap, 512] f32
+    pub v_buf: Buffer, // [cap, 512] f32
+    pub cap: usize,
+}
+
+impl GpuKvState {
+    pub const INITIAL_CAP: usize = 4096;
+    pub const KV_STRIDE: usize = FULL_KV_HEADS * FULL_HEAD_DIM; // 512
+
+    pub fn new(gpu: &MetalGpuContext) -> Result<Self, String> {
+        let cap = Self::INITIAL_CAP;
+        let bytes = cap * Self::KV_STRIDE * 4;
+        let k_buf = gpu.alloc_shared(bytes)?;
+        let v_buf = gpu.alloc_shared(bytes)?;
+        Ok(Self { k_buf, v_buf, cap })
+    }
+
+    /// Ensures `k_buf` and `v_buf` hold at least `needed` KV entries, preserving `[0..preserve_len]`
+    /// if a resize is needed.
+    pub fn ensure_capacity(
+        &mut self,
+        gpu: &MetalGpuContext,
+        needed: usize,
+        preserve_len: usize,
+    ) -> Result<(), String> {
+        if needed <= self.cap {
+            return Ok(());
+        }
+        let mut new_cap = self.cap.max(1024);
+        while new_cap < needed {
+            new_cap *= 2;
+        }
+        let bytes = new_cap * Self::KV_STRIDE * 4;
+        let new_k = gpu.alloc_shared(bytes)?;
+        let new_v = gpu.alloc_shared(bytes)?;
+        if preserve_len > 0 {
+            let elems = preserve_len.min(self.cap) * Self::KV_STRIDE;
+            let old_k = MetalGpuContext::read_f32(&self.k_buf, elems);
+            let old_v = MetalGpuContext::read_f32(&self.v_buf, elems);
+            MetalGpuContext::write_f32(&new_k, &old_k);
+            MetalGpuContext::write_f32(&new_v, &old_v);
+        }
+        self.k_buf = new_k;
+        self.v_buf = new_v;
+        self.cap = new_cap;
+        Ok(())
+    }
+}
+
 /// Reusable pre-allocated GPU scratch buffers for single-token decode (and small batched ops).
 pub struct GpuScratch {
     pub stream4: Buffer,   // [4 * 2048] GPU-resident 4-stream hyper-connection state!

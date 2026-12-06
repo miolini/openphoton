@@ -26,10 +26,10 @@ use crate::engine::{ExecutionMode, GenerationResult};
 use crate::metal_gpu::{ActiveExpert, ExpertMeta, MetalGpuContext};
 use crate::qwen4_gpu::{
     resolve_hc, resolve_mlx8, resolve_stq, sample_next_token, AttnOff, ExpertGroupOff, GpuGdnState,
-    GpuScratch, GpuShard, HcOff, LayerOff, Mlx8Off, PrefillScratch, SamplingParams, StqOff,
-    EXPERT_INTER, FULL_ATTN_HEADS, FULL_HEAD_DIM, FULL_KV_HEADS, GDN_CONV_DIM, HC_COUNT, HC_DIM,
-    HIDDEN, MAX_PREFILL_CHUNK, NUM_EXPERTS, NUM_LAYERS, PARTIAL_ROPE_DIM, RMS_EPS, ROPE_THETA,
-    TOP_K, VOCAB_SIZE,
+    GpuKvState, GpuScratch, GpuShard, HcOff, LayerOff, Mlx8Off, PrefillScratch, SamplingParams,
+    StqOff, EXPERT_INTER, FULL_ATTN_HEADS, FULL_HEAD_DIM, FULL_KV_HEADS, GDN_CONV_DIM, HC_COUNT,
+    HC_DIM, HIDDEN, MAX_PREFILL_CHUNK, NUM_EXPERTS, NUM_LAYERS, PARTIAL_ROPE_DIM, RMS_EPS,
+    ROPE_THETA, TOP_K, VOCAB_SIZE,
 };
 use crate::stq::{mlx_affine_8bit_row, pair1_w16_params};
 
@@ -229,20 +229,43 @@ impl PleState {
     }
 }
 
-#[derive(Clone)]
+/// Flat contiguous PHOTON hierarchical KV cache (zero `Vec<Vec<f32>>` pointer chasing!).
+/// Tracks `gpu_dirty_from` so `sync_to_gpu` uploads ONLY the newly appended/compressed tail
+/// (2 KB per normal decode step!) into the persistent Metal GPU `GpuKvState`.
 struct FullAttnCache {
-    sink_k: Vec<Vec<f32>>,
-    sink_v: Vec<Vec<f32>>,
-    coarse_k: Vec<Vec<f32>>,
-    coarse_v: Vec<Vec<f32>>,
-    local_k: Vec<Vec<f32>>,
-    local_v: Vec<Vec<f32>>,
+    sink_k: Vec<f32>,
+    sink_v: Vec<f32>,
+    coarse_k: Vec<f32>,
+    coarse_v: Vec<f32>,
+    local_k: Vec<f32>,
+    local_v: Vec<f32>,
+    gpu_dirty_from: usize,
     peak_elements: usize,
     cumulative_reads: usize,
     steps: usize,
 }
 
+impl Clone for FullAttnCache {
+    fn clone(&self) -> Self {
+        Self {
+            sink_k: self.sink_k.clone(),
+            sink_v: self.sink_v.clone(),
+            coarse_k: self.coarse_k.clone(),
+            coarse_v: self.coarse_v.clone(),
+            local_k: self.local_k.clone(),
+            local_v: self.local_v.clone(),
+            // Force one-time GPU re-sync whenever restored from a prefix cache snapshot!
+            gpu_dirty_from: 0,
+            peak_elements: self.peak_elements,
+            cumulative_reads: self.cumulative_reads,
+            steps: self.steps,
+        }
+    }
+}
+
 impl FullAttnCache {
+    const STRIDE: usize = FULL_KV_HEADS * FULL_HEAD_DIM; // 512
+
     fn new() -> Self {
         Self {
             sink_k: Vec::new(),
@@ -251,22 +274,48 @@ impl FullAttnCache {
             coarse_v: Vec::new(),
             local_k: Vec::new(),
             local_v: Vec::new(),
+            gpu_dirty_from: 0,
             peak_elements: 0,
             cumulative_reads: 0,
             steps: 0,
         }
     }
 
-    fn current_elements(&self) -> usize {
-        (self.sink_k.len() + self.coarse_k.len() + self.local_k.len())
-            * (2 * FULL_KV_HEADS * FULL_HEAD_DIM)
+    #[inline]
+    fn n_sink(&self) -> usize {
+        self.sink_k.len() / Self::STRIDE
     }
 
-    fn append(&mut self, k: Vec<f32>, v: Vec<f32>, mode: ExecutionMode) {
+    #[inline]
+    fn n_coarse(&self) -> usize {
+        self.coarse_k.len() / Self::STRIDE
+    }
+
+    #[inline]
+    fn n_local(&self) -> usize {
+        self.local_k.len() / Self::STRIDE
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.n_sink() + self.n_coarse() + self.n_local()
+    }
+
+    fn current_elements(&self) -> usize {
+        self.len() * (2 * Self::STRIDE)
+    }
+
+    /// Appends one `[512]` `(k, v)` vector. Returns `true` if `local` compressed into `coarse`.
+    fn append(&mut self, k: &[f32], v: &[f32], mode: ExecutionMode) -> bool {
+        debug_assert_eq!(k.len(), Self::STRIDE);
+        debug_assert_eq!(v.len(), Self::STRIDE);
+        let prev_len = self.len();
+        let mut compressed = false;
         match mode {
             ExecutionMode::Baseline => {
-                self.local_k.push(k);
-                self.local_v.push(v);
+                self.local_k.extend_from_slice(k);
+                self.local_v.extend_from_slice(v);
+                self.gpu_dirty_from = self.gpu_dirty_from.min(prev_len);
             }
             ExecutionMode::PhotonRecGen {
                 local_window,
@@ -278,26 +327,33 @@ impl FullAttnCache {
                 chunk_size,
                 ..
             } => {
-                if self.sink_k.len() < SINK_TOKENS {
-                    self.sink_k.push(k);
-                    self.sink_v.push(v);
+                if self.n_sink() < SINK_TOKENS {
+                    self.sink_k.extend_from_slice(k);
+                    self.sink_v.extend_from_slice(v);
+                    self.gpu_dirty_from = self.gpu_dirty_from.min(prev_len);
                 } else {
-                    self.local_k.push(k);
-                    self.local_v.push(v);
-                    if self.local_k.len() >= local_window + chunk_size {
-                        let mut avg_k = vec![0.0f32; FULL_KV_HEADS * FULL_HEAD_DIM];
-                        let mut avg_v = vec![0.0f32; FULL_KV_HEADS * FULL_HEAD_DIM];
+                    self.local_k.extend_from_slice(k);
+                    self.local_v.extend_from_slice(v);
+                    if self.n_local() >= local_window + chunk_size {
+                        let dirty_idx = self.n_sink() + self.n_coarse();
                         let inv = 1.0 / chunk_size as f32;
-                        for _ in 0..chunk_size {
-                            let ok = self.local_k.remove(0);
-                            let ov = self.local_v.remove(0);
-                            for j in 0..avg_k.len() {
-                                avg_k[j] += ok[j] * inv;
-                                avg_v[j] += ov[j] * inv;
+                        let mut avg_k = [0.0f32; Self::STRIDE];
+                        let mut avg_v = [0.0f32; Self::STRIDE];
+                        for c in 0..chunk_size {
+                            let off = c * Self::STRIDE;
+                            for j in 0..Self::STRIDE {
+                                avg_k[j] += self.local_k[off + j] * inv;
+                                avg_v[j] += self.local_v[off + j] * inv;
                             }
                         }
-                        self.coarse_k.push(avg_k);
-                        self.coarse_v.push(avg_v);
+                        self.local_k.drain(..chunk_size * Self::STRIDE);
+                        self.local_v.drain(..chunk_size * Self::STRIDE);
+                        self.coarse_k.extend_from_slice(&avg_k);
+                        self.coarse_v.extend_from_slice(&avg_v);
+                        self.gpu_dirty_from = self.gpu_dirty_from.min(dirty_idx);
+                        compressed = true;
+                    } else {
+                        self.gpu_dirty_from = self.gpu_dirty_from.min(prev_len);
                     }
                 }
             }
@@ -308,15 +364,74 @@ impl FullAttnCache {
         }
         self.cumulative_reads += cur;
         self.steps += 1;
+        compressed
     }
 
-    fn iter_kv(&self) -> impl Iterator<Item = (&[f32], &[f32])> {
-        self.sink_k
-            .iter()
-            .zip(self.sink_v.iter())
-            .chain(self.coarse_k.iter().zip(self.coarse_v.iter()))
-            .chain(self.local_k.iter().zip(self.local_v.iter()))
-            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+    /// Incrementally syncs ONLY dirty slots `[gpu_dirty_from..len]` to persistent Metal GPU `gkv`!
+    fn sync_to_gpu(
+        &mut self,
+        gpu: &MetalGpuContext,
+        gkv: &mut GpuKvState,
+    ) -> Result<usize, String> {
+        let total = self.len();
+        if total == 0 {
+            self.gpu_dirty_from = 0;
+            return Ok(0);
+        }
+        gkv.ensure_capacity(gpu, total, self.gpu_dirty_from)?;
+        let from = self.gpu_dirty_from;
+        if from < total {
+            let ns = self.n_sink();
+            let nc = self.n_coarse();
+            let s_end = ns;
+            let c_end = ns + nc;
+            // Region 1: sink [0..s_end)
+            if from < s_end {
+                let start_in = from;
+                MetalGpuContext::write_f32_at(
+                    &gkv.k_buf,
+                    start_in * Self::STRIDE,
+                    &self.sink_k[start_in * Self::STRIDE..],
+                );
+                MetalGpuContext::write_f32_at(
+                    &gkv.v_buf,
+                    start_in * Self::STRIDE,
+                    &self.sink_v[start_in * Self::STRIDE..],
+                );
+            }
+            // Region 2: coarse [s_end..c_end)
+            if from < c_end && nc > 0 {
+                let start_global = from.max(s_end);
+                let start_in = start_global - s_end;
+                MetalGpuContext::write_f32_at(
+                    &gkv.k_buf,
+                    start_global * Self::STRIDE,
+                    &self.coarse_k[start_in * Self::STRIDE..],
+                );
+                MetalGpuContext::write_f32_at(
+                    &gkv.v_buf,
+                    start_global * Self::STRIDE,
+                    &self.coarse_v[start_in * Self::STRIDE..],
+                );
+            }
+            // Region 3: local [c_end..total)
+            if self.n_local() > 0 {
+                let start_global = from.max(c_end);
+                let start_in = start_global - c_end;
+                MetalGpuContext::write_f32_at(
+                    &gkv.k_buf,
+                    start_global * Self::STRIDE,
+                    &self.local_k[start_in * Self::STRIDE..],
+                );
+                MetalGpuContext::write_f32_at(
+                    &gkv.v_buf,
+                    start_global * Self::STRIDE,
+                    &self.local_v[start_in * Self::STRIDE..],
+                );
+            }
+            self.gpu_dirty_from = total;
+        }
+        Ok(total)
     }
 }
 
@@ -391,6 +506,7 @@ struct RuntimeState {
     scratch: GpuScratch,
     prefill: PrefillScratch,
     gdn_states: HashMap<(usize, usize), GpuGdnState>,
+    gpu_kv_states: HashMap<(usize, usize), GpuKvState>,
     /// Pinned system-prompt + tools prefix checkpoints (max 2; never evicted by rolling turns!).
     sys_prefix_caches: Vec<PrefixCacheEntry>,
     /// Multi-entry rolling turn prefix cache (keeps recent prompt & post-gen snapshots, max 4).
@@ -533,10 +649,13 @@ impl Qwen4PhotonEngine {
 
         let num_passes = loop_manifest.as_ref().map_or(1, |m| m.num_passes);
         let mut gdn_states = HashMap::new();
+        let mut gpu_kv_states = HashMap::new();
         for pass in 0..num_passes {
             for l in 0..NUM_LAYERS {
                 if !is_full_attn(l) {
                     gdn_states.insert((pass, l), GpuGdnState::new(&gpu)?);
+                } else {
+                    gpu_kv_states.insert((pass, l), GpuKvState::new(&gpu)?);
                 }
             }
         }
@@ -564,6 +683,7 @@ impl Qwen4PhotonEngine {
                 scratch,
                 prefill,
                 gdn_states,
+                gpu_kv_states,
                 sys_prefix_caches: Vec::new(),
                 prefix_caches: Vec::new(),
             }),
@@ -909,11 +1029,12 @@ impl Qwen4PhotonEngine {
         if m_total == 0 {
             return Ok(Vec::new());
         }
-        let rt = self.runtime.lock().unwrap();
+        let mut rt = self.runtime.lock().unwrap();
         let RuntimeState {
             ref scratch,
             ref prefill,
             ref gdn_states,
+            ref mut gpu_kv_states,
             ..
         } = *rt;
 
@@ -949,6 +1070,7 @@ impl Qwen4PhotonEngine {
                 prefill,
                 &mut state.ple_state,
                 gdn_states,
+                gpu_kv_states,
                 &mut state.attn_caches,
             )?;
             all_hiddens.extend_from_slice(&h_chunk);
@@ -1102,6 +1224,7 @@ impl Qwen4PhotonEngine {
             ref scratch,
             ref prefill,
             ref gdn_states,
+            ref mut gpu_kv_states,
             ..
         } = *rt;
 
@@ -1125,6 +1248,7 @@ impl Qwen4PhotonEngine {
                     scratch,
                     &mut ple_state,
                     gdn_states,
+                    gpu_kv_states,
                     &mut attn_caches,
                 )?
             } else {
@@ -1137,6 +1261,7 @@ impl Qwen4PhotonEngine {
                     prefill,
                     &mut ple_state,
                     gdn_states,
+                    gpu_kv_states,
                     &mut attn_caches,
                 )?
             };
@@ -1260,6 +1385,7 @@ impl Qwen4PhotonEngine {
             let RuntimeState {
                 ref scratch,
                 ref gdn_states,
+                ref mut gpu_kv_states,
                 ..
             } = *rt;
             let logits = self
@@ -1271,6 +1397,7 @@ impl Qwen4PhotonEngine {
                     scratch,
                     &mut ple_state,
                     gdn_states,
+                    gpu_kv_states,
                     &mut attn_caches,
                 )?
                 .ok_or("missing decode logits")?;
@@ -1328,6 +1455,7 @@ impl Qwen4PhotonEngine {
         scratch: &GpuScratch,
         ple_state: &mut PleState,
         gdn_states: &HashMap<(usize, usize), GpuGdnState>,
+        gpu_kv_states: &mut HashMap<(usize, usize), GpuKvState>,
         attn_caches: &mut HashMap<(usize, usize), FullAttnCache>,
     ) -> Result<Option<Vec<f32>>, String> {
         // 1. Single-row token embedding -> tile into GPU-resident 4-stream hyper-connection [8192]
@@ -1344,11 +1472,11 @@ impl Qwen4PhotonEngine {
         };
 
         // Helper to flush a range of layers with minimal CommandBuffers (chaining consecutive GDN layers!)
-        let run_range = |pass: usize,
-                         range: std::ops::Range<usize>,
-                         ple_state: &mut PleState,
-                         attn_caches: &mut HashMap<(usize, usize), FullAttnCache>,
-                         prev_exit: Option<&[f32]>|
+        let mut run_range = |pass: usize,
+                             range: std::ops::Range<usize>,
+                             ple_state: &mut PleState,
+                             attn_caches: &mut HashMap<(usize, usize), FullAttnCache>,
+                             prev_exit: Option<&[f32]>|
          -> Result<(), String> {
             let mut active: Option<(
                 candle_metal_kernels::metal::CommandBuffer,
@@ -1497,17 +1625,29 @@ impl Qwen4PhotonEngine {
                                 1,
                             );
                         }
-                        // Sync ONCE for PHOTON hierarchical KV-cache attention
+                        // Sync ONCE for PHOTON hierarchical KV-cache attention (runs 100% on Metal GPU!)
                         flush(&mut active);
 
                         let cache = attn_caches.get_mut(&(pass, l)).unwrap();
-                        let attn_out =
-                            self.compute_full_attn_kv(q_norm, k_norm, pos, mode, cache, scratch);
-                        MetalGpuContext::write_f32(&scratch.x_in, &attn_out);
+                        let gkv = gpu_kv_states.get_mut(&(pass, l)).unwrap();
+                        let kv_len = self.prepare_single_full_attn_kv_gpu(
+                            q_norm, k_norm, pos, mode, cache, gkv, scratch,
+                        )?;
 
-                        // Open new CB for o_proj + hc_write + full GPU MoE block (stays open for next GDN layers!)
+                        // Open new CB for GPU FlashAttention + o_proj + hc_write + full GPU MoE block!
                         let cmd = self.gpu.new_command_buffer()?;
                         let enc = cmd.compute_command_encoder_no_fence();
+                        self.gpu.encode_full_attn_prefill(
+                            &enc,
+                            &scratch.z,
+                            &scratch.gdn_y,
+                            &gkv.k_buf,
+                            &gkv.v_buf,
+                            &scratch.x_in,
+                            kv_len - 1,
+                            1,
+                            1.0 / (FULL_HEAD_DIM as f32).sqrt(),
+                        );
                         let pbuf = Some((&scratch.partials, 0usize));
                         self.gpu.encode_stq_spec1(
                             &enc,
@@ -1760,15 +1900,20 @@ impl Qwen4PhotonEngine {
         );
     }
 
-    fn compute_full_attn_kv(
+    /// Prepares single-token `q` (RMSNorm + partial RoPE -> `scratch.z`), `gate` (`scratch.gdn_y`),
+    /// appends `(k, v)` to flat `FullAttnCache`, and incrementally syncs ONLY dirty KV slots
+    /// (2 KB on normal steps!) into persistent Metal GPU `gkv` — ZERO CPU attention!
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_single_full_attn_kv_gpu(
         &self,
         q_norm_off: usize,
         k_norm_off: usize,
         pos: usize,
         mode: ExecutionMode,
         cache: &mut FullAttnCache,
+        gkv: &mut GpuKvState,
         scratch: &GpuScratch,
-    ) -> Vec<f32> {
+    ) -> Result<usize, String> {
         let q_and_gate = MetalGpuContext::read_f32(&scratch.qkv, 8192);
         let mut k = MetalGpuContext::read_f32(&scratch.k_512, 512);
         let v = MetalGpuContext::read_f32(&scratch.v_512, 512);
@@ -1796,56 +1941,11 @@ impl Qwen4PhotonEngine {
             apply_partial_rope(&mut k[h * FULL_HEAD_DIM..(h + 1) * FULL_HEAD_DIM], pos);
         }
 
-        cache.append(k, v, mode);
-
-        let scale = 1.0 / (FULL_HEAD_DIM as f32).sqrt();
-        let group_size = FULL_ATTN_HEADS / FULL_KV_HEADS;
-        let mut attn_out = vec![0.0f32; FULL_ATTN_HEADS * FULL_HEAD_DIM];
-
-        // Parallelize across all 16 query heads with single-pass online softmax (zero heap allocs!)
-        attn_out
-            .par_chunks_mut(FULL_HEAD_DIM)
-            .enumerate()
-            .for_each(|(h, oh)| {
-                let kvh = h / group_size;
-                let qh = &q[h * FULL_HEAD_DIM..(h + 1) * FULL_HEAD_DIM];
-                let mut m_i = f32::NEG_INFINITY;
-                let mut l_i = 0.0f32;
-                for (kc, vc) in cache.iter_kv() {
-                    let kh = &kc[kvh * FULL_HEAD_DIM..(kvh + 1) * FULL_HEAD_DIM];
-                    let vh = &vc[kvh * FULL_HEAD_DIM..(kvh + 1) * FULL_HEAD_DIM];
-                    let mut s0 = 0.0f32;
-                    let mut s1 = 0.0f32;
-                    let mut s2 = 0.0f32;
-                    let mut s3 = 0.0f32;
-                    for (qa, ka) in qh
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .zip(kh.as_chunks::<4>().0.iter())
-                    {
-                        s0 += qa[0] * ka[0];
-                        s1 += qa[1] * ka[1];
-                        s2 += qa[2] * ka[2];
-                        s3 += qa[3] * ka[3];
-                    }
-                    let sc = ((s0 + s1) + (s2 + s3)) * scale;
-                    let new_m = m_i.max(sc);
-                    let alpha = (m_i - new_m).exp();
-                    let prob = (sc - new_m).exp();
-                    for d in 0..FULL_HEAD_DIM {
-                        oh[d] = oh[d] * alpha + prob * vh[d];
-                    }
-                    l_i = l_i * alpha + prob;
-                    m_i = new_m;
-                }
-                let inv_l = 1.0 / l_i.max(1e-12);
-                let gh = &gate[h * FULL_HEAD_DIM..(h + 1) * FULL_HEAD_DIM];
-                for d in 0..FULL_HEAD_DIM {
-                    oh[d] = (oh[d] * inv_l) * (1.0 / (1.0 + (-gh[d]).exp()));
-                }
-            });
-        attn_out
+        cache.append(&k, &v, mode);
+        let kv_len = cache.sync_to_gpu(&self.gpu, gkv)?;
+        MetalGpuContext::write_f32(&scratch.z, &q);
+        MetalGpuContext::write_f32(&scratch.gdn_y, &gate);
+        Ok(kv_len)
     }
 
     fn encode_moe_block_gpu(
@@ -2042,6 +2142,7 @@ impl Qwen4PhotonEngine {
         pf: &PrefillScratch,
         ple_state: &mut PleState,
         gdn_states: &HashMap<(usize, usize), GpuGdnState>,
+        gpu_kv_states: &mut HashMap<(usize, usize), GpuKvState>,
         attn_caches: &mut HashMap<(usize, usize), FullAttnCache>,
     ) -> Result<Option<Vec<f32>>, String> {
         let m = token_ids.len();
@@ -2212,10 +2313,11 @@ impl Qwen4PhotonEngine {
                         cmd.commit();
                         cmd.wait_until_completed();
 
-                        // Causal PHOTON hierarchical KV-cache FlashAttention on Metal GPU!
+                        // Causal PHOTON hierarchical KV-cache FlashAttention on Metal GPU (zero realloc!)
                         let cache = attn_caches.get_mut(&(pass, l)).unwrap();
-                        let (k_buf, v_buf, base_kv) = self.prepare_full_attn_kv_gpu(
-                            q_norm, k_norm, start_pos, m, mode, cache, pf,
+                        let gkv = gpu_kv_states.get_mut(&(pass, l)).unwrap();
+                        let base_kv = self.prepare_full_attn_kv_gpu(
+                            q_norm, k_norm, start_pos, m, mode, cache, gkv, pf,
                         )?;
 
                         let cmd2 = self.gpu.new_command_buffer()?;
@@ -2224,8 +2326,8 @@ impl Qwen4PhotonEngine {
                             &enc2,
                             &pf.z,
                             &pf.gdn_y,
-                            &k_buf,
-                            &v_buf,
+                            &gkv.k_buf,
+                            &gkv.v_buf,
                             &pf.x_in,
                             base_kv,
                             m,
@@ -2362,6 +2464,7 @@ impl Qwen4PhotonEngine {
         pf: &PrefillScratch,
         ple_state: &mut PleState,
         gdn_states: &HashMap<(usize, usize), GpuGdnState>,
+        gpu_kv_states: &mut HashMap<(usize, usize), GpuKvState>,
         attn_caches: &mut HashMap<(usize, usize), FullAttnCache>,
     ) -> Result<Vec<f32>, String> {
         let m = emb_slice.len() / HIDDEN;
@@ -2381,11 +2484,11 @@ impl Qwen4PhotonEngine {
             MetalGpuContext::write_f32(&scratch.stream4, &stream4_init);
             let ple_tok = ple_tokens.map(|p| p[0]);
 
-            let run_range_1 = |pass: usize,
-                               range: std::ops::Range<usize>,
-                               ple_state: &mut PleState,
-                               attn_caches: &mut HashMap<(usize, usize), FullAttnCache>,
-                               prev_exit: Option<&[f32]>|
+            let mut run_range_1 = |pass: usize,
+                                   range: std::ops::Range<usize>,
+                                   ple_state: &mut PleState,
+                                   attn_caches: &mut HashMap<(usize, usize), FullAttnCache>,
+                                   prev_exit: Option<&[f32]>|
              -> Result<(), String> {
                 let mut active: Option<(
                     candle_metal_kernels::metal::CommandBuffer,
@@ -2535,13 +2638,24 @@ impl Qwen4PhotonEngine {
                             flush(&mut active);
 
                             let cache = attn_caches.get_mut(&(pass, l)).unwrap();
-                            let attn_out = self.compute_full_attn_kv(
-                                q_norm, k_norm, start_pos, mode, cache, scratch,
-                            );
-                            MetalGpuContext::write_f32(&scratch.x_in, &attn_out);
+                            let gkv = gpu_kv_states.get_mut(&(pass, l)).unwrap();
+                            let kv_len = self.prepare_single_full_attn_kv_gpu(
+                                q_norm, k_norm, start_pos, mode, cache, gkv, scratch,
+                            )?;
 
                             let cmd = self.gpu.new_command_buffer()?;
                             let enc = cmd.compute_command_encoder_no_fence();
+                            self.gpu.encode_full_attn_prefill(
+                                &enc,
+                                &scratch.z,
+                                &scratch.gdn_y,
+                                &gkv.k_buf,
+                                &gkv.v_buf,
+                                &scratch.x_in,
+                                kv_len - 1,
+                                1,
+                                1.0 / (FULL_HEAD_DIM as f32).sqrt(),
+                            );
                             let pbuf = Some((&scratch.partials, 0usize));
                             self.gpu.encode_stq_spec1(
                                 &enc,
@@ -2626,11 +2740,11 @@ impl Qwen4PhotonEngine {
         }
         MetalGpuContext::write_f32(&pf.stream4, &stream4_init);
 
-        let run_range_b = |pass: usize,
-                           range: std::ops::Range<usize>,
-                           ple_state: &mut PleState,
-                           attn_caches: &mut HashMap<(usize, usize), FullAttnCache>,
-                           prev_exit: Option<&[f32]>|
+        let mut run_range_b = |pass: usize,
+                               range: std::ops::Range<usize>,
+                               ple_state: &mut PleState,
+                               attn_caches: &mut HashMap<(usize, usize), FullAttnCache>,
+                               prev_exit: Option<&[f32]>|
          -> Result<(), String> {
             for l in range {
                 if pass == 0 && l == 1 {
@@ -2759,8 +2873,9 @@ impl Qwen4PhotonEngine {
                         cmd.wait_until_completed();
 
                         let cache = attn_caches.get_mut(&(pass, l)).unwrap();
-                        let (k_buf, v_buf, base_kv) = self.prepare_full_attn_kv_gpu(
-                            q_norm, k_norm, start_pos, m, mode, cache, pf,
+                        let gkv = gpu_kv_states.get_mut(&(pass, l)).unwrap();
+                        let base_kv = self.prepare_full_attn_kv_gpu(
+                            q_norm, k_norm, start_pos, m, mode, cache, gkv, pf,
                         )?;
 
                         let cmd2 = self.gpu.new_command_buffer()?;
@@ -2769,8 +2884,8 @@ impl Qwen4PhotonEngine {
                             &enc2,
                             &pf.z,
                             &pf.gdn_y,
-                            &k_buf,
-                            &v_buf,
+                            &gkv.k_buf,
+                            &gkv.v_buf,
                             &pf.x_in,
                             base_kv,
                             m,
@@ -3100,6 +3215,9 @@ impl Qwen4PhotonEngine {
     /// Prepares RMSNorm + partial RoPE Q/K/V and uploads flat KV cache for GPU FlashAttention.
     /// Writes `q_roped` into `pf.z` and `gate` into `pf.gdn_y`, then updates `cache` with the M tokens.
     #[allow(clippy::too_many_arguments)]
+    /// Prepares batched prefill `q` (`pf.z`), `gate` (`pf.gdn_y`), and writes ONLY the `m` new
+    /// `(k, v)` entries into persistent Metal GPU `gkv` (ZERO 432 MB Metal buffer reallocations!).
+    /// Returns `base_kv` so `encode_full_attn_prefill` attends causally over `0..base_kv + t + 1`.
     fn prepare_full_attn_kv_gpu(
         &self,
         q_norm_off: usize,
@@ -3108,29 +3226,30 @@ impl Qwen4PhotonEngine {
         m: usize,
         mode: ExecutionMode,
         cache: &mut FullAttnCache,
+        gkv: &mut GpuKvState,
         pf: &PrefillScratch,
-    ) -> Result<(Buffer, Buffer, usize), String> {
+    ) -> Result<usize, String> {
         let q_and_gate_all = MetalGpuContext::read_f32(&pf.qkv, m * 8192);
         let k_raw_all = MetalGpuContext::read_f32(&pf.k_512, m * 512);
         let v_raw_all = MetalGpuContext::read_f32(&pf.v_512, m * 512);
         let q_norm_w = self.trunk.read_bf16_vec(q_norm_off, FULL_HEAD_DIM);
         let k_norm_w = self.trunk.read_bf16_vec(k_norm_off, FULL_HEAD_DIM);
 
-        let base_kv = cache.sink_k.len() + cache.coarse_k.len() + cache.local_k.len();
+        // 1. Ensure existing compressed prefix `[0..base_kv)` is synced to persistent GPU `gkv`
+        let base_kv = cache.sync_to_gpu(&self.gpu, gkv)?;
+        gkv.ensure_capacity(&self.gpu, base_kv + m, base_kv)?;
+
         let mut q_all = vec![0.0f32; m * FULL_ATTN_HEADS * FULL_HEAD_DIM];
         let mut gate_all = vec![0.0f32; m * FULL_ATTN_HEADS * FULL_HEAD_DIM];
-        let mut k_flat = Vec::with_capacity((base_kv + m) * 512);
-        let mut v_flat = Vec::with_capacity((base_kv + m) * 512);
-        for (kc, vc) in cache.iter_kv() {
-            k_flat.extend_from_slice(kc);
-            v_flat.extend_from_slice(vc);
-        }
+        let mut k_new = vec![0.0f32; m * 512];
+        let mut any_compressed = false;
 
         for t in 0..m {
             let pos = start_pos + t;
             let q_and_gate = &q_and_gate_all[t * 8192..(t + 1) * 8192];
-            let mut k = k_raw_all[t * 512..(t + 1) * 512].to_vec();
-            let v = v_raw_all[t * 512..(t + 1) * 512].to_vec();
+            let k_slice = &mut k_new[t * 512..(t + 1) * 512];
+            k_slice.copy_from_slice(&k_raw_all[t * 512..(t + 1) * 512]);
+            let v_slice = &v_raw_all[t * 512..(t + 1) * 512];
 
             let q_t = &mut q_all
                 [t * FULL_ATTN_HEADS * FULL_HEAD_DIM..(t + 1) * FULL_ATTN_HEADS * FULL_HEAD_DIM];
@@ -3148,24 +3267,32 @@ impl Qwen4PhotonEngine {
             }
             for h in 0..FULL_KV_HEADS {
                 let kn = rms_norm_1d(
-                    &k[h * FULL_HEAD_DIM..(h + 1) * FULL_HEAD_DIM],
+                    &k_slice[h * FULL_HEAD_DIM..(h + 1) * FULL_HEAD_DIM],
                     &k_norm_w,
                     RMS_EPS,
                 );
-                k[h * FULL_HEAD_DIM..(h + 1) * FULL_HEAD_DIM].copy_from_slice(&kn);
-                apply_partial_rope(&mut k[h * FULL_HEAD_DIM..(h + 1) * FULL_HEAD_DIM], pos);
+                k_slice[h * FULL_HEAD_DIM..(h + 1) * FULL_HEAD_DIM].copy_from_slice(&kn);
+                apply_partial_rope(
+                    &mut k_slice[h * FULL_HEAD_DIM..(h + 1) * FULL_HEAD_DIM],
+                    pos,
+                );
             }
 
-            k_flat.extend_from_slice(&k);
-            v_flat.extend_from_slice(&v);
-            cache.append(k, v, mode);
+            if cache.append(k_slice, v_slice, mode) {
+                any_compressed = true;
+            }
         }
 
+        // 2. Write ONLY the `m` new KV vectors (512 KB for M=256!) at offset `base_kv`!
+        MetalGpuContext::write_f32_at(&gkv.k_buf, base_kv * 512, &k_new);
+        MetalGpuContext::write_f32_at(&gkv.v_buf, base_kv * 512, &v_raw_all);
+        if !any_compressed {
+            // `gkv` already holds exact `[0..base_kv + m)` matching `cache` -> zero re-sync needed!
+            cache.gpu_dirty_from = cache.len();
+        }
         MetalGpuContext::write_f32(&pf.z, &q_all);
         MetalGpuContext::write_f32(&pf.gdn_y, &gate_all);
-        let k_buf = self.gpu.upload_f32(&k_flat)?;
-        let v_buf = self.gpu.upload_f32(&v_flat)?;
-        Ok((k_buf, v_buf, base_kv))
+        Ok(base_kv)
     }
 
     fn run_moe_experts_batch_gpu(
@@ -3869,11 +3996,12 @@ mod diag_tests {
 
         // 1. Serial M=1 prefill reference
         let num_passes = eng.loop_manifest.as_ref().map_or(1, |m| m.num_passes);
-        let rt = eng.runtime.lock().unwrap();
+        let mut rt = eng.runtime.lock().unwrap();
         let RuntimeState {
             ref scratch,
             ref prefill,
             ref gdn_states,
+            ref mut gpu_kv_states,
             ..
         } = *rt;
 
@@ -3902,6 +4030,7 @@ mod diag_tests {
                     scratch,
                     &mut ple_s,
                     gdn_states,
+                    gpu_kv_states,
                     &mut attn_s,
                 )
                 .expect("serial")
@@ -3936,6 +4065,7 @@ mod diag_tests {
                 prefill,
                 &mut ple_b,
                 gdn_states,
+                gpu_kv_states,
                 &mut attn_b,
             )
             .expect("batch")
@@ -4001,6 +4131,7 @@ mod diag_tests {
             prefill,
             &mut ple_256,
             gdn_states,
+            gpu_kv_states,
             &mut attn_256,
         )
         .expect("256 prefill");

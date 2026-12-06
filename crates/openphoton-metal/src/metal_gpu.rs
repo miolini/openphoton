@@ -351,6 +351,27 @@ impl MetalGpuContext {
         }
     }
 
+    /// Copies `src` into a `StorageModeShared` `Buffer` starting at `f32_offset` floats.
+    /// Caller must ensure no in-flight GPU command buffer is concurrently accessing `buf`.
+    #[allow(unsafe_code)]
+    pub fn write_f32_at(buf: &Buffer, f32_offset: usize, src: &[f32]) {
+        if src.is_empty() {
+            return;
+        }
+        let byte_off = f32_offset * std::mem::size_of::<f32>();
+        let byte_len = std::mem::size_of_val(src);
+        assert!(byte_off + byte_len <= buf.length(), "write_f32_at overflow");
+        // SAFETY: `buf` is a StorageModeShared Metal buffer of length >= `byte_off + byte_len`,
+        // its contents pointer is valid, and caller guarantees no concurrent GPU use.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                src.as_ptr() as *const u8,
+                buf.contents().add(byte_off),
+                byte_len,
+            );
+        }
+    }
+
     /// Loads a file directly into a `StorageModeShared` Metal buffer with zero duplicate host copy.
     #[allow(unsafe_code)]
     pub fn load_file_shared(&self, path: &std::path::Path) -> Result<(Buffer, usize), String> {
