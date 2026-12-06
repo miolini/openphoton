@@ -1298,7 +1298,7 @@ impl Qwen4PhotonEngine {
         if !state.gdn_initialized {
             for gs in gdn_states.values() {
                 MetalGpuContext::zero_bytes(&gs.conv_buf, 4 * GDN_CONV_DIM * 4);
-                MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 2);
+                MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 4);
             }
             state.gdn_initialized = true;
             state.gdn_live_on_gpu = true;
@@ -1496,7 +1496,7 @@ impl Qwen4PhotonEngine {
         if start_pos == 0 {
             for gs in rt.gdn_states.values() {
                 MetalGpuContext::zero_bytes(&gs.conv_buf, 4 * GDN_CONV_DIM * 4);
-                MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 2);
+                MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 4);
             }
         }
 
@@ -5103,7 +5103,7 @@ mod diag_tests {
         let mut ple_s = PleState::new(eng.eos_token_id);
         for gs in gdn_states.values() {
             MetalGpuContext::zero_bytes(&gs.conv_buf, 4 * GDN_CONV_DIM * 4);
-            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 2);
+            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 4);
         }
         let t_serial = Instant::now();
         let mut logits_serial = Vec::new();
@@ -5139,7 +5139,7 @@ mod diag_tests {
         let mut ple_b = PleState::new(eng.eos_token_id);
         for gs in gdn_states.values() {
             MetalGpuContext::zero_bytes(&gs.conv_buf, 4 * GDN_CONV_DIM * 4);
-            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 2);
+            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 4);
         }
         let t_batch = Instant::now();
         let logits_batch = eng
@@ -5197,7 +5197,7 @@ mod diag_tests {
         let ids256: Vec<u32> = ids.iter().copied().cycle().take(256).collect();
         for gs in gdn_states.values() {
             MetalGpuContext::zero_bytes(&gs.conv_buf, 4 * GDN_CONV_DIM * 4);
-            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 2);
+            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 4);
         }
         let mut attn_256 = HashMap::new();
         for pass in 0..num_passes {
@@ -5255,7 +5255,7 @@ mod diag_tests {
         // Warm up once at M=64 so Metal shader caches & page tables are resident
         for gs in gdn_states.values() {
             MetalGpuContext::zero_bytes(&gs.conv_buf, 4 * GDN_CONV_DIM * 4);
-            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 2);
+            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 4);
         }
         let mut attn = HashMap::new();
         for l in 0..NUM_LAYERS {
@@ -5283,7 +5283,7 @@ mod diag_tests {
         // Now simulate a realistic 8,192-token prefill in 32 chunks of M=256 and print profile at key positions
         for gs in gdn_states.values() {
             MetalGpuContext::zero_bytes(&gs.conv_buf, 4 * GDN_CONV_DIM * 4);
-            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 2);
+            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 4);
         }
         attn.clear();
         for l in 0..NUM_LAYERS {
@@ -5346,7 +5346,7 @@ mod diag_tests {
 
         for gs in gdn_states.values() {
             MetalGpuContext::zero_bytes(&gs.conv_buf, 4 * GDN_CONV_DIM * 4);
-            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 2);
+            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 4);
         }
         let mut attn = HashMap::new();
         for l in 0..NUM_LAYERS {
@@ -5626,7 +5626,7 @@ mod diag_tests {
 
         for gs in gdn_states.values() {
             MetalGpuContext::zero_bytes(&gs.conv_buf, 4 * GDN_CONV_DIM * 4);
-            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 2);
+            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 4);
         }
         let mut attn = HashMap::new();
         for l in 0..NUM_LAYERS {
@@ -5928,7 +5928,7 @@ mod diag_tests {
             let ids256: Vec<u32> = (100u32..356u32).collect();
             for gs in gdn_states.values() {
                 MetalGpuContext::zero_bytes(&gs.conv_buf, 4 * GDN_CONV_DIM * 4);
-                MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 2);
+                MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 4);
             }
             let mut attn = HashMap::new();
             for l in 0..NUM_LAYERS {

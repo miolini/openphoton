@@ -568,7 +568,7 @@ kernel void gdn_recurrence_step(
     device const ushort* dt_bias [[buffer(6)]],
     device const ushort* norm_w [[buffer(7)]],
     device float* conv_buf [[buffer(8)]],
-    device half* state_s [[buffer(9)]],
+    device float* state_s [[buffer(9)]],
     device float* y_out [[buffer(10)]],
     constant GdnParams& p [[buffer(11)]],
     uint tid [[thread_index_in_threadgroup]],
@@ -627,18 +627,18 @@ kernel void gdn_recurrence_step(
     float decay = exp(-exp(bf16_to_f32(a_log[vh])) * sp);
     float beta = 1.0f / (1.0f + exp(-b_in[vh]));
 
-    // Coalesced [vh, c, d] FP16 layout (2x less GDN state DRAM bandwidth!)
-    device half* s_head = state_s + vh * 16384u + d;
+    // Coalesced [vh, c, d] FP32 layout (overflow-safe at 12k-64k context!)
+    device float* s_head = state_s + vh * 16384u + d;
     float sk = 0.0f;
     for (uint c = 0u; c < 128u; ++c) {
-        sk = fma(float(s_head[c * 128u]), k_sh[c], sk);
+        sk = fma(s_head[c * 128u], k_sh[c], sk);
     }
     sk *= decay;
     float delta = beta * (v_sh[d] - sk);
     float yv = 0.0f;
     for (uint c = 0u; c < 128u; ++c) {
-        float sv = fma(float(s_head[c * 128u]), decay, delta * k_sh[c]);
-        s_head[c * 128u] = half(sv);
+        float sv = fma(s_head[c * 128u], decay, delta * k_sh[c]);
+        s_head[c * 128u] = sv;
         yv = fma(sv, q_sh[c], yv);
     }
 
@@ -1595,7 +1595,7 @@ kernel void gdn_recurrence_seq(
     device const float* b_all [[buffer(2)]],     // [M, 32]
     device const ushort* a_log [[buffer(3)]],    // [32] BF16
     device const ushort* dt_bias [[buffer(4)]],  // [32] BF16
-    device half* state_s [[buffer(5)]],          // [32, 128, 128] FP16!
+    device float* state_s [[buffer(5)]],         // [32, 128, 128] FP32 (overflow-safe!)
     device float* y_all [[buffer(6)]],           // [M, 4096]
     constant GdnSeqParams& p [[buffer(7)]],
     uint lane [[thread_index_in_threadgroup]],   // 0..31 (single simdgroup = ZERO barriers!)
@@ -1605,9 +1605,9 @@ kernel void gdn_recurrence_seq(
     uint kh = vh >> 1;
     uint d = tgid.y * 32u + lane;
 
-    // 8 KB on-chip SRAM holds 128 x 32 slice of state_s[vh] in FP16 (2x higher GPU core occupancy!)
-    threadgroup half S_tg[128][32];
-    device half* s_head = state_s + vh * 16384u + d;
+    // 16 KB on-chip SRAM holds 128 x 32 slice of state_s[vh] in exact FP32!
+    threadgroup float S_tg[128][32];
+    device float* s_head = state_s + vh * 16384u + d;
     for (uint c = 0u; c < 128u; ++c) {
         S_tg[c][lane] = s_head[c * 128u];
     }
@@ -1631,10 +1631,10 @@ kernel void gdn_recurrence_seq(
         for (uint cg = 0u; cg < 32u; ++cg) {
             float4 kc = simd_broadcast(kv, cg);
             uint c = cg * 4u;
-            sk0 = fma(float(S_tg[c + 0u][lane]), kc.x, sk0);
-            sk1 = fma(float(S_tg[c + 1u][lane]), kc.y, sk1);
-            sk2 = fma(float(S_tg[c + 2u][lane]), kc.z, sk2);
-            sk3 = fma(float(S_tg[c + 3u][lane]), kc.w, sk3);
+            sk0 = fma(S_tg[c + 0u][lane], kc.x, sk0);
+            sk1 = fma(S_tg[c + 1u][lane], kc.y, sk1);
+            sk2 = fma(S_tg[c + 2u][lane], kc.z, sk2);
+            sk3 = fma(S_tg[c + 3u][lane], kc.w, sk3);
         }
         float sk = ((sk0 + sk1) + (sk2 + sk3)) * decay;
         float delta = beta * (v_d - sk);
@@ -1644,14 +1644,14 @@ kernel void gdn_recurrence_seq(
             float4 kc = simd_broadcast(kv, cg);
             float4 qc = simd_broadcast(qv, cg);
             uint c = cg * 4u;
-            float sv0 = fma(float(S_tg[c + 0u][lane]), decay, delta * kc.x);
-            float sv1 = fma(float(S_tg[c + 1u][lane]), decay, delta * kc.y);
-            float sv2 = fma(float(S_tg[c + 2u][lane]), decay, delta * kc.z);
-            float sv3 = fma(float(S_tg[c + 3u][lane]), decay, delta * kc.w);
-            S_tg[c + 0u][lane] = half(sv0);
-            S_tg[c + 1u][lane] = half(sv1);
-            S_tg[c + 2u][lane] = half(sv2);
-            S_tg[c + 3u][lane] = half(sv3);
+            float sv0 = fma(S_tg[c + 0u][lane], decay, delta * kc.x);
+            float sv1 = fma(S_tg[c + 1u][lane], decay, delta * kc.y);
+            float sv2 = fma(S_tg[c + 2u][lane], decay, delta * kc.z);
+            float sv3 = fma(S_tg[c + 3u][lane], decay, delta * kc.w);
+            S_tg[c + 0u][lane] = sv0;
+            S_tg[c + 1u][lane] = sv1;
+            S_tg[c + 2u][lane] = sv2;
+            S_tg[c + 3u][lane] = sv3;
             y0 = fma(sv0, qc.x, y0);
             y1 = fma(sv1, qc.y, y1);
             y2 = fma(sv2, qc.z, y2);
@@ -1660,7 +1660,7 @@ kernel void gdn_recurrence_seq(
         y_all[t * 4096u + vh * 128u + d] = (y0 + y1) + (y2 + y3);
     }
 
-    // Store updated state_s ONCE back to DRAM (direct FP16 store)!
+    // Store updated state_s ONCE back to DRAM (exact FP32)!
     for (uint c = 0u; c < 128u; ++c) {
         s_head[c * 128u] = S_tg[c][lane];
     }

@@ -382,32 +382,28 @@ pub fn resolve_hc(shard: &GpuShard, prefix: &str, with_inject: bool) -> Result<H
 /// Persistent Metal GPU recurrent state for one `(pass, layer)` Gated-DeltaNet block.
 pub struct GpuGdnState {
     pub conv_buf: Buffer, // [4, 8192] f32
-    pub state_s: Buffer,  // [32, 128, 128] f16 (2x less GDN DRAM bandwidth & 2x less GPU RAM!)
+    pub state_s: Buffer,  // [32, 128, 128] f32 (kept FP32 to prevent long-context >65504 overflow!)
 }
 
 impl GpuGdnState {
     pub fn new(gpu: &MetalGpuContext) -> Result<Self, String> {
         let conv_buf = gpu.alloc_shared(4 * GDN_CONV_DIM * 4)?;
-        let state_s = gpu.alloc_shared(GDN_V_HEADS * GDN_HEAD_DIM * GDN_HEAD_DIM * 2)?;
+        let state_s = gpu.alloc_shared(GDN_V_HEADS * GDN_HEAD_DIM * GDN_HEAD_DIM * 4)?;
         MetalGpuContext::zero_bytes(&conv_buf, 4 * GDN_CONV_DIM * 4);
-        MetalGpuContext::zero_bytes(&state_s, GDN_V_HEADS * GDN_HEAD_DIM * GDN_HEAD_DIM * 2);
+        MetalGpuContext::zero_bytes(&state_s, GDN_V_HEADS * GDN_HEAD_DIM * GDN_HEAD_DIM * 4);
         Ok(Self { conv_buf, state_s })
     }
 
     pub fn snapshot(&self) -> (Vec<f32>, Vec<f32>) {
         (
             MetalGpuContext::read_f32(&self.conv_buf, 4 * GDN_CONV_DIM),
-            MetalGpuContext::read_f32_from_f16_at(
-                &self.state_s,
-                0,
-                GDN_V_HEADS * GDN_HEAD_DIM * GDN_HEAD_DIM,
-            ),
+            MetalGpuContext::read_f32(&self.state_s, GDN_V_HEADS * GDN_HEAD_DIM * GDN_HEAD_DIM),
         )
     }
 
     pub fn restore(&self, conv: &[f32], s: &[f32]) {
         MetalGpuContext::write_f32(&self.conv_buf, conv);
-        MetalGpuContext::write_f16_from_f32_at(&self.state_s, 0, s);
+        MetalGpuContext::write_f32(&self.state_s, s);
     }
 }
 
