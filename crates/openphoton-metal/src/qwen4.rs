@@ -2398,8 +2398,7 @@ impl Qwen4PhotonEngine {
             ks_z,
             1,
         );
-        let pbuf = Some((&scratch.partials, 0usize));
-        self.gpu.encode_gdn_step(
+        self.gpu.encode_gdn_step_fused_prerot(
             enc,
             &scratch.qkv,
             &scratch.z,
@@ -2413,25 +2412,36 @@ impl Qwen4PhotonEngine {
             &gs.conv_buf,
             &gs.state_s,
             &scratch.gdn_y,
+            &self.trunk_stq.buf,
+            out_proj.suh,
+            &scratch.sc,
             RMS_EPS,
         );
-        self.gpu.encode_stq_spec1(
+        let ks_out = self.gpu.encode_stq_spec1_matmul_only(
             enc,
-            &scratch.gdn_y,
-            0,
             &scratch.sc,
             &self.trunk_stq.buf,
             out_proj.trellis,
             &self.trunk_stq.buf,
-            out_proj.suh,
+            out_proj.svh,
+            &scratch.out_2048,
+            0,
+            Some((&scratch.partials, 0)),
+            4096,
+            HIDDEN,
+            out_proj.n,
+            1,
+        );
+        self.gpu.encode_stq_spec1_finish_only(
+            enc,
+            &scratch.partials,
+            0,
             &self.trunk_stq.buf,
             out_proj.svh,
             &scratch.out_2048,
             0,
-            pbuf,
-            4096,
             HIDDEN,
-            out_proj.n,
+            ks_out,
             1,
         );
     }
@@ -3699,24 +3709,50 @@ impl Qwen4PhotonEngine {
             m,
             1.0,
         );
-        self.gpu.encode_gdn_seq(
-            enc,
-            &pf.qkv,
-            &pf.y_raw,
-            &pf.z,
-            &pf.a,
-            &pf.b,
-            &self.trunk.buf,
-            conv_w,
-            a_log,
-            dt_bias,
-            norm_w,
-            &gs.conv_buf,
-            &gs.state_s,
-            &pf.gdn_y,
-            m,
-            RMS_EPS,
-        );
+        if m >= 32 {
+            self.gpu.encode_gdn_chunked(
+                enc,
+                &pf.qkv,
+                &pf.y_raw,
+                &pf.z,
+                &pf.a,
+                &pf.b,
+                &self.trunk.buf,
+                conv_w,
+                a_log,
+                dt_bias,
+                norm_w,
+                &gs.conv_buf,
+                &gs.state_s,
+                &pf.gdn_y,
+                &pf.exp_gate,
+                &pf.exp_up,
+                &pf.exp_mid,
+                &pf.exp_sc,
+                &pf.exp_y_raw,
+                m,
+                RMS_EPS,
+            );
+        } else {
+            self.gpu.encode_gdn_seq(
+                enc,
+                &pf.qkv,
+                &pf.y_raw,
+                &pf.z,
+                &pf.a,
+                &pf.b,
+                &self.trunk.buf,
+                conv_w,
+                a_log,
+                dt_bias,
+                norm_w,
+                &gs.conv_buf,
+                &gs.state_s,
+                &pf.gdn_y,
+                m,
+                RMS_EPS,
+            );
+        }
         self.gpu.encode_stq_spec1_prefill(
             enc,
             &pf.gdn_y,
@@ -4003,7 +4039,7 @@ impl Qwen4PhotonEngine {
         let tg = Instant::now();
         let cmd = self.gpu.new_command_buffer()?;
         let enc = cmd.compute_command_encoder_no_fence();
-        self.gpu.encode_moe_batch_proj(
+        self.gpu.encode_moe_batch_fused_mlp(
             &enc,
             &pf.x_in,
             exp_buf,
@@ -4019,53 +4055,6 @@ impl Qwen4PhotonEngine {
             total_slots,
             active.len(),
             max_cnt,
-            0,
-        );
-        self.gpu.encode_moe_batch_proj(
-            &enc,
-            &pf.x_in,
-            exp_buf,
-            exp_tbl,
-            &pf.active_experts,
-            &pf.slot_expert,
-            &pf.slot_tok,
-            &pf.exp_sc,
-            &pf.exp_y_raw,
-            &pf.exp_up,
-            HIDDEN,
-            EXPERT_INTER,
-            total_slots,
-            active.len(),
-            max_cnt,
-            1,
-        );
-        self.gpu.encode_swiglu(
-            &enc,
-            &pf.exp_gate,
-            0,
-            &pf.exp_up,
-            0,
-            &pf.exp_mid,
-            0,
-            total_slots * EXPERT_INTER,
-        );
-        self.gpu.encode_moe_batch_proj(
-            &enc,
-            &pf.exp_mid,
-            exp_buf,
-            exp_tbl,
-            &pf.active_experts,
-            &pf.slot_expert,
-            &pf.slot_tok,
-            &pf.exp_sc,
-            &pf.exp_y_raw,
-            &pf.exp_sc,
-            EXPERT_INTER,
-            HIDDEN,
-            total_slots,
-            active.len(),
-            max_cnt,
-            2,
         );
         self.gpu.encode_moe_batch_scatter_hc_write(
             &enc,

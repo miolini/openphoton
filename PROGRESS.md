@@ -6,6 +6,21 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 48: Chunkwise Parallel Gated DeltaNet Prefill (`B=32` WY/UT + `simdgroup_float8x8`), Fused MoE Prefill Epilogue, and Single-Read 128-TG Lock-Free GDN Decode
+- **Summary:**
+  - **Chunkwise Parallel Gated DeltaNet Prefill (`gdn_chunk_prepare` + `gdn_chunk_recurrence` in `crates/openphoton-metal/src/kernels.metal`, `metal_gpu.rs`, `qwen4.rs`):**
+    - Replaced sequential 512-step scalar GDN prefill (`m >= 32`) with exact-FP32 `B=32` WY/UT-transform + hardware `simdgroup_float8x8` MMA (512 concurrent prep TGs + 16 chunk steps instead of 512 token steps, zero extra GPU allocations by aliasing idle MoE scratch buffers).
+    - Cut `gdn+sh` from `1,060 ms -> 913–926 ms` (`-140 ms` per 512-token chunk), boosting peak prefill from **`218.3 tok/s -> 237.6 tok/s`** (`+8.8%`) and 4,608-token total prefill from **`26.65s (172.9 eff tok/s) -> 20.00s (230.4 eff tok/s)`**.
+  - **Fused MoE Prefill Epilogue (`moe_batch_up_post_swiglu_down_prerot` + `encode_moe_batch_fused_mlp`):**
+    - Fused `post_had(up) + SwiGLU(gate, up) + prerot(down)` into one Metal kernel and overlapped `post_had(gate)` concurrently with `prerot(up)`, eliminating 80 dispatches/chunk and `exp_up`/`exp_mid` DRAM round-trips.
+  - **Single-Read 128-TG Lock-Free GDN Decode (`gdn_recurrence_step_fast` + `gdn_post_norm_gate_prerot`):**
+    - Upgraded `M=1` GDN decode from 32 TGs (2× `state_s` DRAM reads = 120 MB/tok, 5 barriers/layer) to **128 TGs** (single `state_s` DRAM read in 16 KB FP32 SRAM = `-60 MB/tok`, zero barriers, 4× unrolled FMAs) and fused `post_norm_gate + out_proj suh*Hadamard128 prerot` running concurrently with `gdn_shift_conv`.
+    - Cut `30x_GDN` decode micro-profile by **`-25.4%`** (`57.86 ms -> 43.15 ms`).
+- **Verification:**
+  - Added unit test `test_gdn_chunked_matches_seq` (non-multiple-of-32 `M=67` with non-zero initial `state_s`, `max_diff < 1e-4` on both `y` and `state_s`).
+  - `diag_qwen4_batched_prefill_parity`: exact top-1 match (`" Paris"`), **`max_diff = 0.00033`**.
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **32 tests passed**, 0 warnings; `cargo build --release -p openphoton-cli` succeeded.
+
 ### [2026-12-05] Task 47: `float4` + `simd_broadcast` GDN Prefill (`1.71×` Faster `gdn_seq`, Exact FP32)
 - **Summary:**
   - Sub-profiled `gdn+sh` at `M=512` (`diag_spec_verify_and_gdn_profile`) and found `gdn_recurrence_seq` alone consumed `519.9 ms` (~40% of `gdn+sh`) due to 384 scalar global `q_t`/`k_t` reads per token per thread.

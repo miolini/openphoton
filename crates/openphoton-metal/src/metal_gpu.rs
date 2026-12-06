@@ -201,6 +201,8 @@ pub struct MetalGpuContext {
     pub pipe_swiglu: ComputePipeline,
     pub pipe_silu: ComputePipeline,
     pub pipe_gdn_step: ComputePipeline,
+    pub pipe_gdn_step_fast: ComputePipeline,
+    pub pipe_gdn_post_prerot: ComputePipeline,
     pub pipe_gdn_shift: ComputePipeline,
     pub pipe_hc_norm: ComputePipeline,
     pub pipe_hc_mix: ComputePipeline,
@@ -222,11 +224,14 @@ pub struct MetalGpuContext {
     pub pipe_hc_write_batch: ComputePipeline,
     pub pipe_gdn_pre_conv: ComputePipeline,
     pub pipe_gdn_seq: ComputePipeline,
+    pub pipe_gdn_chunk_prep: ComputePipeline,
+    pub pipe_gdn_chunk_rec: ComputePipeline,
     pub pipe_gdn_post_norm: ComputePipeline,
     pub pipe_gdn_shift_batch: ComputePipeline,
     pub pipe_moe_batch_prerot: ComputePipeline,
     pub pipe_moe_batch_p16: ComputePipeline,
     pub pipe_moe_batch_post: ComputePipeline,
+    pub pipe_moe_batch_up_swiglu_down: ComputePipeline,
     pub pipe_mlx_8bit_p32: ComputePipeline,
     pub pipe_full_attn_prefill: ComputePipeline,
     pub pipe_full_attn_dec_split: ComputePipeline,
@@ -274,6 +279,8 @@ impl MetalGpuContext {
             pipe_swiglu: load_pipe("swiglu_f32")?,
             pipe_silu: load_pipe("silu_inplace_f32")?,
             pipe_gdn_step: load_pipe("gdn_recurrence_step")?,
+            pipe_gdn_step_fast: load_pipe("gdn_recurrence_step_fast")?,
+            pipe_gdn_post_prerot: load_pipe("gdn_post_norm_gate_prerot")?,
             pipe_gdn_shift: load_pipe("gdn_shift_conv")?,
             pipe_hc_norm: load_pipe("hc_group_norm_f32")?,
             pipe_hc_mix: load_pipe("hc_mix_and_inj_f32")?,
@@ -295,11 +302,14 @@ impl MetalGpuContext {
             pipe_hc_write_batch: load_pipe("hc_write_batch")?,
             pipe_gdn_pre_conv: load_pipe("gdn_pre_conv_norm_batch")?,
             pipe_gdn_seq: load_pipe("gdn_recurrence_seq")?,
+            pipe_gdn_chunk_prep: load_pipe("gdn_chunk_prepare")?,
+            pipe_gdn_chunk_rec: load_pipe("gdn_chunk_recurrence")?,
             pipe_gdn_post_norm: load_pipe("gdn_post_norm_gate_batch")?,
             pipe_gdn_shift_batch: load_pipe("gdn_shift_conv_batch")?,
             pipe_moe_batch_prerot: load_pipe("moe_batch_prerot")?,
             pipe_moe_batch_p16: load_pipe("moe_batch_pair1_p16")?,
             pipe_moe_batch_post: load_pipe("moe_batch_post_had")?,
+            pipe_moe_batch_up_swiglu_down: load_pipe("moe_batch_up_post_swiglu_down_prerot")?,
             pipe_mlx_8bit_p32: load_pipe("mlx_affine_8bit_prefill32")?,
             pipe_full_attn_prefill: load_pipe("full_attn_prefill_gpu")?,
             pipe_full_attn_dec_split: load_pipe("full_attn_decode_gqa_splitk")?,
@@ -1132,6 +1142,94 @@ impl MetalGpuContext {
         enc.set_output_buffer(9, Some(state_s_buf), 0);
         enc.set_output_buffer(10, Some(y_out_buf), 0);
         enc.set_bytes(11, &gp);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 32,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+
+        enc.set_compute_pipeline_state(&self.pipe_gdn_shift);
+        enc.set_input_buffer(0, Some(qkv_buf), 0);
+        enc.set_output_buffer(1, Some(conv_buf), 0);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 8192 / 256,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    /// High-occupancy single-read FP32 GDN decode step (`128` TGs, ZERO barriers, -60 MB/tok DRAM reads)
+    /// + fused `gdn_post_norm_gate_prerot` (runs concurrently with `gdn_shift_conv`) writing directly to `sc_out`!
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_gdn_step_fused_prerot(
+        &self,
+        enc: &ComputeCommandEncoder,
+        qkv_buf: &Buffer,
+        z_buf: &Buffer,
+        a_buf: &Buffer,
+        b_buf: &Buffer,
+        trunk_buf: &Buffer,
+        conv_w_off: usize,
+        a_log_off: usize,
+        dt_bias_off: usize,
+        norm_w_off: usize,
+        conv_buf: &Buffer,
+        state_s_buf: &Buffer,
+        y_raw_buf: &Buffer,
+        out_suh_buf: &Buffer,
+        out_suh_off: usize,
+        sc_out_buf: &Buffer,
+        rms_eps: f32,
+    ) {
+        let gp = GdnParams { rms_eps };
+        // Stage 1: Single-read 128-TG lock-free recurrence -> y_raw_buf
+        enc.set_compute_pipeline_state(&self.pipe_gdn_step_fast);
+        enc.set_input_buffer(0, Some(qkv_buf), 0);
+        enc.set_input_buffer(1, Some(a_buf), 0);
+        enc.set_input_buffer(2, Some(b_buf), 0);
+        enc.set_input_buffer(3, Some(trunk_buf), conv_w_off);
+        enc.set_input_buffer(4, Some(trunk_buf), a_log_off);
+        enc.set_input_buffer(5, Some(trunk_buf), dt_bias_off);
+        enc.set_input_buffer(6, Some(conv_buf), 0);
+        enc.set_output_buffer(7, Some(state_s_buf), 0);
+        enc.set_output_buffer(8, Some(y_raw_buf), 0);
+        enc.set_bytes(9, &gp);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 32,
+                height: 4,
+                depth: 1,
+            },
+            MTLSize {
+                width: 32,
+                height: 1,
+                depth: 1,
+            },
+        );
+
+        // Stage 2a: Fused RMSNorm + sigmoid(z) + out_proj suh*Hadamard128 -> sc_out_buf
+        // CONCURRENT WITH Stage 2b: gdn_shift_conv (disjoint buffers)!
+        enc.set_compute_pipeline_state(&self.pipe_gdn_post_prerot);
+        enc.set_input_buffer(0, Some(y_raw_buf), 0);
+        enc.set_input_buffer(1, Some(z_buf), 0);
+        enc.set_input_buffer(2, Some(trunk_buf), norm_w_off);
+        enc.set_input_buffer(3, Some(out_suh_buf), out_suh_off);
+        enc.set_output_buffer(4, Some(sc_out_buf), 0);
+        enc.set_bytes(5, &gp);
         enc.dispatch_thread_groups(
             MTLSize {
                 width: 32,
@@ -2407,6 +2505,148 @@ impl MetalGpuContext {
         );
     }
 
+    /// Encodes chunkwise parallel Gated-DeltaNet prefill (`B=32`, exact FP32 WY/UT-transform +
+    /// hardware `simdgroup_float8x8` MMA) over `M` tokens. Uses caller-supplied scratch buffers
+    /// (`w_buf`, `u_buf`, `k_scaled_buf`, `m_causal_buf`, `g_cum_buf`) aliased onto idle MoE scratch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_gdn_chunked(
+        &self,
+        enc: &ComputeCommandEncoder,
+        qkv_all_buf: &Buffer,
+        qkv_norm_buf: &Buffer,
+        z_all_buf: &Buffer,
+        a_all_buf: &Buffer,
+        b_all_buf: &Buffer,
+        trunk_buf: &Buffer,
+        conv_w_off: usize,
+        a_log_off: usize,
+        dt_bias_off: usize,
+        norm_w_off: usize,
+        conv_buf: &Buffer,
+        state_s_buf: &Buffer,
+        y_all_buf: &Buffer,
+        w_buf: &Buffer,
+        u_buf: &Buffer,
+        k_scaled_buf: &Buffer,
+        m_causal_buf: &Buffer,
+        g_cum_buf: &Buffer,
+        m: usize,
+        rms_eps: f32,
+    ) {
+        let gp = GdnSeqParams {
+            rms_eps,
+            m: m as u32,
+        };
+        let num_chunks = m.div_ceil(32);
+
+        // Stage 1: Parallel conv1d + SiLU + L2 norm across all M tokens -> qkv_norm_buf [M, 8192]
+        enc.set_compute_pipeline_state(&self.pipe_gdn_pre_conv);
+        enc.set_input_buffer(0, Some(qkv_all_buf), 0);
+        enc.set_input_buffer(1, Some(trunk_buf), conv_w_off);
+        enc.set_input_buffer(2, Some(conv_buf), 0);
+        enc.set_output_buffer(3, Some(qkv_norm_buf), 0);
+        enc.set_bytes(4, &gp);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 32,
+                height: m,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+
+        // Stage 2a: Embarrassingly parallel chunk WY/UT prep (32 * num_chunks = 512 TGs at M=512!)
+        enc.set_compute_pipeline_state(&self.pipe_gdn_chunk_prep);
+        enc.set_input_buffer(0, Some(qkv_norm_buf), 0);
+        enc.set_input_buffer(1, Some(a_all_buf), 0);
+        enc.set_input_buffer(2, Some(b_all_buf), 0);
+        enc.set_input_buffer(3, Some(trunk_buf), a_log_off);
+        enc.set_input_buffer(4, Some(trunk_buf), dt_bias_off);
+        enc.set_output_buffer(5, Some(w_buf), 0);
+        enc.set_output_buffer(6, Some(u_buf), 0);
+        enc.set_output_buffer(7, Some(k_scaled_buf), 0);
+        enc.set_output_buffer(8, Some(m_causal_buf), 0);
+        enc.set_output_buffer(9, Some(g_cum_buf), 0);
+        enc.set_bytes(10, &gp);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 32,
+                height: num_chunks,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+
+        // Stage 2b: Chunkwise simdgroup_float8x8 recurrence (16 steps instead of 512!)
+        enc.set_compute_pipeline_state(&self.pipe_gdn_chunk_rec);
+        enc.set_input_buffer(0, Some(qkv_norm_buf), 0);
+        enc.set_input_buffer(1, Some(w_buf), 0);
+        enc.set_input_buffer(2, Some(u_buf), 0);
+        enc.set_input_buffer(3, Some(k_scaled_buf), 0);
+        enc.set_input_buffer(4, Some(m_causal_buf), 0);
+        enc.set_input_buffer(5, Some(g_cum_buf), 0);
+        enc.set_output_buffer(6, Some(state_s_buf), 0);
+        enc.set_output_buffer(7, Some(y_all_buf), 0);
+        enc.set_bytes(8, &gp);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 32,
+                height: 4,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+
+        // Stage 3: Parallel RMSNorm + norm_w + sigmoid(z) across all M tokens in-place on y_all_buf!
+        enc.set_compute_pipeline_state(&self.pipe_gdn_post_norm);
+        enc.set_output_buffer(0, Some(y_all_buf), 0);
+        enc.set_input_buffer(1, Some(z_all_buf), 0);
+        enc.set_input_buffer(2, Some(trunk_buf), norm_w_off);
+        enc.set_bytes(3, &gp);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 32,
+                height: m,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+
+        let m_u32 = m as u32;
+        enc.set_compute_pipeline_state(&self.pipe_gdn_shift_batch);
+        enc.set_input_buffer(0, Some(qkv_all_buf), 0);
+        enc.set_output_buffer(1, Some(conv_buf), 0);
+        enc.set_bytes(2, &m_u32);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 8192 / 256,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
     /// Encodes a single Switch-MoE projection (`proj_kind`: 0=gate, 1=up, 2=down) across ALL
     /// `num_active` experts simultaneously in ONE 3D grid with ZERO barriers between experts!
     #[allow(clippy::too_many_arguments)]
@@ -2486,6 +2726,218 @@ impl MetalGpuContext {
         enc.dispatch_thread_groups(
             MTLSize {
                 width: out_dim / 128,
+                height: total_slots,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    /// Encodes the full Switch-MoE prefill MLP (`gate` + `up` + fused `up_post_swiglu_down_prerot` + `down`)
+    /// across all active experts in 8 dispatches (down from 10), eliminating `exp_up` & `exp_mid` DRAM traffic
+    /// and overlapping `post_had(gate)` with `prerot(up)` via concurrent dispatch!
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_moe_batch_fused_mlp(
+        &self,
+        enc: &ComputeCommandEncoder,
+        x_all_buf: &Buffer,
+        exp_raw_buf: &Buffer,
+        exp_table_buf: &Buffer,
+        active_buf: &Buffer,
+        slot_expert_buf: &Buffer,
+        slot_tok_buf: &Buffer,
+        sc_all_buf: &Buffer,
+        y_raw_all_buf: &Buffer,
+        gate_out_buf: &Buffer,
+        hidden: usize,
+        inter: usize,
+        total_slots: usize,
+        num_active: usize,
+        max_cnt: usize,
+    ) {
+        let mp_gate = MoeBatchParams {
+            in_dim: hidden as u32,
+            out_dim: inter as u32,
+            total_slots: total_slots as u32,
+            proj_kind: 0,
+        };
+        let mp_up = MoeBatchParams {
+            in_dim: hidden as u32,
+            out_dim: inter as u32,
+            total_slots: total_slots as u32,
+            proj_kind: 1,
+        };
+        let mp_down = MoeBatchParams {
+            in_dim: inter as u32,
+            out_dim: hidden as u32,
+            total_slots: total_slots as u32,
+            proj_kind: 2,
+        };
+
+        // 1. gate prerot -> sc_all_buf
+        enc.set_compute_pipeline_state(&self.pipe_moe_batch_prerot);
+        enc.set_input_buffer(0, Some(x_all_buf), 0);
+        enc.set_input_buffer(1, Some(exp_raw_buf), 0);
+        enc.set_input_buffer(2, Some(exp_table_buf), 0);
+        enc.set_input_buffer(3, Some(slot_expert_buf), 0);
+        enc.set_output_buffer(4, Some(sc_all_buf), 0);
+        enc.set_bytes(5, &mp_gate);
+        enc.set_input_buffer(6, Some(slot_tok_buf), 0);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: hidden / 128,
+                height: total_slots,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+
+        // 2. gate p16 -> y_raw_all_buf
+        enc.set_compute_pipeline_state(&self.pipe_moe_batch_p16);
+        enc.set_input_buffer(0, Some(sc_all_buf), 0);
+        enc.set_input_buffer(1, Some(exp_raw_buf), 0);
+        enc.set_input_buffer(2, Some(exp_table_buf), 0);
+        enc.set_input_buffer(3, Some(active_buf), 0);
+        enc.set_output_buffer(4, Some(y_raw_all_buf), 0);
+        enc.set_bytes(5, &mp_gate);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: inter / 64,
+                height: max_cnt.div_ceil(16),
+                depth: num_active,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+
+        // 3a. gate post_had (y_raw -> gate_out) CONCURRENT WITH 3b. up prerot (x_all -> sc_all)!
+        enc.set_compute_pipeline_state(&self.pipe_moe_batch_post);
+        enc.set_input_buffer(0, Some(y_raw_all_buf), 0);
+        enc.set_input_buffer(1, Some(exp_raw_buf), 0);
+        enc.set_input_buffer(2, Some(exp_table_buf), 0);
+        enc.set_input_buffer(3, Some(slot_expert_buf), 0);
+        enc.set_output_buffer(4, Some(gate_out_buf), 0);
+        enc.set_bytes(5, &mp_gate);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: inter / 128,
+                height: total_slots,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+
+        enc.set_compute_pipeline_state(&self.pipe_moe_batch_prerot);
+        enc.set_input_buffer(0, Some(x_all_buf), 0);
+        enc.set_input_buffer(1, Some(exp_raw_buf), 0);
+        enc.set_input_buffer(2, Some(exp_table_buf), 0);
+        enc.set_input_buffer(3, Some(slot_expert_buf), 0);
+        enc.set_output_buffer(4, Some(sc_all_buf), 0);
+        enc.set_bytes(5, &mp_up);
+        enc.set_input_buffer(6, Some(slot_tok_buf), 0);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: hidden / 128,
+                height: total_slots,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+
+        // 4. up p16 -> y_raw_all_buf
+        enc.set_compute_pipeline_state(&self.pipe_moe_batch_p16);
+        enc.set_input_buffer(0, Some(sc_all_buf), 0);
+        enc.set_input_buffer(1, Some(exp_raw_buf), 0);
+        enc.set_input_buffer(2, Some(exp_table_buf), 0);
+        enc.set_input_buffer(3, Some(active_buf), 0);
+        enc.set_output_buffer(4, Some(y_raw_all_buf), 0);
+        enc.set_bytes(5, &mp_up);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: inter / 64,
+                height: max_cnt.div_ceil(16),
+                depth: num_active,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+
+        // 5. FUSED up post_had + SwiGLU(gate_out, up) + down prerot -> sc_all_buf!
+        enc.set_compute_pipeline_state(&self.pipe_moe_batch_up_swiglu_down);
+        enc.set_input_buffer(0, Some(y_raw_all_buf), 0);
+        enc.set_input_buffer(1, Some(gate_out_buf), 0);
+        enc.set_input_buffer(2, Some(exp_raw_buf), 0);
+        enc.set_input_buffer(3, Some(exp_table_buf), 0);
+        enc.set_input_buffer(4, Some(slot_expert_buf), 0);
+        enc.set_output_buffer(5, Some(sc_all_buf), 0);
+        enc.set_bytes(6, &mp_up);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: inter / 128,
+                height: total_slots,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+
+        // 6. down p16 -> y_raw_all_buf
+        enc.set_compute_pipeline_state(&self.pipe_moe_batch_p16);
+        enc.set_input_buffer(0, Some(sc_all_buf), 0);
+        enc.set_input_buffer(1, Some(exp_raw_buf), 0);
+        enc.set_input_buffer(2, Some(exp_table_buf), 0);
+        enc.set_input_buffer(3, Some(active_buf), 0);
+        enc.set_output_buffer(4, Some(y_raw_all_buf), 0);
+        enc.set_bytes(5, &mp_down);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: hidden / 64,
+                height: max_cnt.div_ceil(16),
+                depth: num_active,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+
+        // 7. down post_had -> sc_all_buf (ready for moe_batch_scatter_hc_write!)
+        enc.set_compute_pipeline_state(&self.pipe_moe_batch_post);
+        enc.set_input_buffer(0, Some(y_raw_all_buf), 0);
+        enc.set_input_buffer(1, Some(exp_raw_buf), 0);
+        enc.set_input_buffer(2, Some(exp_table_buf), 0);
+        enc.set_input_buffer(3, Some(slot_expert_buf), 0);
+        enc.set_output_buffer(4, Some(sc_all_buf), 0);
+        enc.set_bytes(5, &mp_down);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: hidden / 128,
                 height: total_slots,
                 depth: 1,
             },
@@ -3412,6 +3864,158 @@ mod tests {
             t_hcd * 144.0,
             t_hcu * 144.0,
             t_gdn * 54.0,
+        );
+    }
+
+    #[test]
+    fn test_gdn_chunked_matches_seq() {
+        let gpu = MetalGpuContext::new().expect("Metal GPU init");
+        // Test non-multiple-of-32 length M=67 (3 chunks: 32, 32, 3) with non-zero initial state_s!
+        let m = 67usize;
+        let num_chunks = m.div_ceil(32);
+
+        let qkv = gpu.alloc_shared(m * 8192 * 4).unwrap();
+        let qkv_norm = gpu.alloc_shared(m * 8192 * 4).unwrap();
+        let z = gpu.alloc_shared(m * 4096 * 4).unwrap();
+        let a = gpu.alloc_shared(m * 32 * 4).unwrap();
+        let b = gpu.alloc_shared(m * 32 * 4).unwrap();
+
+        // Pack conv_w [8192*4] + a_log [32] + dt_bias [32] + norm_w [128] in BF16 inside one trunk buf
+        let conv_w_off = 0usize;
+        let a_log_off = 8192 * 4 * 2;
+        let dt_bias_off = a_log_off + 32 * 2;
+        let norm_w_off = dt_bias_off + 32 * 2;
+        let trunk = gpu.alloc_shared(norm_w_off + 128 * 2).unwrap();
+
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next_f = || -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((seed >> 40) as f32) / (1u32 << 24) as f32;
+            u * 2.0 - 1.0
+        };
+
+        let qkv_host: Vec<f32> = (0..m * 8192).map(|_| next_f() * 0.5).collect();
+        let z_host: Vec<f32> = (0..m * 4096).map(|_| next_f() * 0.5).collect();
+        let a_host: Vec<f32> = (0..m * 32).map(|_| next_f() * 1.5 - 1.0).collect();
+        let b_host: Vec<f32> = (0..m * 32).map(|_| next_f() * 1.5).collect();
+        let init_conv: Vec<f32> = (0..4 * 8192).map(|_| next_f() * 0.3).collect();
+        let init_state: Vec<f32> = (0..32 * 128 * 128).map(|_| next_f() * 0.2).collect();
+
+        let to_bf16 = |v: f32| -> u16 { (v.to_bits() >> 16) as u16 };
+        let trunk_bf16: Vec<u16> = (0..(norm_w_off / 2 + 128))
+            .map(|i| {
+                if i * 2 >= norm_w_off {
+                    to_bf16(0.8 + 0.4 * next_f())
+                } else if i * 2 >= a_log_off && i * 2 < dt_bias_off {
+                    to_bf16(-1.5 + next_f())
+                } else {
+                    to_bf16(next_f() * 0.4)
+                }
+            })
+            .collect();
+
+        MetalGpuContext::write_f32(&qkv, &qkv_host);
+        MetalGpuContext::write_f32(&z, &z_host);
+        MetalGpuContext::write_f32(&a, &a_host);
+        MetalGpuContext::write_f32(&b, &b_host);
+        MetalGpuContext::write_slice(&trunk, &trunk_bf16);
+
+        let conv_seq = gpu.alloc_shared(4 * 8192 * 4).unwrap();
+        let state_seq = gpu.alloc_shared(32 * 128 * 128 * 4).unwrap();
+        let y_seq = gpu.alloc_shared(m * 4096 * 4).unwrap();
+        MetalGpuContext::write_f32(&conv_seq, &init_conv);
+        MetalGpuContext::write_f32(&state_seq, &init_state);
+
+        let conv_chk = gpu.alloc_shared(4 * 8192 * 4).unwrap();
+        let state_chk = gpu.alloc_shared(32 * 128 * 128 * 4).unwrap();
+        let y_chk = gpu.alloc_shared(m * 4096 * 4).unwrap();
+        MetalGpuContext::write_f32(&conv_chk, &init_conv);
+        MetalGpuContext::write_f32(&state_chk, &init_state);
+
+        let w_buf = gpu.alloc_shared(m * 4096 * 4).unwrap();
+        let u_buf = gpu.alloc_shared(m * 4096 * 4).unwrap();
+        let ks_buf = gpu.alloc_shared(m * 4096 * 4).unwrap();
+        let mc_buf = gpu.alloc_shared(num_chunks * 32 * 1024 * 4).unwrap();
+        let gc_buf = gpu.alloc_shared(num_chunks * 32 * 32 * 4).unwrap();
+
+        let cmd = gpu.new_command_buffer().unwrap();
+        let enc = cmd.compute_command_encoder_no_fence();
+        gpu.encode_gdn_seq(
+            &enc,
+            &qkv,
+            &qkv_norm,
+            &z,
+            &a,
+            &b,
+            &trunk,
+            conv_w_off,
+            a_log_off,
+            dt_bias_off,
+            norm_w_off,
+            &conv_seq,
+            &state_seq,
+            &y_seq,
+            m,
+            1e-6,
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+
+        let cmd2 = gpu.new_command_buffer().unwrap();
+        let enc2 = cmd2.compute_command_encoder_no_fence();
+        gpu.encode_gdn_chunked(
+            &enc2,
+            &qkv,
+            &qkv_norm,
+            &z,
+            &a,
+            &b,
+            &trunk,
+            conv_w_off,
+            a_log_off,
+            dt_bias_off,
+            norm_w_off,
+            &conv_chk,
+            &state_chk,
+            &y_chk,
+            &w_buf,
+            &u_buf,
+            &ks_buf,
+            &mc_buf,
+            &gc_buf,
+            m,
+            1e-6,
+        );
+        enc2.end_encoding();
+        cmd2.commit();
+        cmd2.wait_until_completed();
+
+        let ys = MetalGpuContext::read_f32(&y_seq, m * 4096);
+        let yc = MetalGpuContext::read_f32(&y_chk, m * 4096);
+        let max_y_diff = ys
+            .iter()
+            .zip(yc.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+
+        let ss = MetalGpuContext::read_f32(&state_seq, 32 * 128 * 128);
+        let sc = MetalGpuContext::read_f32(&state_chk, 32 * 128 * 128);
+        let max_s_diff = ss
+            .iter()
+            .zip(sc.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+
+        assert!(
+            max_y_diff < 1e-4,
+            "chunked GDN y mismatch vs seq: max_diff={max_y_diff}"
+        );
+        assert!(
+            max_s_diff < 1e-4,
+            "chunked GDN state_s mismatch vs seq: max_diff={max_s_diff}"
         );
     }
 }
