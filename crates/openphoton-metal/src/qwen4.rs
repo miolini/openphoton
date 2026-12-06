@@ -1698,21 +1698,21 @@ impl Qwen4PhotonEngine {
                 ref mut gpu_kv_states,
                 ..
             } = *rt;
-            let logits = self
-                .step_token_gpu(
-                    next_tok as usize,
-                    pos,
-                    true,
-                    mode,
-                    scratch,
-                    &mut ple_state,
-                    gdn_states,
-                    gpu_kv_states,
-                    &mut attn_caches,
-                )?
-                .ok_or("missing decode logits")?;
+            self.step_token_gpu_into_scratch(
+                next_tok as usize,
+                pos,
+                true,
+                mode,
+                scratch,
+                &mut ple_state,
+                gdn_states,
+                gpu_kv_states,
+                &mut attn_caches,
+            )?;
             processed_ids.push(next_tok);
-            next_tok = sample_next_token(&logits, &recent, sampling, &mut rng);
+            // Zero-copy slice directly into Apple Silicon unified-memory `scratch.logits` (eliminates 1 MB alloc+copy/tok!)
+            let logits = MetalGpuContext::buffer_f32_slice(&scratch.logits, VOCAB_SIZE);
+            next_tok = sample_next_token(logits, &recent, sampling, &mut rng);
         }
 
         // Save post-generation state (`processed_ids`) so multi-turn follow-ups skip re-prefilling our own reply!
@@ -1768,6 +1768,39 @@ impl Qwen4PhotonEngine {
         gpu_kv_states: &mut HashMap<(usize, usize), GpuKvState>,
         attn_caches: &mut HashMap<(usize, usize), FullAttnCache>,
     ) -> Result<Option<Vec<f32>>, String> {
+        self.step_token_gpu_into_scratch(
+            token_id,
+            pos,
+            compute_logits,
+            mode,
+            scratch,
+            ple_state,
+            gdn_states,
+            gpu_kv_states,
+            attn_caches,
+        )?;
+        if compute_logits {
+            Ok(Some(MetalGpuContext::read_f32(&scratch.logits, VOCAB_SIZE)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Runs a single decode token and leaves logits (when `compute_logits` is true) directly in
+    /// `scratch.logits` (`StorageModeShared`) with ZERO 1 MB host allocation/copy!
+    #[allow(clippy::too_many_arguments)]
+    fn step_token_gpu_into_scratch(
+        &self,
+        token_id: usize,
+        pos: usize,
+        compute_logits: bool,
+        mode: ExecutionMode,
+        scratch: &GpuScratch,
+        ple_state: &mut PleState,
+        gdn_states: &HashMap<(usize, usize), GpuGdnState>,
+        gpu_kv_states: &mut HashMap<(usize, usize), GpuKvState>,
+        attn_caches: &mut HashMap<(usize, usize), FullAttnCache>,
+    ) -> Result<(), String> {
         // 1. Single-row token embedding -> tile into GPU-resident 4-stream hyper-connection [8192]
         let emb = read_mlx_8bit_row_fast(&self.trunk, self.embed_off, token_id, HIDDEN);
         let mut stream4_init = vec![0.0f32; HC_DIM];
@@ -1887,12 +1920,6 @@ impl Qwen4PhotonEngine {
                         self.encode_gdn_core_gpu(
                             enc, qkv, z, a, b, conv_w, a_log, dt_bias, norm_w, out_proj, gs,
                             scratch,
-                        );
-                        self.gpu.encode_hc_write(
-                            enc,
-                            &scratch.stream4,
-                            &scratch.out_2048,
-                            &scratch.hc_inj,
                         );
                         self.encode_moe_block_gpu(enc, l, layer, scratch);
                     }
@@ -2079,23 +2106,14 @@ impl Qwen4PhotonEngine {
                                 o_proj.n,
                                 1,
                             );
-                            self.gpu.encode_stq_spec1_finish_only(
+                            self.gpu.encode_stq_finish_hc_write(
                                 enc,
                                 &scratch.partials,
-                                0,
                                 &self.trunk_stq.buf,
                                 o_proj.svh,
-                                &scratch.out_2048,
-                                0,
-                                HIDDEN,
-                                ks_o,
-                                1,
-                            );
-                            self.gpu.encode_hc_write(
-                                enc,
                                 &scratch.stream4,
-                                &scratch.out_2048,
                                 &scratch.hc_inj,
+                                ks_o,
                             );
                             self.encode_moe_block_gpu(enc, l, layer, scratch);
                         } else {
@@ -2241,7 +2259,7 @@ impl Qwen4PhotonEngine {
         if !compute_logits {
             flush(&mut active);
             sync_deferred(&deferred_kv_sync, attn_caches, gpu_kv_states);
-            return Ok(None);
+            return Ok(());
         }
 
         // Chain final hyper-connection collapse + Metal GPU STQ lm_head [2048 -> 248320] into active encoder!
@@ -2272,7 +2290,7 @@ impl Qwen4PhotonEngine {
         flush(&mut active);
         sync_deferred(&deferred_kv_sync, attn_caches, gpu_kv_states);
 
-        Ok(Some(MetalGpuContext::read_f32(&scratch.logits, VOCAB_SIZE)))
+        Ok(())
     }
 
     fn encode_hc_read_gpu(&self, enc: &ComputeCommandEncoder, hc: HcOff, scratch: &GpuScratch) {
@@ -2459,17 +2477,14 @@ impl Qwen4PhotonEngine {
             out_proj.n,
             1,
         );
-        self.gpu.encode_stq_spec1_finish_only(
+        self.gpu.encode_stq_finish_hc_write(
             enc,
             &scratch.partials,
-            0,
             &self.trunk_stq.buf,
             out_proj.svh,
-            &scratch.out_2048,
-            0,
-            HIDDEN,
+            &scratch.stream4,
+            &scratch.hc_inj,
             ks_out,
-            1,
         );
     }
 
@@ -3168,12 +3183,6 @@ impl Qwen4PhotonEngine {
                             self.encode_gdn_core_gpu(
                                 enc, qkv, z, a, b, conv_w, a_log, dt_bias, norm_w, out_proj, gs,
                                 scratch,
-                            );
-                            self.gpu.encode_hc_write(
-                                enc,
-                                &scratch.stream4,
-                                &scratch.out_2048,
-                                &scratch.hc_inj,
                             );
                             self.encode_moe_block_gpu(enc, l, layer, scratch);
                         }
@@ -5485,12 +5494,6 @@ mod diag_tests {
                         eng.encode_gdn_core_gpu(
                             &enc, qkv, z, a, b, conv_w, a_log, dt_bias, norm_w, out_proj, gs,
                             scratch,
-                        );
-                        eng.gpu.encode_hc_write(
-                            &enc,
-                            &scratch.stream4,
-                            &scratch.out_2048,
-                            &scratch.hc_inj,
                         );
                         enc.end_encoding();
                         cmd.commit();

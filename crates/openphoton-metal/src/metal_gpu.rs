@@ -196,8 +196,12 @@ pub struct MetalGpuContext {
     pub pipe_stq_spec1: ComputePipeline,
     pub pipe_stq_pair1: ComputePipeline,
     pub pipe_stq_finish: ComputePipeline,
+    pub pipe_stq_finish_hc_write: ComputePipeline,
+    pub pipe_stq_sh_gu_finish: ComputePipeline,
     pub pipe_mlx_8bit: ComputePipeline,
+    pub pipe_mlx_8bit_2row: ComputePipeline,
     pub pipe_bf16_tn: ComputePipeline,
+    pub pipe_bf16_tn_2row: ComputePipeline,
     pub pipe_swiglu: ComputePipeline,
     pub pipe_silu: ComputePipeline,
     pub pipe_gdn_step: ComputePipeline,
@@ -278,8 +282,12 @@ impl MetalGpuContext {
             pipe_stq_spec1: load_pipe("stq_spec1_matmul")?,
             pipe_stq_pair1: load_pipe("stq_pair1_matmul")?,
             pipe_stq_finish: load_pipe("stq_finish_ksplit")?,
+            pipe_stq_finish_hc_write: load_pipe("stq_finish_hc_write")?,
+            pipe_stq_sh_gu_finish: load_pipe("stq_sh_gu_finish_swiglu_prerot")?,
             pipe_mlx_8bit: load_pipe("mlx_affine_8bit_matmul")?,
+            pipe_mlx_8bit_2row: load_pipe("mlx_affine_8bit_m1_2row")?,
             pipe_bf16_tn: load_pipe("bf16_matmul_tn")?,
+            pipe_bf16_tn_2row: load_pipe("bf16_matmul_tn_m1_2row")?,
             pipe_swiglu: load_pipe("swiglu_f32")?,
             pipe_silu: load_pipe("silu_inplace_f32")?,
             pipe_gdn_step: load_pipe("gdn_recurrence_step")?,
@@ -497,6 +505,17 @@ impl MetalGpuContext {
             std::ptr::copy_nonoverlapping(buf.contents(), out.as_mut_ptr() as *mut u8, byte_len);
         }
         out
+    }
+
+    /// Zero-copy `&[f32]` view into a `StorageModeShared` `Buffer` (eliminates 1 MB `logits` copy/alloc!).
+    /// Caller must ensure all GPU command buffers writing `buf` have completed before reading.
+    #[allow(unsafe_code)]
+    pub fn buffer_f32_slice(buf: &Buffer, len: usize) -> &[f32] {
+        let byte_len = len * std::mem::size_of::<f32>();
+        assert!(byte_len <= buf.length(), "buffer_f32_slice overflow");
+        // SAFETY: Metal `StorageModeShared` allocations are page-aligned (>= 4-byte aligned for `f32`),
+        // length >= `byte_len`, and all prior GPU writes have completed via `wait_until_completed()`.
+        unsafe { std::slice::from_raw_parts(buf.contents() as *const f32, len) }
     }
 
     /// Reads the first `u32` scalar from a `StorageModeShared` `Buffer` (zero heap allocation!).
@@ -996,6 +1015,28 @@ impl MetalGpuContext {
             );
             return;
         }
+        if m == 1 && out_dim >= 64 && in_dim.is_multiple_of(512) && out_dim.is_multiple_of(2) {
+            enc.set_compute_pipeline_state(&self.pipe_mlx_8bit_2row);
+            enc.set_input_buffer(0, Some(x_buf), x_off);
+            enc.set_input_buffer(1, Some(w_buf), w_off);
+            enc.set_input_buffer(2, Some(s_buf), s_off);
+            enc.set_input_buffer(3, Some(b_buf), b_off);
+            enc.set_output_buffer(4, Some(y_buf), y_off);
+            enc.set_bytes(5, &mp);
+            enc.dispatch_thread_groups(
+                MTLSize {
+                    width: out_dim / 2,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 32,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            return;
+        }
         enc.set_compute_pipeline_state(&self.pipe_mlx_8bit);
         enc.set_input_buffer(0, Some(x_buf), x_off);
         enc.set_input_buffer(1, Some(w_buf), w_off);
@@ -1039,6 +1080,26 @@ impl MetalGpuContext {
             m: m as u32,
             out_scale,
         };
+        if m == 1 && out_dim >= 64 && out_dim.is_multiple_of(2) && out_scale >= 0.0 {
+            enc.set_compute_pipeline_state(&self.pipe_bf16_tn_2row);
+            enc.set_input_buffer(0, Some(x_buf), x_off);
+            enc.set_input_buffer(1, Some(w_buf), w_off);
+            enc.set_output_buffer(2, Some(y_buf), y_off);
+            enc.set_bytes(3, &bp);
+            enc.dispatch_thread_groups(
+                MTLSize {
+                    width: out_dim / 2,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 32,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            return;
+        }
         enc.set_compute_pipeline_state(&self.pipe_bf16_tn);
         enc.set_input_buffer(0, Some(x_buf), x_off);
         enc.set_input_buffer(1, Some(w_buf), w_off);
@@ -1268,6 +1329,43 @@ impl MetalGpuContext {
         );
     }
 
+    /// Fused STQ ksplit finish + `hc_write` directly into `stream4` (GDN `out_proj` & Full `o_proj`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_stq_finish_hc_write(
+        &self,
+        enc: &ComputeCommandEncoder,
+        partials_buf: &Buffer,
+        svh_buf: &Buffer,
+        svh_off: usize,
+        stream4_buf: &Buffer,
+        inj_buf: &Buffer,
+        ksplit: usize,
+    ) {
+        let fp = KSplitFinishParams {
+            out_dim: 2048,
+            ksplit: ksplit as u32,
+            m: 1,
+        };
+        enc.set_compute_pipeline_state(&self.pipe_stq_finish_hc_write);
+        enc.set_input_buffer(0, Some(partials_buf), 0);
+        enc.set_input_buffer(1, Some(svh_buf), svh_off);
+        enc.set_output_buffer(2, Some(stream4_buf), 0);
+        enc.set_input_buffer(3, Some(inj_buf), 0);
+        enc.set_bytes(4, &fp);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 2048 / 128,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
     /// Encodes the full Hyper-Connection read (`hc_group_norm` -> `down` -> `silu` -> `up` -> `mix` + `inject`) on GPU!
     #[allow(clippy::too_many_arguments)]
     pub fn encode_hc_read(
@@ -1303,7 +1401,7 @@ impl MetalGpuContext {
                 depth: 1,
             },
             MTLSize {
-                width: 256,
+                width: 128,
                 height: 1,
                 depth: 1,
             },
@@ -1564,30 +1662,32 @@ impl MetalGpuContext {
             ksplit: ksplit_down as u32,
         };
 
-        // Wave 3: sh_gate_finish + sh_up_finish + moe8_gu_prerot
-        self.encode_stq_spec1_finish_only(
-            enc,
-            partials_buf,
-            0,
-            trunk_stq_buf,
-            sh_gate_svh,
-            sh_gate_buf,
-            0,
-            inter,
-            ks_shg,
-            1,
-        );
-        self.encode_stq_spec1_finish_only(
-            enc,
-            partials2_buf,
-            0,
-            trunk_stq_buf,
-            sh_up_svh,
-            sh_up_buf,
-            0,
-            inter,
-            ks_shu,
-            1,
+        // Wave 3: FUSED sh_gate_finish + sh_up_finish + SwiGLU + sh_down_prerot || moe8_gu_prerot!
+        let _ = (sh_gate_buf, sh_up_buf, sh_mid_buf, exp_out_buf, ks_shu);
+        let fp_sh = KSplitFinishParams {
+            out_dim: inter as u32,
+            ksplit: ks_shg as u32,
+            m: 1,
+        };
+        enc.set_compute_pipeline_state(&self.pipe_stq_sh_gu_finish);
+        enc.set_input_buffer(0, Some(partials_buf), 0);
+        enc.set_input_buffer(1, Some(partials2_buf), 0);
+        enc.set_input_buffer(2, Some(trunk_stq_buf), sh_gate_svh);
+        enc.set_input_buffer(3, Some(trunk_stq_buf), sh_up_svh);
+        enc.set_input_buffer(4, Some(trunk_stq_buf), sh_down_suh);
+        enc.set_output_buffer(5, Some(sc_buf), 0);
+        enc.set_bytes(6, &fp_sh);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: inter / 128,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
         );
         enc.set_compute_pipeline_state(&self.pipe_moe8_gu_prerot);
         enc.set_input_buffer(0, Some(x_in_buf), 0);
@@ -1609,8 +1709,22 @@ impl MetalGpuContext {
             },
         );
 
-        // Wave 4: sh_swiglu + moe8_gu_matmul
-        self.encode_swiglu(enc, sh_gate_buf, 0, sh_up_buf, 0, sh_mid_buf, 0, inter);
+        // Wave 4: sh_down_matmul (writes partials_buf) || moe8_gu_matmul (writes exp_partials_buf)!
+        let ks_shd = self.encode_stq_spec1_matmul_only(
+            enc,
+            sc_buf,
+            trunk_stq_buf,
+            sh_down_trellis,
+            trunk_stq_buf,
+            sh_down_svh,
+            sh_out_buf,
+            0,
+            Some((partials_buf, 0)),
+            inter,
+            hidden,
+            sh_down_n,
+            1,
+        );
         enc.set_compute_pipeline_state(&self.pipe_moe8_gu_matmul);
         enc.set_input_buffer(0, Some(exp_sc_buf), 0);
         enc.set_input_buffer(1, Some(exp_raw_buf), 0);
@@ -1631,15 +1745,17 @@ impl MetalGpuContext {
             },
         );
 
-        // Wave 5: sh_down_prerot + moe8_gu_finish
-        self.encode_stq_spec1_prerot_only(
+        // Wave 5: sh_down_finish (writes sh_out_buf) || moe8_gu_finish (writes exp_sc_buf)!
+        self.encode_stq_spec1_finish_only(
             enc,
-            sh_mid_buf,
+            partials_buf,
             0,
             trunk_stq_buf,
-            sh_down_suh,
-            sc_buf,
-            inter,
+            sh_down_svh,
+            sh_out_buf,
+            0,
+            hidden,
+            ks_shd,
             1,
         );
         enc.set_compute_pipeline_state(&self.pipe_moe8_gu_finish);
@@ -1662,32 +1778,13 @@ impl MetalGpuContext {
             },
         );
 
-        // Wave 6: sh_down_matmul + moe8_down_matmul
-        let ks_shd = self.encode_stq_spec1_matmul_only(
-            enc,
-            sc_buf,
-            trunk_stq_buf,
-            sh_down_trellis,
-            trunk_stq_buf,
-            sh_down_svh,
-            sh_out_buf,
-            0,
-            Some((partials_buf, 0)),
-            inter,
-            hidden,
-            sh_down_n,
-            1,
-        );
+        // Wave 6: moe8_down_matmul -> exp_partials_buf (finished directly by fused moe8_finish_down_accum_hc_write!)
         enc.set_compute_pipeline_state(&self.pipe_moe8_matmul);
         enc.set_input_buffer(0, Some(exp_sc_buf), 0);
         enc.set_input_buffer(1, Some(exp_raw_buf), 0);
         enc.set_input_buffer(2, Some(table_buf), 0);
         enc.set_input_buffer(3, Some(top_ids_buf), 0);
-        if ksplit_down == 1 {
-            enc.set_output_buffer(4, Some(exp_out_buf), 0);
-        } else {
-            enc.set_output_buffer(4, Some(exp_partials_buf), 0);
-        }
+        enc.set_output_buffer(4, Some(exp_partials_buf), 0);
         enc.set_bytes(5, &mp_down);
         enc.dispatch_thread_groups(
             MTLSize {
@@ -1701,41 +1798,6 @@ impl MetalGpuContext {
                 depth: 1,
             },
         );
-
-        // Wave 7: sh_down_finish + moe8_down_finish
-        self.encode_stq_spec1_finish_only(
-            enc,
-            partials_buf,
-            0,
-            trunk_stq_buf,
-            sh_down_svh,
-            sh_out_buf,
-            0,
-            hidden,
-            ks_shd,
-            1,
-        );
-        if ksplit_down > 1 {
-            enc.set_compute_pipeline_state(&self.pipe_moe8_finish);
-            enc.set_input_buffer(0, Some(exp_partials_buf), 0);
-            enc.set_input_buffer(1, Some(exp_raw_buf), 0);
-            enc.set_input_buffer(2, Some(table_buf), 0);
-            enc.set_input_buffer(3, Some(top_ids_buf), 0);
-            enc.set_output_buffer(4, Some(exp_out_buf), 0);
-            enc.set_bytes(5, &mp_down);
-            enc.dispatch_thread_groups(
-                MTLSize {
-                    width: hidden / 128,
-                    height: ak,
-                    depth: 1,
-                },
-                MTLSize {
-                    width: 128,
-                    height: 1,
-                    depth: 1,
-                },
-            );
-        }
     }
 
     /// Fully fused `M=1` Switch-MoE block: `gate+up` in parallel (`2 * ak` slices = 768 TGs!) ->

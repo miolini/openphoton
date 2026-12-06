@@ -6,6 +6,23 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-06] Task 52: 10-Iteration Decode & Memory-Bandwidth Optimization Loop (**28.4 tok/s** Peak, Zero-Regression `max_diff = 0.00052`)
+- **Summary (10-iteration systematic decode & bandwidth campaign):**
+  - **Iter 1 — Fused `stq_finish_hc_write` (`kernels.metal`, `metal_gpu.rs`, `qwen4.rs`):** Fused `stq_finish_ksplit` + `hc_write_f32` for GDN `out_proj` (30L) and Full-Attn `o_proj` (10L), eliminating `out_2048` DRAM round-trips and `-40` dispatches + `-40` barriers/tok -> **`28.3 tok/s` (`35.36 ms/tok`)**.
+  - **Iter 2 — Fused `stq_sh_gu_finish_swiglu_prerot` & Dead `pipe_moe8_finish` Removal (`kernels.metal`, `metal_gpu.rs`):** Fused `sh_gate_finish` + `sh_up_finish` + `SwiGLU` + `sh_down_prerot` into one kernel overlapped with `moe8_gu_prerot`, overlapped `sh_down_matmul` + `sh_down_finish` behind `moe8_gu_matmul` + `moe8_gu_finish`, and removed redundant `pipe_moe8_finish` from Wave 7 (`-160` dispatches/tok) -> **`28.4 tok/s` (`35.23 ms/tok`, backbone `31.65 ms/tok`)**.
+  - **Iter 3 — FP16 (`half`) MoE `exp_partials` Experiment (Tested & Reverted):** Tested FP16 `exp_partials` (`-30.8 MB/tok`); caused a router tie-break drift across 72 layers (`max_diff = 0.96`) when combined with vectorized BF16 reductions — reverted to exact FP32 to guarantee `max_diff = 0.00052` zero-regression parity.
+  - **Iter 4 — 2-Row Shared-Activation `mlx_affine_8bit_m1_2row` (`kernels.metal`, `metal_gpu.rs`):** Shares `hc_normed` loads across 2 output rows per TG on `hc_down` (81×/tok, cutting `hc_normed` L1/L2 traffic in half) using alignment-safe `packed_uint4`.
+  - **Iter 5 — `packed_ushort2` STQ Weight Loads (`kernels.metal`):** Halved global load instructions in `unpack_pair_fast` & `unpack_cw1_fast` across all STQ kernels (2-byte alignment-safe for all `n`).
+  - **Iter 6 — `packed_ushort4` GDN `conv_w` Loads (`kernels.metal`):** Replaced 4 scalar `ushort` `conv_w` loads with coalesced 64-bit `packed_ushort4` loads in `gdn_recurrence_step_fast` (`30x_GDN` down to `26.85 ms`).
+  - **Iter 7 — Zero-Copy Unified-Memory Logits (`metal_gpu.rs`, `qwen4.rs`):** Added `MetalGpuContext::buffer_f32_slice` + `step_token_gpu_into_scratch` so `generate_stream_inner` samples directly from Apple Silicon `StorageModeShared` `scratch.logits` with **zero `1 MB` `Vec<f32>` allocation/copy per token (`-2 MB/tok`)**.
+  - **Iter 8 — `float4`/`packed_ushort4` `hc_group_norm_f32` + 2-Row `bf16_matmul_tn_m1_2row` (`kernels.metal`, `metal_gpu.rs`):** Vectorized `hc_group_norm_f32` (128 threads, 4 simdgroups, 128-bit `float4`/`packed_ushort4` bursts, 81×/tok) and added 2-row shared-activation `bf16_matmul_tn_m1_2row` for `router_w` (40×/tok).
+  - **Iter 9 — FP16 `stq_spec1` Partials Experiment (Tested & Reverted):** Tested FP16 partials on GDN/Full `qkv/q/k/v/o` projections; caught `max_diff = 0.07376` on parity gate and immediately reverted to exact FP32.
+  - **Iter 10 — Final Verification Gate, Release Build, Server Restart & Live `prime-agent` Validation.**
+- **Verification:**
+  - `diag_qwen4_batched_prefill_parity`: exact top-1 match (`" Paris"`), **`max_diff = 0.00052`**, 72L serial decode **`4617.2 ms`** (down from `5836 ms`, `-20.9%`).
+  - `diag_decode_profile_40l`: peak **`28.4 tok/s`** (`35.23 ms/tok`, backbone **`31.65 ms/tok`**).
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **32 tests passed**, 0 warnings; `cargo build --release -p openphoton-cli` succeeded.
+
 ### [2026-12-05] Task 51: Fused Hyper-Connection Decode Pipeline (`uint4` `hc_down`, `uint2` `hc_up_mix`, `ushort4` BF16) + Fused `moe8_finish_down_accum_hc_write` (**24.5 tok/s**, Backbone `-25.1%`)
 - **Summary:**
   - **Fused Hyper-Connection Read (`81×` per decode token, `crates/openphoton-metal/src/kernels.metal`, `metal_gpu.rs`):**
