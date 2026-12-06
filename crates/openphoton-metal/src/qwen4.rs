@@ -1634,18 +1634,20 @@ impl Qwen4PhotonEngine {
                             q_norm, k_norm, pos, mode, cache, gkv, scratch,
                         )?;
 
-                        // Open new CB for GPU FlashAttention + o_proj + hc_write + full GPU MoE block!
+                        // Open new CB for GPU GQA Split-K FlashDecoding + o_proj + hc_write + full GPU MoE block!
                         let cmd = self.gpu.new_command_buffer()?;
                         let enc = cmd.compute_command_encoder_no_fence();
-                        self.gpu.encode_full_attn_prefill(
+                        self.gpu.encode_full_attn_decode_gqa(
                             &enc,
                             &scratch.z,
                             &scratch.gdn_y,
                             &gkv.k_buf,
                             &gkv.v_buf,
+                            &scratch.partials,
+                            &scratch.router_256,
+                            &scratch.k_512,
                             &scratch.x_in,
-                            kv_len - 1,
-                            1,
+                            kv_len,
                             1.0 / (FULL_HEAD_DIM as f32).sqrt(),
                         );
                         let pbuf = Some((&scratch.partials, 0usize));
@@ -2645,15 +2647,17 @@ impl Qwen4PhotonEngine {
 
                             let cmd = self.gpu.new_command_buffer()?;
                             let enc = cmd.compute_command_encoder_no_fence();
-                            self.gpu.encode_full_attn_prefill(
+                            self.gpu.encode_full_attn_decode_gqa(
                                 &enc,
                                 &scratch.z,
                                 &scratch.gdn_y,
                                 &gkv.k_buf,
                                 &gkv.v_buf,
+                                &scratch.partials,
+                                &scratch.router_256,
+                                &scratch.k_512,
                                 &scratch.x_in,
-                                kv_len - 1,
-                                1,
+                                kv_len,
                                 1.0 / (FULL_HEAD_DIM as f32).sqrt(),
                             );
                             let pbuf = Some((&scratch.partials, 0usize));

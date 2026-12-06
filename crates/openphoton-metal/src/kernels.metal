@@ -1712,8 +1712,9 @@ kernel void mlx_affine_8bit_prefill32(
 }
 
 // ============================================================================
-// 13. GPU FlashAttention for Causal Full-Attention Prefill (Online Softmax!)
-//     Grid: (16 heads, M tokens, 1), TG: (256, 1, 1) [1 thread per head_dim=256]
+// 13. GQA-Shared (8 Q heads : 1 KV head) Tiled FlashAttention-2 Prefill (BQ=4 -> 32 queries per KV load!)
+//     Grid: (2 KV heads, ceil(M / 4), 1), TG: (256, 1, 1) [1 thread per head_dim=256]
+//     32x less KV DRAM bandwidth & 32x fewer barriers than per-(head,tok) attention!
 // ============================================================================
 struct FullAttnParams {
     uint base_kv;
@@ -1729,46 +1730,205 @@ kernel void full_attn_prefill_gpu(
     device float* out_all [[buffer(4)]],        // [M, 16 * 256]
     constant FullAttnParams& p [[buffer(5)]],
     uint tid [[thread_index_in_threadgroup]],   // 0..255 (head_dim)
-    uint3 tgid [[threadgroup_position_in_grid]] // tgid.x = head (0..15), tgid.y = token t (0..M-1)
+    uint3 tgid [[threadgroup_position_in_grid]] // tgid.x = kvh (0..1), tgid.y = q_block (0..ceil(M/4)-1)
 ) {
-    uint h = tgid.x;
-    uint t = tgid.y;
-    if (t >= p.M) return;
-    uint kvh = h >> 3; // 16 Q heads / 2 KV heads = group_size 8
-    uint kv_end = p.base_kv + t + 1u;
+    uint kvh = tgid.x;
+    uint t0 = tgid.y * 4u;
+    if (t0 >= p.M) return;
+    uint t_cnt = min(4u, p.M - t0);
+    uint kv_max = p.base_kv + t0 + t_cnt;
 
-    uint q_idx = t * 4096u + h * 256u + tid;
-    float q_d = q_all[q_idx];
-    float g_d = gate_all[q_idx];
+    // Load 4 tokens x 8 Q heads = 32 queries into registers (32 floats/thread)
+    float q_reg[32];
+    float acc[32];
+    for (uint qt = 0u; qt < 4u; ++qt) {
+        uint tok = t0 + qt;
+        for (uint qg = 0u; qg < 8u; ++qg) {
+            uint qi = qt * 8u + qg;
+            uint h = kvh * 8u + qg;
+            q_reg[qi] = (qt < t_cnt) ? q_all[tok * 4096u + h * 256u + tid] : 0.0f;
+            acc[qi] = 0.0f;
+        }
+    }
 
-    float m_i = -INFINITY;
-    float l_i = 0.0f;
-    float acc = 0.0f;
+    // Uniform per-query online softmax state in threadgroup memory (saves 64 registers/thread!)
+    threadgroup float m_tg[32];
+    threadgroup float l_tg[32];
+    threadgroup float sg_sums[32][8];
+    if (tid < 32u) {
+        m_tg[tid] = -INFINITY;
+        l_tg[tid] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    threadgroup float sg_sums[8];
     uint sg = tid >> 5;
     uint lane = tid & 31u;
 
-    for (uint kv = 0u; kv < kv_end; ++kv) {
+    for (uint kv = 0u; kv < kv_max; ++kv) {
         uint kv_idx = kv * 512u + kvh * 256u + tid;
-        float prod = q_d * k_all[kv_idx];
-        float ssum = simd_sum(prod);
-        if (lane == 0u) sg_sums[sg] = ssum;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float dot = (sg_sums[0] + sg_sums[1] + sg_sums[2] + sg_sums[3]
-                   + sg_sums[4] + sg_sums[5] + sg_sums[6] + sg_sums[7]) * p.scale;
+        float k_d = k_all[kv_idx];
+        float v_d = v_all[kv_idx];
+
+        // Compute all 32 dot-product simd_sums in ONE pass before a single barrier!
+        for (uint qi = 0u; qi < 32u; ++qi) {
+            float ssum = simd_sum(q_reg[qi] * k_d);
+            if (lane == 0u) sg_sums[qi][sg] = ssum;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        float new_m = max(m_i, dot);
-        float alpha = exp(m_i - new_m);
-        float prob = exp(dot - new_m);
-        acc = fma(acc, alpha, prob * v_all[kv_idx]);
-        l_i = fma(l_i, alpha, prob);
-        m_i = new_m;
+        // Read-only pass on m_tg (ZERO data race across simdgroups!)
+        for (uint qt = 0u; qt < t_cnt; ++qt) {
+            if (kv <= p.base_kv + t0 + qt) {
+                for (uint qg = 0u; qg < 8u; ++qg) {
+                    uint qi = qt * 8u + qg;
+                    float dot = (sg_sums[qi][0] + sg_sums[qi][1] + sg_sums[qi][2] + sg_sums[qi][3]
+                               + sg_sums[qi][4] + sg_sums[qi][5] + sg_sums[qi][6] + sg_sums[qi][7]) * p.scale;
+                    float old_m = m_tg[qi];
+                    float new_m = max(old_m, dot);
+                    float alpha = exp(old_m - new_m);
+                    float prob = exp(dot - new_m);
+                    acc[qi] = fma(acc[qi], alpha, prob * v_d);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Parallel update of all 32 (m_tg, l_tg) in 1 simdgroup!
+        if (tid < 32u) {
+            uint qt = tid >> 3;
+            if (qt < t_cnt && kv <= p.base_kv + t0 + qt) {
+                float dot = (sg_sums[tid][0] + sg_sums[tid][1] + sg_sums[tid][2] + sg_sums[tid][3]
+                           + sg_sums[tid][4] + sg_sums[tid][5] + sg_sums[tid][6] + sg_sums[tid][7]) * p.scale;
+                float old_m = m_tg[tid];
+                float new_m = max(old_m, dot);
+                float alpha = exp(old_m - new_m);
+                float prob = exp(dot - new_m);
+                l_tg[tid] = fma(l_tg[tid], alpha, prob);
+                m_tg[tid] = new_m;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    float sig_g = 1.0f / (1.0f + exp(-g_d));
-    out_all[q_idx] = (acc / l_i) * sig_g;
+    for (uint qt = 0u; qt < t_cnt; ++qt) {
+        uint tok = t0 + qt;
+        for (uint qg = 0u; qg < 8u; ++qg) {
+            uint qi = qt * 8u + qg;
+            uint h = kvh * 8u + qg;
+            uint o_idx = tok * 4096u + h * 256u + tid;
+            float sig_g = 1.0f / (1.0f + exp(-gate_all[o_idx]));
+            out_all[o_idx] = (acc[qi] / l_tg[qi]) * sig_g;
+        }
+    }
+}
+
+// ============================================================================
+// 13b. GQA-Shared Split-K FlashDecoding for M = 1 (8 Q heads share 1 KV load x 16 splits!)
+//      Stage 1: Grid (2 KV heads, 16 splits, 1), TG (256, 1, 1) -> 32 TGs across 19 GPU cores
+//      Stage 2: Grid (16 Q heads, 1, 1),         TG (256, 1, 1) -> exact LSE merge + gate
+// ============================================================================
+struct FullAttnDecodeParams {
+    uint kv_len;
+    uint num_splits;
+    float scale;
+};
+
+kernel void full_attn_decode_gqa_splitk(
+    device const float* q_all [[buffer(0)]],    // [16 * 256]
+    device const float* k_all [[buffer(1)]],    // [kv_len, 2 * 256]
+    device const float* v_all [[buffer(2)]],    // [kv_len, 2 * 256]
+    device float* part_out [[buffer(3)]],       // [num_splits, 16, 256]
+    device float* part_m [[buffer(4)]],         // [num_splits, 16]
+    device float* part_l [[buffer(5)]],         // [num_splits, 16]
+    constant FullAttnDecodeParams& p [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]] // tgid.x = kvh (0..1), tgid.y = split (0..num_splits-1)
+) {
+    uint kvh = tgid.x;
+    uint sp = tgid.y;
+    uint per = (p.kv_len + p.num_splits - 1u) / p.num_splits;
+    uint kv0 = sp * per;
+    uint kv1 = min(p.kv_len, kv0 + per);
+
+    float q_reg[8];
+    float acc[8];
+    float m_i[8];
+    float l_i[8];
+    for (uint qg = 0u; qg < 8u; ++qg) {
+        uint h = kvh * 8u + qg;
+        q_reg[qg] = q_all[h * 256u + tid];
+        acc[qg] = 0.0f;
+        m_i[qg] = -INFINITY;
+        l_i[qg] = 0.0f;
+    }
+
+    threadgroup float sg_sums[8][8];
+    uint sg = tid >> 5;
+    uint lane = tid & 31u;
+
+    for (uint kv = kv0; kv < kv1; ++kv) {
+        uint kv_idx = kv * 512u + kvh * 256u + tid;
+        float k_d = k_all[kv_idx];
+        float v_d = v_all[kv_idx];
+
+        for (uint qg = 0u; qg < 8u; ++qg) {
+            float ssum = simd_sum(q_reg[qg] * k_d);
+            if (lane == 0u) sg_sums[qg][sg] = ssum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint qg = 0u; qg < 8u; ++qg) {
+            float dot = (sg_sums[qg][0] + sg_sums[qg][1] + sg_sums[qg][2] + sg_sums[qg][3]
+                       + sg_sums[qg][4] + sg_sums[qg][5] + sg_sums[qg][6] + sg_sums[qg][7]) * p.scale;
+            float new_m = max(m_i[qg], dot);
+            float alpha = exp(m_i[qg] - new_m);
+            float prob = exp(dot - new_m);
+            acc[qg] = fma(acc[qg], alpha, prob * v_d);
+            l_i[qg] = fma(l_i[qg], alpha, prob);
+            m_i[qg] = new_m;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint qg = 0u; qg < 8u; ++qg) {
+        uint h = kvh * 8u + qg;
+        part_out[(sp * 16u + h) * 256u + tid] = acc[qg];
+        if (tid == 0u) {
+            part_m[sp * 16u + h] = m_i[qg];
+            part_l[sp * 16u + h] = l_i[qg];
+        }
+    }
+}
+
+kernel void full_attn_decode_gqa_reduce(
+    device const float* part_out [[buffer(0)]], // [num_splits, 16, 256]
+    device const float* part_m [[buffer(1)]],   // [num_splits, 16]
+    device const float* part_l [[buffer(2)]],   // [num_splits, 16]
+    device const float* gate_all [[buffer(3)]], // [16 * 256]
+    device float* out_all [[buffer(4)]],        // [16 * 256]
+    constant FullAttnDecodeParams& p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]] // tgid.x = h (0..15)
+) {
+    uint h = tgid.x;
+    float global_m = -INFINITY;
+    for (uint sp = 0u; sp < p.num_splits; ++sp) {
+        float sm = part_m[sp * 16u + h];
+        if (sm > global_m) global_m = sm;
+    }
+    float total_l = 0.0f;
+    float total_acc = 0.0f;
+    for (uint sp = 0u; sp < p.num_splits; ++sp) {
+        float sl = part_l[sp * 16u + h];
+        if (sl > 0.0f) {
+            float w = exp(part_m[sp * 16u + h] - global_m);
+            total_l = fma(w, sl, total_l);
+            total_acc = fma(w, part_out[(sp * 16u + h) * 256u + tid], total_acc);
+        }
+    }
+    uint o_idx = h * 256u + tid;
+    float sig_g = 1.0f / (1.0f + exp(-gate_all[o_idx]));
+    out_all[o_idx] = (total_acc / max(total_l, 1e-12f)) * sig_g;
 }
 
 // ============================================================================

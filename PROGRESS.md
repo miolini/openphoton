@@ -6,6 +6,16 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 31: GQA-Shared Split-K FlashDecoding & `BQ=4` Tiled FlashAttention-2 (`8×–32×` Less KV Bandwidth at 32k+ Context)
+- **Summary:**
+  - Diagnosed 32k-context `prime-agent` slowdown (`3.56 tok/s` decode, `17.4s` per 256-token prefill at `kv_end ≈ 8,500`) to non-GQA-shared, non-tiled KV scans in `full_attn_prefill_gpu` (`8×` redundant KV DRAM reads in decode, `2,048×` in prefill, plus 2 barriers per KV step).
+  - Implemented two GQA-shared (`8 Q heads : 1 KV head`) Metal GPU attention kernels in `kernels.metal`, `metal_gpu.rs`, and `qwen4.rs`:
+    1. **`full_attn_decode_gqa_splitk` + `full_attn_decode_gqa_reduce` (`M = 1`):** Loads each `(K, V)` vector **once** and updates all **8 Q heads** in registers across up to `16` KV splits (`32` threadgroups saturating all 19 M2 Pro GPU cores) with exact online LSE reduction — **`8×` less KV DRAM bandwidth** and **`8×` fewer barriers** at 32k+ context.
+    2. **`full_attn_prefill_gpu` (`BQ = 4` GQA-Shared Tiled FlashAttention, `M > 1`):** Each threadgroup processes `4` Q tokens × `8` Q heads = **`32` queries per `(K, V)` DRAM load** (`Grid = (2, ceil(M/4), 1)`), cutting prefill KV bandwidth by **`32×`** with race-free parallel `m_tg`/`l_tg` updates.
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **28 tests passed**, 0 warnings.
+  - `OPENPHOTON_PROFILE=1 cargo test --release -p openphoton-metal diag_qwen4_batched_prefill_parity -- --ignored --nocapture` — passed (**`max_diff = 0.00004`**, top-1 `" Paris"`).
+
 ### [2026-12-05] Task 30: Persistent Flat Metal GPU `FullAttnCache` & GPU Single-Token Decode Attention (Eliminates 22k-Context Slowdown)
 - **Summary:**
   - Diagnosed real 22k-context `prime-agent` session slowdown (`3.2–3.7 tok/s` decode, `22–32 tok/s` incremental prefill) to two `FullAttnCache` bottlenecks: `Vec<Vec<f32>>` CPU pointer-chasing decode attention across 18 full-attention layers (`~108k` heap allocations) and 432 MB/chunk fresh Metal buffer allocations in `prepare_full_attn_kv_gpu`.

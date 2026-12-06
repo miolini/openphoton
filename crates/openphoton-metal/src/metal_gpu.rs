@@ -163,6 +163,14 @@ struct FullAttnParams {
     scale: f32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FullAttnDecodeParams {
+    kv_len: u32,
+    num_splits: u32,
+    scale: f32,
+}
+
 /// Persistent Metal GPU device, command queue, and compiled compute pipelines.
 pub struct MetalGpuContext {
     pub device: Device,
@@ -198,6 +206,8 @@ pub struct MetalGpuContext {
     pub pipe_moe_batch_post: ComputePipeline,
     pub pipe_mlx_8bit_p32: ComputePipeline,
     pub pipe_full_attn_prefill: ComputePipeline,
+    pub pipe_full_attn_dec_split: ComputePipeline,
+    pub pipe_full_attn_dec_red: ComputePipeline,
     pub pipe_moe_batch_scatter: ComputePipeline,
     pub pipe_argmax_s1: ComputePipeline,
     pub pipe_argmax_s2: ComputePipeline,
@@ -255,6 +265,8 @@ impl MetalGpuContext {
             pipe_moe_batch_post: load_pipe("moe_batch_post_had")?,
             pipe_mlx_8bit_p32: load_pipe("mlx_affine_8bit_prefill32")?,
             pipe_full_attn_prefill: load_pipe("full_attn_prefill_gpu")?,
+            pipe_full_attn_dec_split: load_pipe("full_attn_decode_gqa_splitk")?,
+            pipe_full_attn_dec_red: load_pipe("full_attn_decode_gqa_reduce")?,
             pipe_moe_batch_scatter: load_pipe("moe_batch_scatter_hc_write")?,
             pipe_argmax_s1: load_pipe("argmax_stage1")?,
             pipe_argmax_s2: load_pipe("argmax_stage2")?,
@@ -1720,8 +1732,79 @@ impl MetalGpuContext {
         enc.set_bytes(5, &fp);
         enc.dispatch_thread_groups(
             MTLSize {
+                width: 2,
+                height: m.div_ceil(4),
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    /// GQA-Shared Split-K FlashDecoding for single-token `M = 1` full attention:
+    /// 8 Q heads share 1 KV load x `num_splits` (up to 16 splits = 32 TGs across all 19 GPU cores).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_full_attn_decode_gqa(
+        &self,
+        enc: &ComputeCommandEncoder,
+        q_buf: &Buffer,
+        gate_buf: &Buffer,
+        k_buf: &Buffer,
+        v_buf: &Buffer,
+        part_out_buf: &Buffer,
+        part_m_buf: &Buffer,
+        part_l_buf: &Buffer,
+        out_buf: &Buffer,
+        kv_len: usize,
+        scale: f32,
+    ) {
+        let num_splits: usize = if kv_len >= 512 {
+            16
+        } else if kv_len >= 64 {
+            8
+        } else {
+            1
+        };
+        let dp = FullAttnDecodeParams {
+            kv_len: kv_len as u32,
+            num_splits: num_splits as u32,
+            scale,
+        };
+        enc.set_compute_pipeline_state(&self.pipe_full_attn_dec_split);
+        enc.set_input_buffer(0, Some(q_buf), 0);
+        enc.set_input_buffer(1, Some(k_buf), 0);
+        enc.set_input_buffer(2, Some(v_buf), 0);
+        enc.set_output_buffer(3, Some(part_out_buf), 0);
+        enc.set_output_buffer(4, Some(part_m_buf), 0);
+        enc.set_output_buffer(5, Some(part_l_buf), 0);
+        enc.set_bytes(6, &dp);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 2,
+                height: num_splits,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+
+        enc.set_compute_pipeline_state(&self.pipe_full_attn_dec_red);
+        enc.set_input_buffer(0, Some(part_out_buf), 0);
+        enc.set_input_buffer(1, Some(part_m_buf), 0);
+        enc.set_input_buffer(2, Some(part_l_buf), 0);
+        enc.set_input_buffer(3, Some(gate_buf), 0);
+        enc.set_output_buffer(4, Some(out_buf), 0);
+        enc.set_bytes(5, &dp);
+        enc.dispatch_thread_groups(
+            MTLSize {
                 width: 16,
-                height: m,
+                height: 1,
                 depth: 1,
             },
             MTLSize {
