@@ -66,25 +66,19 @@ pub fn sample_next_token(
     let mut pen_vals = [0.0f32; 64];
     let mut pen_len = 0usize;
     if has_rep {
+        let rep = params.repetition_penalty;
+        let inv_rep = 1.0 / rep;
         let window_start = recent_tokens.len().saturating_sub(64);
         for &tok in &recent_tokens[window_start..] {
             let idx = tok as usize;
             if idx < logits.len() {
                 if let Some(pos) = pen_ids[..pen_len].iter().position(|&id| id == tok) {
                     let v = pen_vals[pos];
-                    pen_vals[pos] = if v > 0.0 {
-                        v / params.repetition_penalty
-                    } else {
-                        v * params.repetition_penalty
-                    };
+                    pen_vals[pos] = if v > 0.0 { v * inv_rep } else { v * rep };
                 } else {
                     let v = logits[idx];
                     pen_ids[pen_len] = tok;
-                    pen_vals[pen_len] = if v > 0.0 {
-                        v / params.repetition_penalty
-                    } else {
-                        v * params.repetition_penalty
-                    };
+                    pen_vals[pen_len] = if v > 0.0 { v * inv_rep } else { v * rep };
                     pen_len += 1;
                 }
             }
@@ -94,18 +88,48 @@ pub fn sample_next_token(
     if params.temperature <= 1e-5 {
         let mut best_i = 0u32;
         let mut best_v = f32::NEG_INFINITY;
+        // 4-way NEON-vectorizable fast scan: skip all 4 elements at once when max <= best_v!
+        let (chunks, rem) = logits.as_chunks::<4>();
+        let mut base = 0usize;
         if pen_len == 0 {
-            for (i, &v) in logits.iter().enumerate() {
+            for ch in chunks {
+                let m = ch[0].max(ch[1]).max(ch[2].max(ch[3]));
+                if m > best_v {
+                    for (j, &v) in ch.iter().enumerate() {
+                        if v > best_v {
+                            best_v = v;
+                            best_i = (base + j) as u32;
+                        }
+                    }
+                }
+                base += 4;
+            }
+            for (j, &v) in rem.iter().enumerate() {
                 if v > best_v {
                     best_v = v;
-                    best_i = i as u32;
+                    best_i = (base + j) as u32;
                 }
             }
         } else {
-            for (i, &v) in logits.iter().enumerate() {
-                if v > best_v && !pen_ids[..pen_len].contains(&(i as u32)) {
+            let pen_slice = &pen_ids[..pen_len];
+            for ch in chunks {
+                let m = ch[0].max(ch[1]).max(ch[2].max(ch[3]));
+                if m > best_v {
+                    for (j, &v) in ch.iter().enumerate() {
+                        let id = (base + j) as u32;
+                        if v > best_v && !pen_slice.contains(&id) {
+                            best_v = v;
+                            best_i = id;
+                        }
+                    }
+                }
+                base += 4;
+            }
+            for (j, &v) in rem.iter().enumerate() {
+                let id = (base + j) as u32;
+                if v > best_v && !pen_slice.contains(&id) {
                     best_v = v;
-                    best_i = i as u32;
+                    best_i = id;
                 }
             }
             for p in 0..pen_len {
@@ -124,47 +148,107 @@ pub fn sample_next_token(
     } else {
         128.min(logits.len())
     };
-    // Single-pass zero-copy top-K scan on raw logits (ZERO 1 MB copy, ZERO 248k inv_t multiplies!)
+    // Single-pass zero-copy top-K scan on raw logits (NEON 4-wide skip + penalty check ONLY when raw > min_v!)
     let mut pairs: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
     let mut min_v = f32::NEG_INFINITY;
     let mut min_pos = 0usize;
-    let mut push_cand = |id: u32, raw: f32| {
+    #[inline(always)]
+    fn push_cand(
+        pairs: &mut Vec<(u32, f32)>,
+        k: usize,
+        min_v: &mut f32,
+        min_pos: &mut usize,
+        id: u32,
+        raw: f32,
+    ) {
         if pairs.len() < k {
             pairs.push((id, raw));
             if pairs.len() == k {
-                min_v = pairs[0].1;
-                min_pos = 0;
+                *min_v = pairs[0].1;
+                *min_pos = 0;
                 for (j, &(_, pv)) in pairs.iter().enumerate().skip(1) {
-                    if pv < min_v {
-                        min_v = pv;
-                        min_pos = j;
+                    if pv < *min_v {
+                        *min_v = pv;
+                        *min_pos = j;
                     }
                 }
             }
-        } else if raw > min_v {
-            pairs[min_pos] = (id, raw);
-            min_v = pairs[0].1;
-            min_pos = 0;
+        } else if raw > *min_v {
+            pairs[*min_pos] = (id, raw);
+            *min_v = pairs[0].1;
+            *min_pos = 0;
             for (j, &(_, pv)) in pairs.iter().enumerate().skip(1) {
-                if pv < min_v {
-                    min_v = pv;
-                    min_pos = j;
+                if pv < *min_v {
+                    *min_v = pv;
+                    *min_pos = j;
                 }
             }
         }
-    };
+    }
+    let (chunks, rem) = logits.as_chunks::<4>();
+    let mut base = 0usize;
     if pen_len == 0 {
-        for (i, &raw) in logits.iter().enumerate() {
-            push_cand(i as u32, raw);
+        for ch in chunks {
+            if pairs.len() < k || ch[0].max(ch[1]).max(ch[2].max(ch[3])) > min_v {
+                for (j, &raw) in ch.iter().enumerate() {
+                    if pairs.len() < k || raw > min_v {
+                        push_cand(
+                            &mut pairs,
+                            k,
+                            &mut min_v,
+                            &mut min_pos,
+                            (base + j) as u32,
+                            raw,
+                        );
+                    }
+                }
+            }
+            base += 4;
+        }
+        for (j, &raw) in rem.iter().enumerate() {
+            if pairs.len() < k || raw > min_v {
+                push_cand(
+                    &mut pairs,
+                    k,
+                    &mut min_v,
+                    &mut min_pos,
+                    (base + j) as u32,
+                    raw,
+                );
+            }
         }
     } else {
-        for (i, &raw) in logits.iter().enumerate() {
-            if !pen_ids[..pen_len].contains(&(i as u32)) {
-                push_cand(i as u32, raw);
+        let pen_slice = &pen_ids[..pen_len];
+        for ch in chunks {
+            if pairs.len() < k || ch[0].max(ch[1]).max(ch[2].max(ch[3])) > min_v {
+                for (j, &raw) in ch.iter().enumerate() {
+                    if pairs.len() < k || raw > min_v {
+                        let id = (base + j) as u32;
+                        if !pen_slice.contains(&id) {
+                            push_cand(&mut pairs, k, &mut min_v, &mut min_pos, id, raw);
+                        }
+                    }
+                }
+            }
+            base += 4;
+        }
+        for (j, &raw) in rem.iter().enumerate() {
+            if pairs.len() < k || raw > min_v {
+                let id = (base + j) as u32;
+                if !pen_slice.contains(&id) {
+                    push_cand(&mut pairs, k, &mut min_v, &mut min_pos, id, raw);
+                }
             }
         }
         for p in 0..pen_len {
-            push_cand(pen_ids[p], pen_vals[p]);
+            push_cand(
+                &mut pairs,
+                k,
+                &mut min_v,
+                &mut min_pos,
+                pen_ids[p],
+                pen_vals[p],
+            );
         }
     }
     for (_, v) in &mut pairs {

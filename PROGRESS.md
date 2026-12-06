@@ -6,6 +6,13 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-06] Task 66 (100-Round Campaign — Phase 9, Rounds 81–90): 4-Wide NEON `sample_next_token` (`2,500×` Fewer Penalty Checks), Direct `hc_up_mix_f32` Scale Loads & Zero Metal Warnings (`67.78 ms/tok` / `14.8 tok/s` 40L M=1, `max_diff = 0.00049`)
+- **Summary (Rounds 81–90 of 100):**
+  - **R81–R85:** Rewrote `sample_next_token` in `qwen4_gpu.rs` with `as_chunks::<4>()` NEON-vectorizable 4-wide max skipping, hoisted `inv_rep = 1.0 / repetition_penalty`, and guarded `pen_slice.contains(&id)` behind `raw > min_v` (cutting repetition-penalty lookups from `248,320/tok` to `~100/tok`, `2,500×` fewer checks).
+  - **R86–R88:** Profiled 40L M=1 decode (`diag_decode_profile_40l`), identified dynamic `float4[g]` indexing overhead in `hc_up_mix_f32` (`81×/tok`), and switched back to direct single-element `bf16_to_f32(up_scales[(row0 + k) * 4u + g])`, cutting total decode time from `71.92 ms/tok` (`13.9 tok/s`) down to **`67.78 ms/tok` (`14.8 tok/s`, `-4.14 ms/tok`, `+6.5%`)**.
+  - **R89–R90:** Removed all remaining unused `r_slot` declarations in `kernels.metal` for zero-warning Metal shader compilation.
+- **Verification:** `fmt`, `clippy`, 32/32 workspace tests PASS; 72L parity `max_diff = 0.00049` (`" Paris"`, `110.0 tok/s` M=256 prefill); 40L M=1 decode `67.78 ms/tok` (`14.8 tok/s`: `30x_GDN=33.32ms`, `10x_Full=10.71ms`, `40x_MoE=33.86ms`, `lm_head=7.92ms`).
+
 ### [2026-12-06] Task 65 (100-Round Campaign — Phase 8, Rounds 71–80): `float4`/`half4` Full-Attn Prefill, 1-Barrier `simd_max` Argmax, Vectorized Loop-Mixer & `-1 KB` GDN SRAM (`max_diff = 0.00049`)
 - **Summary (Rounds 71–80 of 100):**
   - **R71–R73:** Vectorized `full_attn_prefill_gpu` Phase 1 & Phase 3 with `float4` Q and `half4` K/V loads (`4×` fewer memory ops), single-SFU `exp2` online softmax & gate sigmoid, and hoisted `inv_l[8] = 1.0f / l_reg[r]` (`-64` FP32 divisions/thread).

@@ -249,7 +249,6 @@ kernel void stq_spec1_matmul(
     uint col0 = lane >> 2;
     uint r0 = row0 + ((sub0 & 2u) ? 8u : 0u);
     uint c = col0 + ((sub0 & 4u) ? 8u : 0u);
-    uint r_slot = ((lane & 3u) << 1) | ((sub0 >> 1) & 1u); // unique 0..7 per column c
 
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
     float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
@@ -2015,19 +2014,15 @@ kernel void hc_up_mix_f32(
         uint2 w2_1 = uint2(((device const packed_uint2*)(up_w_u32 + (row0 + 1u) * 64u))[lane]);
         uint2 w2_2 = uint2(((device const packed_uint2*)(up_w_u32 + (row0 + 2u) * 64u))[lane]);
         uint2 w2_3 = uint2(((device const packed_uint2*)(up_w_u32 + (row0 + 3u) * 64u))[lane]);
-        // Load all 4 groups' BF16 scales/biases in 2 packed_ushort4 loads per row -> broadcast/select by g
-        float4 sc4_0 = bf16x4_to_f32x4(ushort4(*(device const packed_ushort4*)(up_scales + (row0 + 0u) * 4u)));
-        float4 bi4_0 = bf16x4_to_f32x4(ushort4(*(device const packed_ushort4*)(up_biases + (row0 + 0u) * 4u)));
-        float4 sc4_1 = bf16x4_to_f32x4(ushort4(*(device const packed_ushort4*)(up_scales + (row0 + 1u) * 4u)));
-        float4 bi4_1 = bf16x4_to_f32x4(ushort4(*(device const packed_ushort4*)(up_biases + (row0 + 1u) * 4u)));
-        float4 sc4_2 = bf16x4_to_f32x4(ushort4(*(device const packed_ushort4*)(up_scales + (row0 + 2u) * 4u)));
-        float4 bi4_2 = bf16x4_to_f32x4(ushort4(*(device const packed_ushort4*)(up_biases + (row0 + 2u) * 4u)));
-        float4 sc4_3 = bf16x4_to_f32x4(ushort4(*(device const packed_ushort4*)(up_scales + (row0 + 3u) * 4u)));
-        float4 bi4_3 = bf16x4_to_f32x4(ushort4(*(device const packed_ushort4*)(up_biases + (row0 + 3u) * 4u)));
-        float sc0 = sc4_0[g], bi0 = bi4_0[g];
-        float sc1 = sc4_1[g], bi1 = bi4_1[g];
-        float sc2 = sc4_2[g], bi2 = bi4_2[g];
-        float sc3 = sc4_3[g], bi3 = bi4_3[g];
+        // Load BF16 scale/bias for this lane's group `g` directly (1 load/row, zero dynamic vector indexing!)
+        float sc0 = bf16_to_f32(up_scales[(row0 + 0u) * 4u + g]);
+        float bi0 = bf16_to_f32(up_biases[(row0 + 0u) * 4u + g]);
+        float sc1 = bf16_to_f32(up_scales[(row0 + 1u) * 4u + g]);
+        float bi1 = bf16_to_f32(up_biases[(row0 + 1u) * 4u + g]);
+        float sc2 = bf16_to_f32(up_scales[(row0 + 2u) * 4u + g]);
+        float bi2 = bf16_to_f32(up_biases[(row0 + 2u) * 4u + g]);
+        float sc3 = bf16_to_f32(up_scales[(row0 + 3u) * 4u + g]);
+        float bi3 = bf16_to_f32(up_biases[(row0 + 3u) * 4u + g]);
 
         #define HC_UP_DOT(W2, SC, BI) \
             fma(dot(float4(as_type<uchar4>((W2).x)), xv0) \
