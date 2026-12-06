@@ -6,6 +6,20 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-06] Task 53: 2nd 10-Iteration Decode & Memory-Bandwidth Loop (Zero-SRAM `SIMD_RED8`, 2-Barrier `hadamard128_reg`, 4-Row/4-Col Shared-Activation Kernels, `lm_head` **183.7 GB/s**, `max_diff = 0.00050`)
+- **Summary (2nd 10-iteration systematic decode & bandwidth campaign):**
+  - **Iter 1 — 4-Column `hc_up_mix_f32` (`kernels.metal`, `metal_gpu.rs`):** Processes 4 contiguous output columns per TG (`Grid: (512, 1, 1)` vs `2048`), sharing `hc_down` reads across 4 columns with coalesced `float4` writes (81×/tok).
+  - **Iter 2 — 4-Row Shared-Activation `mlx_affine_8bit_m1_2row` (`kernels.metal`, `metal_gpu.rs`):** Expanded `hc_down` / `gdn_a` / `gdn_b` 8-bit matmul from 2 rows/TG to 4 rows/TG (`Grid: (out_dim / 4, 1, 1)`), cutting `hc_normed` L1/L2 traffic `4×` with coalesced `float4` writes and alignment-safe `packed_uint4` weight loads.
+  - **Iters 3 & 4 — Exact-FP32 `ksplit` Halving Experiment (Tested & Reverted):** Tested halving `ksplit` (`stq_spec1` `16/8 -> 8/4`, `moe8` `16/8 -> 8/4`, `-54 MB/tok` partial-sum traffic); clean ablation showed M2 Pro (19 GPU cores) needs `ksplit=16/8` to keep resident TG occupancy high for DRAM latency hiding (`-2.22 ms/tok` backbone when restored to `16/8`). Reverted `ksplit` back to `16/8`.
+  - **Iter 5 — 2-Barrier Double-Buffered `hadamard128_reg` (`kernels.metal`):** Replaced 5-barrier `hadamard128_tg` with a 2-barrier double-buffered `hadamard128_reg(a, tid, s0, s1)` across all 9 hot decode Hadamard kernels (`hadamard128_scale_in`, `stq_spec1_matmul`, `stq_finish_ksplit`, `stq_finish_hc_write`, `stq_sh_gu_finish_swiglu_prerot`, `gdn_post_norm_gate_prerot`, `moe8_pair1_matmul`, `moe8_gate_up_prerot`, `moe8_finish_gate_up_swiglu_prerot`, `moe8_finish_down_accum_hc_write`, `full_attn_decode_gqa_reduce_prerot`) -> **`-4,500+` threadgroup barriers/tok**.
+  - **Iters 6, 7 & 8 — Zero-SRAM Lock-Free `SIMD_RED8` Reductions (`kernels.metal`):** Replaced the `4 KB` `threadgroup float red[8][128]` SRAM buffer + reduction barrier in `stq_spec1_matmul`, `moe8_pair1_matmul`, and `moe8_gate_up_matmul` with register-only `simd_shuffle_xor(1, 4, 8)` reductions (`-4 KB` SRAM/TG -> higher GPU occupancy, zero matmul barriers -> **`lm_head` hit an all-time record `1.04 ms/tok` = `183.7 GB/s`, 91.8% of M2 Pro peak!**).
+  - **Iter 9 — Race-Free Parallel 256-Thread `router_topk8_softmax` (`kernels.metal`):** Parallelized softmax `max`, `exp`, and `sum` across all 256 threads via `simd_max` / `simd_sum` using separate `sg_max[8]` / `sg_sum[8]` threadgroup arrays (caught and fixed an initial `sg_red` reuse race via the 72L parity gate, dropping `max_diff` from `1.83790 -> 0.00049`).
+  - **Iter 10 — 4-Row Shared-Activation `bf16_matmul_tn_m1_2row` (`kernels.metal`, `metal_gpu.rs`):** Expanded `router_w` BF16 matmul (40×/tok) from 2 rows/TG to 4 rows/TG (`Grid: (out_dim / 4, 1, 1)`), cutting `x_in` L1/L2 traffic `4×` (`-20 MB/tok` L2 traffic) with `packed_ushort4` weight loads and coalesced `float4` output stores.
+- **Verification:**
+  - `diag_qwen4_batched_prefill_parity`: exact top-1 match (`" Paris"`), **`max_diff = 0.00050`**, 72L serial decode **`4556.1 ms`** (down from `4617.2 ms`), prefill M=256 `127.7 tok/s`.
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **32 tests passed**, 0 warnings; `cargo build --release -p openphoton-cli` succeeded.
+  - Relaunched OpenPhoton server on `127.0.0.1:8090` and verified live in `prime-agent`.
+
 ### [2026-12-06] Task 52: 10-Iteration Decode & Memory-Bandwidth Optimization Loop (**28.4 tok/s** Peak, Zero-Regression `max_diff = 0.00052`)
 - **Summary (10-iteration systematic decode & bandwidth campaign):**
   - **Iter 1 — Fused `stq_finish_hc_write` (`kernels.metal`, `metal_gpu.rs`, `qwen4.rs`):** Fused `stq_finish_ksplit` + `hc_write_f32` for GDN `out_proj` (30L) and Full-Attn `o_proj` (10L), eliminating `out_2048` DRAM round-trips and `-40` dispatches + `-40` barriers/tok -> **`28.3 tok/s` (`35.36 ms/tok`)**.

@@ -1015,7 +1015,7 @@ impl MetalGpuContext {
             );
             return;
         }
-        if m == 1 && out_dim >= 64 && in_dim.is_multiple_of(512) && out_dim.is_multiple_of(2) {
+        if m == 1 && out_dim >= 64 && in_dim.is_multiple_of(512) && out_dim.is_multiple_of(4) {
             enc.set_compute_pipeline_state(&self.pipe_mlx_8bit_2row);
             enc.set_input_buffer(0, Some(x_buf), x_off);
             enc.set_input_buffer(1, Some(w_buf), w_off);
@@ -1025,7 +1025,7 @@ impl MetalGpuContext {
             enc.set_bytes(5, &mp);
             enc.dispatch_thread_groups(
                 MTLSize {
-                    width: out_dim / 2,
+                    width: out_dim / 4,
                     height: 1,
                     depth: 1,
                 },
@@ -1080,7 +1080,7 @@ impl MetalGpuContext {
             m: m as u32,
             out_scale,
         };
-        if m == 1 && out_dim >= 64 && out_dim.is_multiple_of(2) && out_scale >= 0.0 {
+        if m == 1 && out_dim >= 64 && out_dim.is_multiple_of(4) && out_scale >= 0.0 {
             enc.set_compute_pipeline_state(&self.pipe_bf16_tn_2row);
             enc.set_input_buffer(0, Some(x_buf), x_off);
             enc.set_input_buffer(1, Some(w_buf), w_off);
@@ -1088,7 +1088,7 @@ impl MetalGpuContext {
             enc.set_bytes(3, &bp);
             enc.dispatch_thread_groups(
                 MTLSize {
-                    width: out_dim / 2,
+                    width: out_dim / 4,
                     height: 1,
                     depth: 1,
                 },
@@ -1442,7 +1442,7 @@ impl MetalGpuContext {
             );
         }
 
-        // Wave 3: Fused hc_up [256->8192] + sigmoid(up)*normed stream collapse (ZERO hc_up DRAM traffic!)
+        // Wave 3: Fused 4-col hc_up [256->8192] + sigmoid(up)*normed stream collapse (512 TGs, 0 hc_up DRAM!)
         enc.set_compute_pipeline_state(&self.pipe_hc_up_mix);
         enc.set_input_buffer(0, Some(hc_down_buf), 0);
         enc.set_input_buffer(1, Some(trunk_buf), up_w_off);
@@ -1452,7 +1452,7 @@ impl MetalGpuContext {
         enc.set_output_buffer(5, Some(mixed_out_buf), 0);
         enc.dispatch_thread_groups(
             MTLSize {
-                width: 2048,
+                width: 2048 / 4,
                 height: 1,
                 depth: 1,
             },
