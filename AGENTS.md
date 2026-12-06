@@ -28,6 +28,11 @@ Every component—tensor/compute backend, tokenizer/data pipeline, model archite
      - `cargo fmt --check`
      - `cargo clippy --workspace --all-targets -- -D warnings`
      - `cargo test --workspace`
+5. **Performance Regression Gate (for `openphoton-metal` / `openphoton-serve` optimizations):**
+   - Correctness parity (`max_diff < 0.05`) is **never** sufficient on its own for a performance task.
+   - Before and after every optimization batch (every phase/commit touching `kernels.metal`, `metal_gpu.rs`, `qwen4.rs`, or `qwen4_gpu.rs`), stop any running `openphoton serve` daemon (to prevent 32 GB unified RAM swap) and measure `diag_decode_profile_40l` (`OPENPHOTON_TOP_K=6`) and `diag_qwen4_batched_prefill_parity`.
+   - **Never commit a net decode-speed regression.** If `ms/tok` increases relative to the baseline commit, immediately bisect/isolate and revert the regressing change before moving on.
+   - After committing performance changes, rebuild `--release`, restart the `openphoton serve` daemon on port `8090`, and verify live throughput and accuracy in `prime-agent` (`NO_PROXY='*'`).
 
 ---
 

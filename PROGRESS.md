@@ -6,6 +6,12 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-06] Task 69: Persist Metal Performance Regression Gate & Workspace Skill (`/learn`)
+- **Summary:**
+  - Updated `AGENTS.md` with Rule 5 (**Performance Regression Gate**): requires before/after `diag_decode_profile_40l` and `diag_qwen4_batched_prefill_parity` measurements (with daemon stopped) for every `openphoton-metal`/`openphoton-serve` optimization commit, forbidding net decode-speed regressions.
+  - Created workspace skill `.agents/skills/openphoton-metal-perf/SKILL.md` encoding the profiling/bisect runbook, empirically proven Apple Silicon (M2 Pro) Metal guardrails (`fast64` divergence, 8-accumulator/128-col `lm_head` cap, direct HC scale loads, `half_sum_scaled` in `simdgroup_float8x8` prefill GEMMs), and live `prime-agent` verification flow.
+- **Verification:** Reviewed against Antigravity customization rules (`AGENTS.md` ~5.3 KB < 24 KB limit; valid YAML frontmatter in `.agents/skills/openphoton-metal-perf/SKILL.md`).
+
 ### [2026-12-06] Task 68: Fix Divergent `fast64` Unpack & 256-Col `lm_head` Register-Spill Regressions (**`30.5 tok/s`** 40L M=1, **`130.4 tok/s`** 72L M=256 Prefill, **`4,202 ms`** 72L Serial — All-Time Records!)
 - **Root Cause (Git Bisect across `a0adaf9..a81258d`):**
   - `04471f3` (Task 55) added a runtime `if (u.fast64 != 0u)` + `packed_ushort4` branch in `unpack_pair_fast` and `unpack_cw1_fast`, causing per-tile warp divergence across all STQ matmuls (`32.86 -> 51.65 ms/tok`).
