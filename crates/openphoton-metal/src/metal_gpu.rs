@@ -205,6 +205,7 @@ pub struct MetalGpuContext {
     pub pipe_gdn_post_prerot: ComputePipeline,
     pub pipe_gdn_shift: ComputePipeline,
     pub pipe_hc_norm: ComputePipeline,
+    pub pipe_hc_up_mix: ComputePipeline,
     pub pipe_hc_mix: ComputePipeline,
     pub pipe_hc_write: ComputePipeline,
     pub pipe_router_topk8: ComputePipeline,
@@ -216,6 +217,7 @@ pub struct MetalGpuContext {
     pub pipe_moe8_gu_matmul: ComputePipeline,
     pub pipe_moe8_gu_finish: ComputePipeline,
     pub pipe_moe8_accum: ComputePipeline,
+    pub pipe_moe8_finish_down_accum: ComputePipeline,
     pub pipe_stq_spec1_p16: ComputePipeline,
     pub pipe_stq_pair1_p16: ComputePipeline,
     pub pipe_stq_post_had: ComputePipeline,
@@ -285,6 +287,7 @@ impl MetalGpuContext {
             pipe_gdn_post_prerot: load_pipe("gdn_post_norm_gate_prerot")?,
             pipe_gdn_shift: load_pipe("gdn_shift_conv")?,
             pipe_hc_norm: load_pipe("hc_group_norm_f32")?,
+            pipe_hc_up_mix: load_pipe("hc_up_mix_f32")?,
             pipe_hc_mix: load_pipe("hc_mix_and_inj_f32")?,
             pipe_hc_write: load_pipe("hc_write_f32")?,
             pipe_router_topk8: load_pipe("router_topk8_softmax")?,
@@ -296,6 +299,7 @@ impl MetalGpuContext {
             pipe_moe8_gu_matmul: load_pipe("moe8_gate_up_matmul")?,
             pipe_moe8_gu_finish: load_pipe("moe8_finish_gate_up_swiglu_prerot")?,
             pipe_moe8_accum: load_pipe("moe8_accum_and_hc_write")?,
+            pipe_moe8_finish_down_accum: load_pipe("moe8_finish_down_accum_hc_write")?,
             pipe_stq_spec1_p16: load_pipe("stq_spec1_prefill16")?,
             pipe_stq_pair1_p16: load_pipe("stq_pair1_prefill16")?,
             pipe_stq_post_had: load_pipe("stq_post_hadamard128")?,
@@ -1305,6 +1309,8 @@ impl MetalGpuContext {
             },
         );
 
+        // Wave 2 (Concurrent): hc_down + fused SiLU (out_scale = -0.25) || hc_inj + fused 2*sigmoid (out_scale = -0.25)!
+        let _ = (hc_up_buf, hc_inj_raw_buf);
         self.encode_mlx_8bit(
             enc,
             hc_normed_buf,
@@ -1320,60 +1326,40 @@ impl MetalGpuContext {
             8192,
             256,
             1,
-            0.25,
+            -0.25,
         );
-        self.encode_silu_inplace(enc, hc_down_buf, 0, 256);
-        self.encode_mlx_8bit(
-            enc,
-            hc_down_buf,
-            0,
-            trunk_buf,
-            up_w_off,
-            trunk_buf,
-            up_s_off,
-            trunk_buf,
-            up_b_off,
-            hc_up_buf,
-            0,
-            256,
-            8192,
-            1,
-            1.0,
-        );
-        let with_inj: u32 = if let Some(inj_off) = inject_w_off {
+        if let Some(inj_off) = inject_w_off {
             self.encode_bf16_tn(
                 enc,
                 hc_normed_buf,
                 0,
                 trunk_buf,
                 inj_off,
-                hc_inj_raw_buf,
+                inj_out_buf,
                 0,
                 8192,
                 4,
                 1,
-                0.25,
+                -0.25,
             );
-            1
-        } else {
-            0
-        };
+        }
 
-        enc.set_compute_pipeline_state(&self.pipe_hc_mix);
-        enc.set_input_buffer(0, Some(hc_normed_buf), 0);
-        enc.set_input_buffer(1, Some(hc_up_buf), 0);
-        enc.set_input_buffer(2, Some(hc_inj_raw_buf), 0);
-        enc.set_output_buffer(3, Some(mixed_out_buf), 0);
-        enc.set_output_buffer(4, Some(inj_out_buf), 0);
-        enc.set_bytes(5, &with_inj);
+        // Wave 3: Fused hc_up [256->8192] + sigmoid(up)*normed stream collapse (ZERO hc_up DRAM traffic!)
+        enc.set_compute_pipeline_state(&self.pipe_hc_up_mix);
+        enc.set_input_buffer(0, Some(hc_down_buf), 0);
+        enc.set_input_buffer(1, Some(trunk_buf), up_w_off);
+        enc.set_input_buffer(2, Some(trunk_buf), up_s_off);
+        enc.set_input_buffer(3, Some(trunk_buf), up_b_off);
+        enc.set_input_buffer(4, Some(hc_normed_buf), 0);
+        enc.set_output_buffer(5, Some(mixed_out_buf), 0);
         enc.dispatch_thread_groups(
             MTLSize {
-                width: 2048 / 256,
+                width: 2048,
                 height: 1,
                 depth: 1,
             },
             MTLSize {
-                width: 256,
+                width: 32,
                 height: 1,
                 depth: 1,
             },
@@ -1868,27 +1854,56 @@ impl MetalGpuContext {
                 depth: 1,
             },
         );
-        if ksplit_down > 1 {
-            enc.set_compute_pipeline_state(&self.pipe_moe8_finish);
-            enc.set_input_buffer(0, Some(exp_partials_buf), 0);
-            enc.set_input_buffer(1, Some(exp_raw_buf), 0);
-            enc.set_input_buffer(2, Some(table_buf), 0);
-            enc.set_input_buffer(3, Some(top_ids_buf), 0);
-            enc.set_output_buffer(4, Some(exp_out_buf), 0);
-            enc.set_bytes(5, &mp_down);
-            enc.dispatch_thread_groups(
-                MTLSize {
-                    width: hidden / 128,
-                    height: ak,
-                    depth: 1,
-                },
-                MTLSize {
-                    width: 128,
-                    height: 1,
-                    depth: 1,
-                },
-            );
-        }
+        let _ = exp_out_buf;
+    }
+
+    /// Fused MoE down-proj ksplit finish + weighted expert sum + shared expert + HC write in ONE kernel!
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_moe8_finish_down_accum_hc_write(
+        &self,
+        enc: &ComputeCommandEncoder,
+        stream4_buf: &Buffer,
+        exp_partials_buf: &Buffer,
+        exp_raw_buf: &Buffer,
+        table_buf: &Buffer,
+        top_ids_buf: &Buffer,
+        top_weights_buf: &Buffer,
+        sh_out_buf: &Buffer,
+        sh_gate_1_buf: &Buffer,
+        inj_buf: &Buffer,
+        ksplit_down: usize,
+        active_k: usize,
+    ) {
+        let ak = active_k.clamp(1, 8) as u32;
+        let mp = MoeProjParams {
+            in_dim: 512,
+            out_dim: 2048,
+            proj_kind: ak,
+            ksplit: ksplit_down as u32,
+        };
+        enc.set_compute_pipeline_state(&self.pipe_moe8_finish_down_accum);
+        enc.set_output_buffer(0, Some(stream4_buf), 0);
+        enc.set_input_buffer(1, Some(exp_partials_buf), 0);
+        enc.set_input_buffer(2, Some(exp_raw_buf), 0);
+        enc.set_input_buffer(3, Some(table_buf), 0);
+        enc.set_input_buffer(4, Some(top_ids_buf), 0);
+        enc.set_input_buffer(5, Some(top_weights_buf), 0);
+        enc.set_input_buffer(6, Some(sh_out_buf), 0);
+        enc.set_input_buffer(7, Some(sh_gate_1_buf), 0);
+        enc.set_input_buffer(8, Some(inj_buf), 0);
+        enc.set_bytes(9, &mp);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 2048 / 128,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
     }
 
     /// Fused `up_proj` + `SwiGLU(gate, up)` + `down_proj` for `M=1` Switch-MoE decode:

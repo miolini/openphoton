@@ -390,22 +390,66 @@ kernel void mlx_affine_8bit_matmul(
     if (m_cnt == 1u) {
         device const float4* x4 = (device const float4*)(x + m0 * p.in_dim);
         float acc = 0.0f;
-        // 100% coalesced word-level loop (128B bursts + 100% lane utilization even for in_dim=256!)
-        for (uint w = lane; w < words_per_row; w += 32u) {
-            uint g = w >> 4;
-            float scale = bf16_to_f32(s_row[g]);
-            float bias = bf16_to_f32(b_row[g]);
-            uint word = w_row[w];
-            float4 xv = x4[w];
-            float swx = fma(float(word & 0xFFu), xv.x,
-                        fma(float((word >> 8) & 0xFFu), xv.y,
-                        fma(float((word >> 16) & 0xFFu), xv.z,
-                            float((word >> 24) & 0xFFu) * xv.w)));
-            float sx = (xv.x + xv.y) + (xv.z + xv.w);
-            acc = fma(swx, scale, fma(sx, bias, acc));
+        if ((words_per_row & 127u) == 0u) {
+            // 128-bit coalesced uint4 path (hc_down in_dim=8192, gdn_a/b in_dim=2048):
+            // 4x fewer load instructions + 4x fewer scale/bias loads per 64-element group!
+            device const uint4* w4_row = (device const uint4*)w_row;
+            uint quads_per_row = words_per_row >> 2;
+            for (uint q = lane; q < quads_per_row; q += 32u) {
+                uint g = q >> 2; // 4 uint4s = 16 uint32s = 64 weights = 1 group!
+                float scale = bf16_to_f32(s_row[g]);
+                float bias = bf16_to_f32(b_row[g]);
+                uint4 wq = w4_row[q];
+                uint wbase = q << 2;
+                float4 xv0 = x4[wbase + 0u];
+                float4 xv1 = x4[wbase + 1u];
+                float4 xv2 = x4[wbase + 2u];
+                float4 xv3 = x4[wbase + 3u];
+                float swx = fma(float(wq.x & 0xFFu), xv0.x,
+                            fma(float((wq.x >> 8) & 0xFFu), xv0.y,
+                            fma(float((wq.x >> 16) & 0xFFu), xv0.z,
+                                float((wq.x >> 24) & 0xFFu) * xv0.w)))
+                          + fma(float(wq.y & 0xFFu), xv1.x,
+                            fma(float((wq.y >> 8) & 0xFFu), xv1.y,
+                            fma(float((wq.y >> 16) & 0xFFu), xv1.z,
+                                float((wq.y >> 24) & 0xFFu) * xv1.w)))
+                          + fma(float(wq.z & 0xFFu), xv2.x,
+                            fma(float((wq.z >> 8) & 0xFFu), xv2.y,
+                            fma(float((wq.z >> 16) & 0xFFu), xv2.z,
+                                float((wq.z >> 24) & 0xFFu) * xv2.w)))
+                          + fma(float(wq.w & 0xFFu), xv3.x,
+                            fma(float((wq.w >> 8) & 0xFFu), xv3.y,
+                            fma(float((wq.w >> 16) & 0xFFu), xv3.z,
+                                float((wq.w >> 24) & 0xFFu) * xv3.w)));
+                float4 svec = (xv0 + xv1) + (xv2 + xv3);
+                float sx = (svec.x + svec.y) + (svec.z + svec.w);
+                acc = fma(swx, scale, fma(sx, bias, acc));
+            }
+        } else {
+            // Coalesced word-level loop (100% lane utilization for small in_dim=256!)
+            for (uint w = lane; w < words_per_row; w += 32u) {
+                uint g = w >> 4;
+                float scale = bf16_to_f32(s_row[g]);
+                float bias = bf16_to_f32(b_row[g]);
+                uint word = w_row[w];
+                float4 xv = x4[w];
+                float swx = fma(float(word & 0xFFu), xv.x,
+                            fma(float((word >> 8) & 0xFFu), xv.y,
+                            fma(float((word >> 16) & 0xFFu), xv.z,
+                                float((word >> 24) & 0xFFu) * xv.w)));
+                float sx = (xv.x + xv.y) + (xv.z + xv.w);
+                acc = fma(swx, scale, fma(sx, bias, acc));
+            }
         }
         acc = simd_sum(acc);
-        if (lane == 0u) y[m0 * p.out_dim + r] = acc * p.out_scale;
+        if (lane == 0u) {
+            if (p.out_scale < 0.0f) {
+                float val = acc * (-p.out_scale);
+                y[m0 * p.out_dim + r] = val / (1.0f + exp(-val));
+            } else {
+                y[m0 * p.out_dim + r] = acc * p.out_scale;
+            }
+        }
         return;
     }
 
@@ -482,13 +526,27 @@ kernel void bf16_matmul_tn(
 
     device const ushort* w_row = w_bf16 + r * p.in_dim;
     if (m_cnt == 1u) {
-        device const float* x_row = x + m0 * p.in_dim;
-        float acc = 0.0f;
-        for (uint k = lane; k < p.in_dim; k += 32u) {
-            acc = fma(x_row[k], bf16_to_f32(w_row[k]), acc);
+        device const float4* x4 = (device const float4*)(x + m0 * p.in_dim);
+        device const ushort4* w4 = (device const ushort4*)w_row;
+        uint n4 = p.in_dim >> 2;
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        for (uint k = lane; k < n4; k += 32u) {
+            float4 xv = x4[k];
+            ushort4 wv = w4[k];
+            acc0 = fma(xv.x, bf16_to_f32(wv.x), acc0);
+            acc1 = fma(xv.y, bf16_to_f32(wv.y), acc1);
+            acc2 = fma(xv.z, bf16_to_f32(wv.z), acc2);
+            acc3 = fma(xv.w, bf16_to_f32(wv.w), acc3);
         }
-        acc = simd_sum(acc);
-        if (lane == 0u) y[m0 * p.out_dim + r] = acc * p.out_scale;
+        float acc = simd_sum((acc0 + acc1) + (acc2 + acc3));
+        if (lane == 0u) {
+            if (p.out_scale < 0.0f) {
+                float val = acc * (-p.out_scale);
+                y[m0 * p.out_dim + r] = 2.0f / (1.0f + exp(-val));
+            } else {
+                y[m0 * p.out_dim + r] = acc * p.out_scale;
+            }
+        }
         return;
     }
 
@@ -816,21 +874,79 @@ kernel void hc_group_norm_f32(
 ) {
     uint s = tgid.x;
     uint off = s * 2048u;
+    // Single-read stream4 into registers + lock-free simd_sum (1 barrier instead of 8!)
+    float vals[8];
     float sumsq = 0.0f;
-    for (uint j = tid; j < 2048u; j += 256u) {
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) {
+        uint j = i * 256u + tid;
         float v = stream4[off + j];
+        vals[i] = v;
         sumsq = fma(v, v, sumsq);
     }
-    threadgroup float red[256];
-    red[tid] = sumsq;
+    threadgroup float sg_red[8];
+    uint sg = tid >> 5;
+    uint lane = tid & 31u;
+    float ssum = simd_sum(sumsq);
+    if (lane == 0u) sg_red[sg] = ssum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint k = 128u; k > 0u; k >>= 1) {
-        if (tid < k) red[tid] += red[tid + k];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = (sg_red[0] + sg_red[1] + sg_red[2] + sg_red[3])
+                + (sg_red[4] + sg_red[5] + sg_red[6] + sg_red[7]);
+    float inv = rsqrt(total * (1.0f / 2048.0f) + eps);
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) {
+        uint j = i * 256u + tid;
+        normed[off + j] = vals[i] * inv * bf16_to_f32(norm_w[off + j]);
     }
-    float inv = rsqrt(red[0] / 2048.0f + eps);
-    for (uint j = tid; j < 2048u; j += 256u) {
-        normed[off + j] = stream4[off + j] * inv * bf16_to_f32(norm_w[off + j]);
+}
+
+// Fused Hyper-Connection `up [256 -> 8192]` + `sigmoid(up) * normed` stream-collapse in ONE kernel!
+// Eliminates hc_up [8192] DRAM write+read, 4x fewer TGs (8192 -> 2048), 4x fewer hc_down loads, 0 barriers!
+// Grid: (2048, 1, 1), TG: (32, 1, 1)
+kernel void hc_up_mix_f32(
+    device const float* hc_down [[buffer(0)]],      // [256] (post-SiLU)
+    device const uint* up_w_u32 [[buffer(1)]],      // [8192, 64] (8-bit MLX)
+    device const ushort* up_scales [[buffer(2)]],   // [8192, 4] BF16
+    device const ushort* up_biases [[buffer(3)]],   // [8192, 4] BF16
+    device const float* normed [[buffer(4)]],       // [4 * 2048]
+    device float* mixed [[buffer(5)]],              // [2048]
+    uint lane [[thread_index_in_simdgroup]],        // 0..31
+    uint3 tgid [[threadgroup_position_in_grid]]     // tgid.x = j (0..2047)
+) {
+    uint j = tgid.x;
+    device const float4* x4 = (device const float4*)hc_down;
+    // Load all 256 elements of hc_down ONCE into registers across 32 lanes (2 contiguous float4s per lane)!
+    // Every 8 lanes belong to exactly 1 64-element MLX group -> 1 scale/bias load + 1 uint2 weight load per stream!
+    uint base_w = lane * 2u;
+    float4 xv0 = x4[base_w];
+    float4 xv1 = x4[base_w + 1u];
+    float sx = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
+    uint g = lane >> 3; // 0..3 (8 lanes per 64-element group!)
+
+    float mix_acc = 0.0f;
+    #pragma unroll
+    for (uint s = 0u; s < 4u; ++s) {
+        uint row = s * 2048u + j;
+        device const uint2* w2_row = (device const uint2*)(up_w_u32 + row * 64u);
+        uint2 w2 = w2_row[lane];
+        float swx = fma(float(w2.x & 0xFFu), xv0.x,
+                    fma(float((w2.x >> 8) & 0xFFu), xv0.y,
+                    fma(float((w2.x >> 16) & 0xFFu), xv0.z,
+                        float((w2.x >> 24) & 0xFFu) * xv0.w)))
+                  + fma(float(w2.y & 0xFFu), xv1.x,
+                    fma(float((w2.y >> 8) & 0xFFu), xv1.y,
+                    fma(float((w2.y >> 16) & 0xFFu), xv1.z,
+                        float((w2.y >> 24) & 0xFFu) * xv1.w)));
+        float sc = bf16_to_f32(up_scales[row * 4u + g]);
+        float bi = bf16_to_f32(up_biases[row * 4u + g]);
+        float up_val = simd_sum(fma(swx, sc, sx * bi));
+        if (lane == 0u) {
+            float sig = 1.0f / (1.0f + exp(-up_val));
+            mix_acc = fma(sig, normed[row], mix_acc);
+        }
+    }
+    if (lane == 0u) {
+        mixed[j] = mix_acc * 0.25f;
     }
 }
 
@@ -1336,6 +1452,49 @@ kernel void moe8_accum_and_hc_write(
     stream4[1u * 2048u + gid] = fma(acc, inj[1], stream4[1u * 2048u + gid]);
     stream4[2u * 2048u + gid] = fma(acc, inj[2], stream4[2u * 2048u + gid]);
     stream4[3u * 2048u + gid] = fma(acc, inj[3], stream4[3u * 2048u + gid]);
+}
+
+// Fused MoE down-proj finish + weighted expert sum + shared expert + HC write in ONE kernel!
+// Eliminates exp_out [active_k, 2048] DRAM write+read and 40 dispatches + 40 barriers/token!
+// Grid: (2048 / 128, 1, 1), TG: (128, 1, 1)
+kernel void moe8_finish_down_accum_hc_write(
+    device float* stream4 [[buffer(0)]],          // [4 * 2048]
+    device const float* partials [[buffer(1)]],   // [active_k, ksplit, 2048]
+    device const uchar* exp_raw [[buffer(2)]],    // layer-{l}.safetensors
+    device const ExpertMeta* table [[buffer(3)]], // [256]
+    device const uint* top_ids [[buffer(4)]],     // [active_k]
+    device const float* top_weights [[buffer(5)]],// [active_k]
+    device const float* sh_out [[buffer(6)]],     // [2048]
+    device const float* sh_gate_1 [[buffer(7)]],  // [1]
+    device const float* inj [[buffer(8)]],        // [4]
+    constant MoeProjParams& p [[buffer(9)]],      // p.proj_kind = active_k, p.ksplit = ksplit_down
+    uint tid [[thread_index_in_threadgroup]],     // 0..127
+    uint3 tgid [[threadgroup_position_in_grid]]   // tgid.x = ob (0..15)
+) {
+    uint ob = tgid.x;
+    uint col = ob * 128u + tid;
+    uint ak = p.proj_kind;
+    float sg = 1.0f / (1.0f + exp(-sh_gate_1[0]));
+    float acc = sg * sh_out[col];
+
+    threadgroup float y_blk[128];
+    for (uint slot = 0u; slot < ak; ++slot) {
+        uint eid = top_ids[slot];
+        ExpertMeta em = table[eid];
+        device const half* svh = (device const half*)(exp_raw + em.down_svh_off);
+        float sum = 0.0f;
+        for (uint ks = 0u; ks < p.ksplit; ++ks) {
+            sum += partials[(slot * p.ksplit + ks) * 2048u + col];
+        }
+        y_blk[tid] = sum;
+        hadamard128_tg(y_blk, tid);
+        acc = fma(top_weights[slot], y_blk[tid] * float(svh[col]), acc);
+    }
+
+    stream4[0u * 2048u + col] = fma(acc, inj[0], stream4[0u * 2048u + col]);
+    stream4[1u * 2048u + col] = fma(acc, inj[1], stream4[1u * 2048u + col]);
+    stream4[2u * 2048u + col] = fma(acc, inj[2], stream4[2u * 2048u + col]);
+    stream4[3u * 2048u + col] = fma(acc, inj[3], stream4[3u * 2048u + col]);
 }
 
 // ============================================================================

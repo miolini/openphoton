@@ -2652,14 +2652,18 @@ impl Qwen4PhotonEngine {
             8,
             ak,
         );
-        self.gpu.encode_moe8_accum_hc_write(
+        self.gpu.encode_moe8_finish_down_accum_hc_write(
             enc,
             &scratch.stream4,
+            &scratch.exp_partials,
+            exp_raw,
+            exp_tbl,
+            &scratch.top_ids,
+            &scratch.top_weights,
             &scratch.sh_out,
             &scratch.sh_gate_1,
-            &scratch.exp_out,
-            &scratch.top_weights,
             &scratch.hc_inj,
+            8,
             ak,
         );
     }

@@ -6,6 +6,20 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 51: Fused Hyper-Connection Decode Pipeline (`uint4` `hc_down`, `uint2` `hc_up_mix`, `ushort4` BF16) + Fused `moe8_finish_down_accum_hc_write` (**24.5 tok/s**, Backbone `-25.1%`)
+- **Summary:**
+  - **Fused Hyper-Connection Read (`81×` per decode token, `crates/openphoton-metal/src/kernels.metal`, `metal_gpu.rs`):**
+    - Rewrote `hc_group_norm_f32` to cache `stream4` in registers (single DRAM read instead of 2×) + lock-free `simd_sum` (`8 -> 1` barrier = `-567` intra-kernel barriers/tok, `-2.6 MB/tok`).
+    - Vectorized `M=1` `mlx_affine_8bit_matmul` to 128-bit coalesced `uint4` loads (4× fewer load instructions & 4× fewer scale/bias loads on `hc_down` `170 MB/tok` & `gdn_a/b`) + fused `silu` (`out_scale < 0.0` sentinel, eliminating `silu_inplace_f32` = `-81` dispatches/tok).
+    - Vectorized `M=1` `bf16_matmul_tn` to `ushort4` + `float4` coalesced loads (`router_w`, `sh_gate_w`, `hc_inj`) + fused `2 * sigmoid` (`out_scale < 0.0` sentinel) running concurrently with `hc_down`.
+    - Added fused `hc_up_mix_f32` (`2,048` TGs down from `8,192`, `uint2` weight loads, 1 scale/bias load per lane, `hc_down [256]` loaded once into registers across all 4 streams), eliminating `hc_up [8192]` DRAM write+read (`-5.2 MB/tok`) and `hc_mix_and_inj_f32` (`-162` dispatches/tok, `-324` inter-kernel barriers/tok).
+  - **Fused MoE Down Epilogue (`moe8_finish_down_accum_hc_write`, `40×` per decode token, `kernels.metal`, `metal_gpu.rs`, `qwen4.rs`):**
+    - Fused `moe8_finish_ksplit(down)` + `moe8_accum_and_hc_write` into a single 16-TG kernel, eliminating `exp_out` DRAM write+read and `-40` dispatches + `-40` barriers/tok.
+- **Verification:**
+  - `diag_qwen4_batched_prefill_parity`: exact top-1 match (`" Paris"`), **`max_diff = 0.00065`**.
+  - `diag_decode_profile_40l`: total decode jumped from **`19.9 tok/s (50.27 ms/tok) -> 24.5 tok/s (40.76 ms/tok)`**, with backbone down **`-25.1%`** (`45.46 -> 34.07 ms/tok`), `30x_GDN -22.3%`, `10x_Full -26.6%`, `40x_MoE -13.4%`.
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **32 tests passed**, 0 warnings; `cargo build --release -p openphoton-cli` succeeded.
+
 ### [2026-12-05] Task 50: Multi-Turn Rolling Prefix Cache at `last_im_end` Boundary + FP16 `MmapSysPrefixCache` (`OPHTPFX3`)
 - **Summary:**
   - **Root cause found in live multi-turn `prime-agent` logs:** Rolling `prefix_caches` snapshots were saved at `prompt_ids.len()` (AFTER `<|im_start|>assistant\n<think>\n`) and `processed_ids` (including `<think>...</think>`), so on subsequent `low`/`high`/`xhigh` turns (where historical assistant messages strip `<think>` traces), the rolling cache **always mismatched at token `N-3`** and fell all the way back to the system prompt (`~12.7k`), wasting `14–19s` re-prefilling conversation history on every turn.
