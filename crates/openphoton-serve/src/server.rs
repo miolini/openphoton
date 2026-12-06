@@ -104,6 +104,8 @@ impl ServerHandle {
 }
 
 /// Generates the `prime-agent` `models.json` provider snippet for this OpenPhoton server.
+/// Matches Qwen4-35B-A3B's supported reasoning efforts (`off`, `low`, `high`, `xhigh`) via
+/// OpenAI-compatible `reasoning_effort` + `delta.reasoning_content` streaming.
 pub fn prime_agent_models_json(host: &str, port: u16) -> String {
     format!(
         r#"{{
@@ -117,28 +119,67 @@ pub fn prime_agent_models_json(host: &str, port: u16) -> String {
         {{
           "id": "{MODEL_RECGEN}",
           "name": "OpenPhoton PHOTON RecGen (Hierarchical L=2)",
-          "reasoning": false,
+          "reasoning": true,
           "input": ["text"],
           "contextWindow": 65536,
           "maxTokens": 4096,
+          "compat": {{
+            "supportsDeveloperRole": false,
+            "thinkingFormat": "openai"
+          }},
+          "thinkingLevelMap": {{
+            "off": "off",
+            "minimal": "low",
+            "low": "low",
+            "medium": "high",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "xhigh"
+          }},
           "cost": {{ "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }}
         }},
         {{
           "id": "{MODEL_HIERGEN}",
           "name": "OpenPhoton PHOTON HierGen (Hierarchical L=2)",
-          "reasoning": false,
+          "reasoning": true,
           "input": ["text"],
           "contextWindow": 65536,
           "maxTokens": 4096,
+          "compat": {{
+            "supportsDeveloperRole": false,
+            "thinkingFormat": "openai"
+          }},
+          "thinkingLevelMap": {{
+            "off": "off",
+            "minimal": "low",
+            "low": "low",
+            "medium": "high",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "xhigh"
+          }},
           "cost": {{ "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }}
         }},
         {{
           "id": "{MODEL_BASELINE}",
           "name": "OpenPhoton Baseline Transformer (Flat KV)",
-          "reasoning": false,
+          "reasoning": true,
           "input": ["text"],
           "contextWindow": 65536,
           "maxTokens": 4096,
+          "compat": {{
+            "supportsDeveloperRole": false,
+            "thinkingFormat": "openai"
+          }},
+          "thinkingLevelMap": {{
+            "off": "off",
+            "minimal": "low",
+            "low": "low",
+            "medium": "high",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "xhigh"
+          }},
           "cost": {{ "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }}
         }}
       ]
@@ -386,6 +427,51 @@ fn extract_sampling(req: &JsonValue) -> SamplingParams {
         }
     }
     sp
+}
+
+/// Extracts Qwen4-35B reasoning effort (`"off"`, `"low"`, `"high"`, `"xhigh"`) from an OpenAI
+/// chat completion request (`reasoning_effort`, `enable_thinking`, or `chat_template_kwargs.enable_thinking`).
+fn extract_reasoning_effort(req: &JsonValue) -> &'static str {
+    let effort_str = req.get("reasoning_effort").and_then(|v| v.as_str());
+    let enable_thinking = req
+        .get("enable_thinking")
+        .and_then(|v| v.as_bool())
+        .or_else(|| {
+            req.get("chat_template_kwargs")
+                .and_then(|v| v.get("enable_thinking"))
+                .and_then(|v| v.as_bool())
+        });
+    Qwen4PhotonEngine::normalize_reasoning_effort(effort_str, enable_thinking)
+}
+
+/// Splits model output into `(reasoning_content, visible_content)` when generation started inside `<think>`.
+fn split_thinking_and_content(text: &str, started_in_thinking: bool) -> (String, String) {
+    if !started_in_thinking {
+        if let Some(open) = text.find("<think>") {
+            let after_open = &text[open + "<think>".len()..];
+            if let Some(close) = after_open.find("</think>") {
+                let reasoning = after_open[..close].trim().to_string();
+                let before = text[..open].trim();
+                let after = after_open[close + "</think>".len()..].trim_start();
+                let visible = if before.is_empty() {
+                    after.to_string()
+                } else if after.is_empty() {
+                    before.to_string()
+                } else {
+                    format!("{before}\n{after}")
+                };
+                return (reasoning, visible);
+            }
+        }
+        return (String::new(), text.to_string());
+    }
+    if let Some(idx) = text.find("</think>") {
+        let reasoning = text[..idx].trim().to_string();
+        let visible = text[idx + "</think>".len()..].trim_start().to_string();
+        (reasoning, visible)
+    } else {
+        (text.trim().to_string(), String::new())
+    }
 }
 
 /// Extracts the raw JSON array substring of `"tools": [...]` from a chat request body if present.
@@ -1155,22 +1241,13 @@ fn handle_chat_completions(
             MODEL_HIERGEN => ExecutionMode::default_hiergen(),
             _ => ExecutionMode::default_recgen(),
         };
-        let enable_thinking = req
-            .get("enable_thinking")
-            .and_then(|v| v.as_bool())
-            .unwrap_or_else(|| {
-                req.get("reasoning_effort")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|e| e != "none" && e != "off")
-            });
-        let formatted = Qwen4PhotonEngine::format_chat_prompt_with_tools(
-            &msgs,
-            raw_tools.as_deref(),
-            enable_thinking,
-        );
+        let effort = extract_reasoning_effort(&req);
+        let enable_thinking = effort != "off";
+        let formatted =
+            Qwen4PhotonEngine::format_chat_prompt_with_effort(&msgs, raw_tools.as_deref(), effort);
         let req_t0 = Instant::now();
         eprintln!(
-            "[REQ-DERIVED] /v1/chat/completions model={model_id} stream={is_stream} msgs={} tools={} chars={} max_tokens={max_tokens}",
+            "[REQ-DERIVED] /v1/chat/completions model={model_id} stream={is_stream} msgs={} tools={} chars={} max_tokens={max_tokens} effort={effort}",
             msgs.len(),
             raw_tools.is_some(),
             formatted.len(),
@@ -1200,17 +1277,48 @@ fn handle_chat_completions(
                 let hb = format!(": prefill {done}/{total}\n\n");
                 stream_hb.write_all(hb.as_bytes()).is_ok() && stream_hb.flush().is_ok()
             };
+            let mut in_thinking = enable_thinking;
             let mut in_tool_call = false;
             let mut on_tok = |delta: &str| {
+                let mut rest = delta;
+                if in_thinking {
+                    if let Some(idx) = rest.find("</think>") {
+                        let before = &rest[..idx];
+                        if !before.is_empty() {
+                            let chunk = format!(
+                                "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":{}}},\"finish_reason\":null}}]}}\n\n",
+                                escape_json_str(&id),
+                                escape_json_str(model_id),
+                                escape_json_str(before),
+                            );
+                            let _ = stream.write_all(chunk.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        in_thinking = false;
+                        rest = &rest[idx + "</think>".len()..];
+                        if rest.is_empty() {
+                            return true;
+                        }
+                    } else {
+                        let chunk = format!(
+                            "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":{}}},\"finish_reason\":null}}]}}\n\n",
+                            escape_json_str(&id),
+                            escape_json_str(model_id),
+                            escape_json_str(rest),
+                        );
+                        return stream.write_all(chunk.as_bytes()).is_ok()
+                            && stream.flush().is_ok();
+                    }
+                }
                 if has_tools {
-                    if delta.contains("<tool_call>") || delta.contains("<function=") {
+                    if rest.contains("<tool_call>") || rest.contains("<function=") {
                         in_tool_call = true;
-                        let tag = if delta.contains("<tool_call>") {
+                        let tag = if rest.contains("<tool_call>") {
                             "<tool_call>"
                         } else {
                             "<function="
                         };
-                        if let Some(before) = delta.split(tag).next() {
+                        if let Some(before) = rest.split(tag).next() {
                             if !before.is_empty() {
                                 let chunk = format!(
                                     "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
@@ -1225,7 +1333,7 @@ fn handle_chat_completions(
                         return true;
                     }
                     if in_tool_call {
-                        if delta.contains("</tool_call>") || delta.contains("</function>") {
+                        if rest.contains("</tool_call>") || rest.contains("</function>") {
                             in_tool_call = false;
                         }
                         return true;
@@ -1235,7 +1343,7 @@ fn handle_chat_completions(
                     "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
                     escape_json_str(&id),
                     escape_json_str(model_id),
-                    escape_json_str(delta),
+                    escape_json_str(rest),
                 );
                 stream.write_all(chunk.as_bytes()).is_ok() && stream.flush().is_ok()
             };
@@ -1275,7 +1383,8 @@ fn handle_chat_completions(
                         gen.kv_stats.peak_bytes(),
                         gen.kv_stats.cumulative_bytes_read(),
                     );
-                    let (_, calls) = parse_qwen4_tool_calls(&gen.text);
+                    let (_, visible_text) = split_thinking_and_content(&gen.text, enable_thinking);
+                    let (_, calls) = parse_qwen4_tool_calls(&visible_text);
                     if !calls.is_empty() {
                         for (i, (name, args)) in calls.iter().enumerate() {
                             let tc_chunk = format!(
@@ -1339,11 +1448,18 @@ fn handle_chat_completions(
                         gen.kv_stats.peak_bytes(),
                         gen.kv_stats.cumulative_bytes_read(),
                     );
-                    let (clean_content, calls) = parse_qwen4_tool_calls(&gen.text);
+                    let (reasoning_txt, visible_txt) =
+                        split_thinking_and_content(&gen.text, enable_thinking);
+                    let (clean_content, calls) = parse_qwen4_tool_calls(&visible_txt);
+                    let reasoning_field = if reasoning_txt.is_empty() {
+                        String::new()
+                    } else {
+                        format!(",\"reasoning_content\":{}", escape_json_str(&reasoning_txt))
+                    };
                     let (msg_json, finish_reason) = if calls.is_empty() {
                         (
                             format!(
-                                "{{\"role\":\"assistant\",\"content\":{}}}",
+                                "{{\"role\":\"assistant\",\"content\":{}{reasoning_field}}}",
                                 escape_json_str(&clean_content)
                             ),
                             "stop",
@@ -1362,7 +1478,7 @@ fn handle_chat_completions(
                             .collect();
                         (
                             format!(
-                                "{{\"role\":\"assistant\",\"content\":{},\"tool_calls\":[{}]}}",
+                                "{{\"role\":\"assistant\",\"content\":{}{reasoning_field},\"tool_calls\":[{}]}}",
                                 if clean_content.is_empty() {
                                     "null".to_string()
                                 } else {
@@ -1374,12 +1490,13 @@ fn handle_chat_completions(
                         )
                     };
                     let resp = format!(
-                        "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"message\":{msg_json},\"finish_reason\":\"{finish_reason}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"openphoton_telemetry\":{{\"derived_photon\":true,\"chunk_size\":{},\"latency_ms\":{:.3},\"peak_kv_bytes\":{},\"cumulative_kv_read_bytes\":{}}}}}",
+                        "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"message\":{msg_json},\"finish_reason\":\"{finish_reason}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"openphoton_telemetry\":{{\"derived_photon\":true,\"reasoning_effort\":{},\"chunk_size\":{},\"latency_ms\":{:.3},\"peak_kv_bytes\":{},\"cumulative_kv_read_bytes\":{}}}}}",
                         escape_json_str(&id),
                         escape_json_str(model_id),
                         gen.prompt_tokens,
                         gen.completion_tokens,
                         gen.prompt_tokens + gen.completion_tokens,
+                        escape_json_str(effort),
                         eng.shell.cfg.chunk_size,
                         gen.latency_ms,
                         gen.kv_stats.peak_bytes(),
@@ -1405,22 +1522,13 @@ fn handle_chat_completions(
             MODEL_HIERGEN => ExecutionMode::default_hiergen(),
             _ => ExecutionMode::default_recgen(),
         };
-        let enable_thinking = req
-            .get("enable_thinking")
-            .and_then(|v| v.as_bool())
-            .unwrap_or_else(|| {
-                req.get("reasoning_effort")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|e| e != "none" && e != "off")
-            });
-        let formatted = Qwen4PhotonEngine::format_chat_prompt_with_tools(
-            &msgs,
-            raw_tools.as_deref(),
-            enable_thinking,
-        );
+        let effort = extract_reasoning_effort(&req);
+        let enable_thinking = effort != "off";
+        let formatted =
+            Qwen4PhotonEngine::format_chat_prompt_with_effort(&msgs, raw_tools.as_deref(), effort);
         let req_t0 = Instant::now();
         eprintln!(
-            "[REQ] /v1/chat/completions model={model_id} stream={is_stream} msgs={} tools={} chars={} max_tokens={max_tokens} thinking={enable_thinking}",
+            "[REQ] /v1/chat/completions model={model_id} stream={is_stream} msgs={} tools={} chars={} max_tokens={max_tokens} effort={effort}",
             msgs.len(),
             raw_tools.is_some(),
             formatted.len(),
@@ -1440,6 +1548,8 @@ fn handle_chat_completions(
             let mut stream_hb = stream.try_clone()?;
             let eng = engine.lock().unwrap();
             let has_tools = raw_tools.is_some();
+            let mut in_thinking = enable_thinking;
+            let mut in_tool_call = false;
             let res = eng.generate_stream_with_progress(
                 &formatted,
                 max_tokens,
@@ -1456,15 +1566,70 @@ fn handle_chat_completions(
                     stream_hb.write_all(hb.as_bytes()).is_ok() && stream_hb.flush().is_ok()
                 },
                 |delta| {
-                    // If tool calling is active, buffer <tool_call> tags or stream non-tool text live.
-                    if has_tools && delta.contains("<tool_call>") {
-                        return true;
+                    let mut rest = delta;
+                    if in_thinking {
+                        if let Some(idx) = rest.find("</think>") {
+                            let before = &rest[..idx];
+                            if !before.is_empty() {
+                                let chunk = format!(
+                                    "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":{}}},\"finish_reason\":null}}]}}\n\n",
+                                    escape_json_str(&id),
+                                    escape_json_str(model_id),
+                                    escape_json_str(before),
+                                );
+                                let _ = stream.write_all(chunk.as_bytes());
+                                let _ = stream.flush();
+                            }
+                            in_thinking = false;
+                            rest = &rest[idx + "</think>".len()..];
+                            if rest.is_empty() {
+                                return true;
+                            }
+                        } else {
+                            let chunk = format!(
+                                "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":{}}},\"finish_reason\":null}}]}}\n\n",
+                                escape_json_str(&id),
+                                escape_json_str(model_id),
+                                escape_json_str(rest),
+                            );
+                            return stream.write_all(chunk.as_bytes()).is_ok()
+                                && stream.flush().is_ok();
+                        }
+                    }
+                    if has_tools {
+                        if rest.contains("<tool_call>") || rest.contains("<function=") {
+                            in_tool_call = true;
+                            let tag = if rest.contains("<tool_call>") {
+                                "<tool_call>"
+                            } else {
+                                "<function="
+                            };
+                            if let Some(before) = rest.split(tag).next() {
+                                if !before.is_empty() {
+                                    let chunk = format!(
+                                        "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
+                                        escape_json_str(&id),
+                                        escape_json_str(model_id),
+                                        escape_json_str(before),
+                                    );
+                                    let _ = stream.write_all(chunk.as_bytes());
+                                    let _ = stream.flush();
+                                }
+                            }
+                            return true;
+                        }
+                        if in_tool_call {
+                            if rest.contains("</tool_call>") || rest.contains("</function>") {
+                                in_tool_call = false;
+                            }
+                            return true;
+                        }
                     }
                     let chunk = format!(
                         "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
                         escape_json_str(&id),
                         escape_json_str(model_id),
-                        escape_json_str(delta),
+                        escape_json_str(rest),
                     );
                     stream.write_all(chunk.as_bytes()).is_ok() && stream.flush().is_ok()
                 },
@@ -1487,7 +1652,8 @@ fn handle_chat_completions(
                         gen.kv_stats.peak_bytes(),
                         gen.kv_stats.cumulative_bytes_read(),
                     );
-                    let (_, calls) = parse_qwen4_tool_calls(&gen.text);
+                    let (_, visible_text) = split_thinking_and_content(&gen.text, enable_thinking);
+                    let (_, calls) = parse_qwen4_tool_calls(&visible_text);
                     let finish_reason = if calls.is_empty() {
                         "stop"
                     } else {
@@ -1536,11 +1702,18 @@ fn handle_chat_completions(
                         gen.kv_stats.peak_bytes(),
                         gen.kv_stats.cumulative_bytes_read(),
                     );
-                    let (clean_content, calls) = parse_qwen4_tool_calls(&gen.text);
+                    let (reasoning_txt, visible_txt) =
+                        split_thinking_and_content(&gen.text, enable_thinking);
+                    let (clean_content, calls) = parse_qwen4_tool_calls(&visible_txt);
+                    let reasoning_field = if reasoning_txt.is_empty() {
+                        String::new()
+                    } else {
+                        format!(",\"reasoning_content\":{}", escape_json_str(&reasoning_txt))
+                    };
                     let (msg_json, finish_reason) = if calls.is_empty() {
                         (
                             format!(
-                                "{{\"role\":\"assistant\",\"content\":{}}}",
+                                "{{\"role\":\"assistant\",\"content\":{}{reasoning_field}}}",
                                 escape_json_str(&clean_content)
                             ),
                             "stop",
@@ -1559,7 +1732,7 @@ fn handle_chat_completions(
                             .collect();
                         (
                             format!(
-                                "{{\"role\":\"assistant\",\"content\":{},\"tool_calls\":[{}]}}",
+                                "{{\"role\":\"assistant\",\"content\":{}{reasoning_field},\"tool_calls\":[{}]}}",
                                 if clean_content.is_empty() {
                                     "null".to_string()
                                 } else {
@@ -1571,12 +1744,13 @@ fn handle_chat_completions(
                         )
                     };
                     let resp = format!(
-                        "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"message\":{msg_json},\"finish_reason\":\"{finish_reason}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"openphoton_telemetry\":{{\"latency_ms\":{:.3},\"peak_kv_bytes\":{},\"cumulative_kv_read_bytes\":{}}}}}",
+                        "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"message\":{msg_json},\"finish_reason\":\"{finish_reason}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"openphoton_telemetry\":{{\"reasoning_effort\":{},\"latency_ms\":{:.3},\"peak_kv_bytes\":{},\"cumulative_kv_read_bytes\":{}}}}}",
                         escape_json_str(&id),
                         escape_json_str(model_id),
                         gen.prompt_tokens,
                         gen.completion_tokens,
                         gen.prompt_tokens + gen.completion_tokens,
+                        escape_json_str(effort),
                         gen.latency_ms,
                         gen.kv_stats.peak_bytes(),
                         gen.kv_stats.cumulative_bytes_read()
@@ -1849,5 +2023,52 @@ mod tests {
         assert_eq!(sp.stop_sequences, vec!["<|im_end|>".to_string()]);
         let tools = extract_raw_tools_json(req_body).unwrap();
         assert!(tools.contains("\"bash\""));
+    }
+
+    #[test]
+    fn supports_qwen4_reasoning_efforts_and_prime_config() {
+        for (body, expected) in [
+            (r#"{"model":"openphoton-recgen"}"#, "off"),
+            (r#"{"reasoning_effort":"off"}"#, "off"),
+            (r#"{"reasoning_effort":"none"}"#, "off"),
+            (r#"{"reasoning_effort":"minimal"}"#, "low"),
+            (r#"{"reasoning_effort":"low"}"#, "low"),
+            (r#"{"reasoning_effort":"medium"}"#, "high"),
+            (r#"{"reasoning_effort":"high"}"#, "high"),
+            (r#"{"reasoning_effort":"xhigh"}"#, "xhigh"),
+            (r#"{"reasoning_effort":"max"}"#, "xhigh"),
+            (r#"{"enable_thinking":true}"#, "high"),
+            (r#"{"enable_thinking":false}"#, "off"),
+            (
+                r#"{"chat_template_kwargs":{"enable_thinking":true}}"#,
+                "high",
+            ),
+        ] {
+            let jv = parse_json(body).unwrap();
+            assert_eq!(
+                extract_reasoning_effort(&jv),
+                expected,
+                "failed for body={body}"
+            );
+        }
+
+        let (r1, c1) = split_thinking_and_content("Step 1: 17*23=391.</think>\n391", true);
+        assert_eq!(r1, "Step 1: 17*23=391.");
+        assert_eq!(c1, "391");
+
+        let (r2, c2) = split_thinking_and_content("Direct answer", false);
+        assert!(r2.is_empty());
+        assert_eq!(c2, "Direct answer");
+
+        let (r3, c3) = split_thinking_and_content("<think>check</think>42", false);
+        assert_eq!(r3, "check");
+        assert_eq!(c3, "42");
+
+        let cfg = prime_agent_models_json("localhost", 8090);
+        assert!(cfg.contains("\"reasoning\": true"));
+        assert!(cfg.contains("\"thinkingFormat\": \"openai\""));
+        assert!(cfg.contains("\"xhigh\": \"xhigh\""));
+        assert!(cfg.contains("\"medium\": \"high\""));
+        assert!(parse_json(&cfg).is_ok());
     }
 }

@@ -6,6 +6,17 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 38: Full Qwen4-35B-A3B Reasoning Effort Support (`off`, `low`, `high`, `xhigh`) Across Derivation, Server, and `prime-agent`
+- **Summary:**
+  - Matched the exact Qwen4-35B-A3B `chat_template.jinja` reasoning effort specification (`off`, `low`, `high`, `xhigh`) end-to-end:
+    - **Prompt formatting (`crates/openphoton-metal/src/qwen4.rs`):** Added `Qwen4PhotonEngine::normalize_reasoning_effort` (mapping `off/none -> off`, `minimal/low -> low`, `medium/high -> high`, `xhigh/max -> xhigh`) and `format_chat_prompt_with_effort`, injecting `Reasoning effort is set to {effort}.` in the **second** `<|im_start|>system` block (after the first static `<|im_end|>`) so switching effort levels preserves 100% `mmap` static system prefix cache hits, and opening `<|im_start|>assistant\n<think>` when `effort != "off"` vs `<|im_start|>assistant\n<think></think>` when `effort == "off"`.
+    - **Derivation (`crates/openphoton-metal/src/photon_derived.rs`, `models/qwen4-35b-looped-photon/photon_config.json`):** Added `supported_efforts: ["off", "low", "high", "xhigh"]` and `default_effort: "off"` to `PhotonShellConfig`, and added multi-effort (`off`/`low`/`high`/`xhigh`) `<think>...</think>` examples to `default_distill_corpus()`.
+    - **Inference server (`crates/openphoton-serve/src/server.rs`):** Added `extract_reasoning_effort` (`reasoning_effort`, `enable_thinking`, `chat_template_kwargs.enable_thinking`) and `split_thinking_and_content`. Wired streaming `delta.reasoning_content` vs `delta.content` splitting across `</think>` and non-streaming `message.reasoning_content` + post-`</think>` tool-call parsing in both `Qwen4PhotonDerived` and `Qwen4Native` handlers.
+    - **`prime-agent` config (`prime_agent_models_json` & `~/.prime/agent/models.json`):** Enabled `"reasoning": true`, `"compat": { "supportsDeveloperRole": false, "thinkingFormat": "openai" }`, and `"thinkingLevelMap"` (`off->off`, `minimal->low`, `low->low`, `medium->high`, `high->high`, `xhigh->xhigh`, `max->xhigh`) for all three `openphoton` models (`openphoton-recgen`, `openphoton-hiergen`, `openphoton-baseline`).
+  - Added unit test `supports_qwen4_reasoning_efforts_and_prime_config`.
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **31 tests passed**, 0 warnings; `cargo build --release -p openphoton-cli` succeeded.
+
 ### [2026-12-05] Task 37: Hoist Dynamic Session Lines (Date/Time/CWD) Out of Static System Prefix for Cross-Session `mmap` Prefix Cache Hits
 - **Summary:**
   - Diagnosed why brand-new `prime-agent` sessions missed the `11,039`-token `MmapSysPrefixCache` (`sys_prefix_cache.bin`): `prime-agent` embeds dynamic date/time and working-directory lines inside the system prompt, shifting token IDs by ~2 tokens between sessions.

@@ -39,6 +39,19 @@ fn default_conversion_mode() -> String {
     "h3-recgen".to_string()
 }
 
+fn default_supported_efforts() -> Vec<String> {
+    vec![
+        "off".to_string(),
+        "low".to_string(),
+        "high".to_string(),
+        "xhigh".to_string(),
+    ]
+}
+
+fn default_reasoning_effort() -> String {
+    "off".to_string()
+}
+
 /// Self-describing metadata for a derived OpenPhoton model (`photon_config.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PhotonShellConfig {
@@ -68,6 +81,12 @@ pub struct PhotonShellConfig {
     pub chunk_rank: usize,
     /// Recursive consistency loss weight `alpha` used during distillation.
     pub alpha_rec: f32,
+    /// Reasoning effort levels supported by this derived model (matching Qwen4-35B-A3B).
+    #[serde(default = "default_supported_efforts")]
+    pub supported_efforts: Vec<String>,
+    /// Default reasoning effort level when omitted by the client.
+    #[serde(default = "default_reasoning_effort")]
+    pub default_effort: String,
     pub distill_metrics: Option<DistillReport>,
 }
 
@@ -87,6 +106,8 @@ impl Default for PhotonShellConfig {
             local_layers: 2,
             chunk_rank: 64,
             alpha_rec: 0.5,
+            supported_efforts: default_supported_efforts(),
+            default_effort: default_reasoning_effort(),
             distill_metrics: None,
         }
     }
@@ -394,7 +415,10 @@ impl PhotonShell {
 /// Default multi-domain distillation corpus (factual Q&A, chat template, Rust coding, tool use, reasoning).
 pub fn default_distill_corpus() -> Vec<String> {
     vec![
-        "<|im_start|>system\nYou are a helpful AI assistant.<|im_end|>\n<|im_start|>user\nWhat is the capital of France? Answer in one word.<|im_end|>\n<|im_start|>assistant\n<think></think>Paris<|im_end|>\n".to_string(),
+        "<|im_start|>system\nYou are a helpful AI assistant.<|im_end|>\n<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nWhat is the capital of France? Answer in one word.<|im_end|>\n<|im_start|>assistant\n<think></think>Paris<|im_end|>\n".to_string(),
+        "<|im_start|>system\nYou are a helpful AI assistant.<|im_end|>\n<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nWhat is 17 * 23?<|im_end|>\n<|im_start|>assistant\n<think>17 * 20 = 340, 17 * 3 = 51, 340 + 51 = 391.</think>391<|im_end|>\n".to_string(),
+        "<|im_start|>system\nYou are an expert Rust systems engineer.<|im_end|>\n<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nWhy does a binary search midpoint use `lo + (hi - lo) / 2` instead of `(lo + hi) / 2`?<|im_end|>\n<|im_start|>assistant\n<think>In fixed-width integer arithmetic, `lo + hi` can overflow when both bounds exceed half of `usize::MAX`. Computing `lo + (hi - lo) / 2` avoids overflow while yielding the exact same floor midpoint when `lo <= hi`.</think>Using `lo + (hi - lo) / 2` prevents integer overflow when `lo + hi` exceeds `usize::MAX`, while producing the exact same midpoint.<|im_end|>\n".to_string(),
+        "<|im_start|>system\nYou are a helpful AI assistant.<|im_end|>\n<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n<|im_start|>user\nA bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. How much does the ball cost?<|im_end|>\n<|im_start|>assistant\n<think>Let the ball cost x. Then the bat costs x + 1.00. Total: x + (x + 1.00) = 1.10 => 2x = 0.10 => x = 0.05. Check: ball = $0.05, bat = $1.05, sum = $1.10, difference = $1.00.</think>The ball costs $0.05.<|im_end|>\n".to_string(),
         "<|im_start|>system\nYou are a helpful AI assistant.<|im_end|>\n<|im_start|>user\nWhat is the capital of Japan? Answer in one word.<|im_end|>\n<|im_start|>assistant\n<think></think>Tokyo<|im_end|>\n".to_string(),
         "<|im_start|>system\nYou are a helpful AI assistant.<|im_end|>\n<|im_start|>user\nWhat is the capital of Germany and Spain?<|im_end|>\n<|im_start|>assistant\n<think></think>The capital of Germany is Berlin, and the capital of Spain is Madrid.<|im_end|>\n".to_string(),
         "<|im_start|>system\nYou are an expert Rust systems engineer.<|im_end|>\n<|im_start|>user\nWrite a Rust function that sums a slice of f32 values.<|im_end|>\n<|im_start|>assistant\n<think></think>```rust\npub fn sum_f32(xs: &[f32]) -> f32 {\n    xs.iter().copied().sum()\n}\n```<|im_end|>\n".to_string(),

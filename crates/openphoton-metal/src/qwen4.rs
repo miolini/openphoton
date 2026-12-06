@@ -847,12 +847,49 @@ impl Qwen4PhotonEngine {
         Self::format_chat_prompt_with_tools(messages, None, false)
     }
 
+    /// Normalizes OpenAI `reasoning_effort` + `enable_thinking` into Qwen4-35B's exact 4 efforts:
+    /// `"off"`, `"low"`, `"high"`, or `"xhigh"`.
+    pub fn normalize_reasoning_effort(
+        reasoning_effort: Option<&str>,
+        enable_thinking: Option<bool>,
+    ) -> &'static str {
+        if let Some(raw) = reasoning_effort {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "xhigh" | "max" => return "xhigh",
+                "high" | "medium" => return "high",
+                "low" | "minimal" => return "low",
+                "off" | "none" => return "off",
+                _ => {}
+            }
+        }
+        match enable_thinking {
+            Some(true) => "high",
+            _ => "off",
+        }
+    }
+
     /// Formats OpenAI chat messages + optional tool definitions into Qwen4's exact chat template.
     pub fn format_chat_prompt_with_tools(
         messages: &[(String, String)],
         tools_json: Option<&str>,
         enable_thinking: bool,
     ) -> String {
+        let effort = if enable_thinking { "high" } else { "off" };
+        Self::format_chat_prompt_with_effort(messages, tools_json, effort)
+    }
+
+    /// Formats OpenAI chat messages + optional tool definitions + Qwen4-35B reasoning effort
+    /// (`"off"`, `"low"`, `"high"`, `"xhigh"`).
+    /// Places `Reasoning effort is set to {effort}.` after the first static `<|im_end|>` so
+    /// switching effort levels in `prime-agent` reuses 100% of the `mmap` static system prefix cache!
+    pub fn format_chat_prompt_with_effort(
+        messages: &[(String, String)],
+        tools_json: Option<&str>,
+        effort: &str,
+    ) -> String {
+        let effort = Self::normalize_reasoning_effort(Some(effort), None);
+        let enable_thinking = effort != "off";
+        let effort_line = format!("Reasoning effort is set to {effort}.");
         let mut out = String::new();
         let has_system = messages.first().is_some_and(|(r, _)| r == "system");
         if let Some(tools) = tools_json {
@@ -896,13 +933,15 @@ impl Qwen4PhotonEngine {
             out.push_str("<|im_start|>system\n");
             out.push_str(&sys_body);
             out.push_str("<|im_end|>\n");
+            // Placed AFTER the first `<|im_end|>` so the mmap system prefix cache checkpoints
+            // the 100% static ~11k-token system prompt + tools across all sessions, CWDs & efforts!
+            out.push_str("<|im_start|>system\n");
+            out.push_str(&effort_line);
             if !dynamic_tail.is_empty() {
-                // Placed AFTER the first `<|im_end|>` so the mmap system prefix cache checkpoints
-                // the 100% static ~11k-token system prompt + tools across all sessions & CWDs!
-                out.push_str("<|im_start|>system\n");
+                out.push('\n');
                 out.push_str(&dynamic_tail);
-                out.push_str("<|im_end|>\n");
             }
+            out.push_str("<|im_end|>\n");
             let start = if has_system { 1 } else { 0 };
             for (role, content) in &messages[start..] {
                 out.push_str("<|im_start|>");
@@ -915,7 +954,25 @@ impl Qwen4PhotonEngine {
                 out.push_str("<|im_end|>\n");
             }
         } else {
-            for (role, content) in messages {
+            if has_system {
+                let (static_sys, dynamic_tail) = split_static_and_dynamic_system(&messages[0].1);
+                out.push_str("<|im_start|>system\n");
+                out.push_str(&static_sys);
+                out.push_str("<|im_end|>\n");
+                out.push_str("<|im_start|>system\n");
+                out.push_str(&effort_line);
+                if !dynamic_tail.is_empty() {
+                    out.push('\n');
+                    out.push_str(&dynamic_tail);
+                }
+                out.push_str("<|im_end|>\n");
+            } else {
+                out.push_str("<|im_start|>system\n");
+                out.push_str(&effort_line);
+                out.push_str("<|im_end|>\n");
+            }
+            let start = if has_system { 1 } else { 0 };
+            for (role, content) in &messages[start..] {
                 out.push_str("<|im_start|>");
                 out.push_str(role);
                 out.push('\n');
