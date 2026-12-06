@@ -6,6 +6,13 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-06] Task 67 (100-Round Campaign — Phase 10, Rounds 91–100): Final `exp2` Audit, Dead `hadamard128_tg` Removal, Release Build & Live `prime-agent` Deployment (`max_diff = 0.00041`)
+- **Summary (Rounds 91–100 of 100):**
+  - **R91–R94 & R96:** Replaced all remaining hot-path `exp()` calls with single-SFU `exp2()` across `gdn_recurrence_step_fast`, `full_attn_decode_gqa_reduce`, `full_attn_decode_gqa_reduce_prerot`, `stq_up_post_swiglu_down_prerot`, `moe_batch_up_swiglu_down_prerot`, `moe8_accum_and_hc_write`, `silu_mul_f32`, and `silu_inplace_f32`.
+  - **R95:** Removed dead `hadamard128_tg` helper (0 call sites remaining; 100% of Hadamard-128 transforms now use 2-barrier `hadamard128_reg`).
+  - **R97–R100:** Completed full workspace verification gate, 72-layer parity check, 40-layer decode profile, release CLI build (`cargo build --release -p openphoton-cli`), live server deployment on port 8090, and live `prime-agent` verification (`--thinking high` tool call + `--thinking off` sustained decode at 12.5k context).
+- **Verification:** `fmt`, `clippy`, 32/32 workspace tests PASS; 72L parity `max_diff = 0.00041` (`" Paris"`); release build succeeded.
+
 ### [2026-12-06] Task 66 (100-Round Campaign — Phase 9, Rounds 81–90): 4-Wide NEON `sample_next_token` (`2,500×` Fewer Penalty Checks), Direct `hc_up_mix_f32` Scale Loads & Zero Metal Warnings (`67.78 ms/tok` / `14.8 tok/s` 40L M=1, `max_diff = 0.00049`)
 - **Summary (Rounds 81–90 of 100):**
   - **R81–R85:** Rewrote `sample_next_token` in `qwen4_gpu.rs` with `as_chunks::<4>()` NEON-vectorizable 4-wide max skipping, hoisted `inv_rep = 1.0 / repetition_penalty`, and guarded `pen_slice.contains(&id)` behind `raw > min_v` (cutting repetition-penalty lookups from `248,320/tok` to `~100/tok`, `2,500×` fewer checks).

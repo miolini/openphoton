@@ -105,33 +105,6 @@ inline float hadamard128_reg(float a, uint tid, threadgroup float* s0, threadgro
     return a * HAD_SCALE;
 }
 
-inline void hadamard128_tg(threadgroup float* v, uint tid) {
-    // Steps 1, 2, 4, 8, 16: lock-free intra-simdgroup shuffle (ZERO threadgroup barriers!)
-    float a = v[tid];
-    for (uint step = 1u; step < 32u; step <<= 1) {
-        float b = simd_shuffle_xor(a, step);
-        a = ((tid & step) == 0u) ? (a + b) : (b - a);
-    }
-    v[tid] = a;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    // Step 32: cross-simdgroup
-    {
-        float b = v[tid ^ 32u];
-        a = ((tid & 32u) == 0u) ? (a + b) : (b - a);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        v[tid] = a;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    // Step 64 + HAD_SCALE
-    {
-        float b = v[tid ^ 64u];
-        a = ((tid & 64u) == 0u) ? (a + b) : (b - a);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        v[tid] = a * HAD_SCALE;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-}
-
 // ============================================================================
 // 1. STQ Input Pre-Rotation: sc[m, i] = H128(x[m, i] * suh[i])
 //    Grid: (in_dim / 128, M, 1), Threadgroup: (128, 1, 1)
@@ -1615,7 +1588,7 @@ kernel void swiglu_f32(
 ) {
     if (gid >= N) return;
     float g = gate[gid];
-    float sg = g / (1.0f + exp(-g));
+    float sg = g / (1.0f + exp2(g * (-1.4426950408889634f)));
     out[gid] = sg * up[gid];
 }
 
@@ -1626,7 +1599,7 @@ kernel void silu_inplace_f32(
 ) {
     if (gid >= N) return;
     float v = x[gid];
-    x[gid] = v / (1.0f + exp(-v));
+    x[gid] = v / (1.0f + exp2(v * (-1.4426950408889634f)));
 }
 
 // ============================================================================
@@ -1768,7 +1741,7 @@ kernel void gdn_recurrence_step_fast(
         dot(float4(qc0.z, qc1.z, qc2.z, qc3.z), bf16x4_to_f32x4(ushort4(conv_w4[q_base + 2u]))),
         dot(float4(qc0.w, qc1.w, qc2.w, qc3.w), bf16x4_to_f32x4(ushort4(conv_w4[q_base + 3u])))
     );
-    float4 qv = qa / (1.0f + exp(-qa));
+    float4 qv = qa / (1.0f + exp2(qa * (-1.4426950408889634f)));
 
     float4 kc0 = c0_4[k4_idx], kc1 = c1_4[k4_idx], kc2 = c2_4[k4_idx], kc3 = qkv4[k4_idx];
     uint k_base = k4_idx << 2;
@@ -1778,7 +1751,7 @@ kernel void gdn_recurrence_step_fast(
         dot(float4(kc0.z, kc1.z, kc2.z, kc3.z), bf16x4_to_f32x4(ushort4(conv_w4[k_base + 2u]))),
         dot(float4(kc0.w, kc1.w, kc2.w, kc3.w), bf16x4_to_f32x4(ushort4(conv_w4[k_base + 3u])))
     );
-    float4 kv = ka / (1.0f + exp(-ka));
+    float4 kv = ka / (1.0f + exp2(ka * (-1.4426950408889634f)));
     float q_inv = rsqrt(simd_sum(dot(qv, qv)) + p.rms_eps) * 0.08838834764831845f;
     float k_inv = rsqrt(simd_sum(dot(kv, kv)) + p.rms_eps);
     qv *= q_inv;
@@ -1790,14 +1763,14 @@ kernel void gdn_recurrence_step_fast(
         float4(conv_buf[0u * 8192u + v_ch], conv_buf[1u * 8192u + v_ch], conv_buf[2u * 8192u + v_ch], qkv_raw[v_ch]),
         bf16x4_to_f32x4(ushort4(conv_w4[v_ch]))
     );
-    float v_d = v_acc / (1.0f + exp(-v_acc));
+    float v_d = v_acc / (1.0f + exp2(v_acc * (-1.4426950408889634f)));
 
     float decay_l0 = 0.0f, beta_l0 = 0.0f;
     if (lane == 0u) {
         float apd = a_in[vh] + bf16_to_f32(dt_bias[vh]);
-        float sp = (apd > 20.0f) ? apd : log(1.0f + exp(apd));
-        decay_l0 = exp(-exp(bf16_to_f32(a_log[vh])) * sp);
-        beta_l0 = 1.0f / (1.0f + exp(-b_in[vh]));
+        float sp = (apd > 20.0f) ? apd : log(1.0f + exp2(apd * 1.4426950408889634f));
+        decay_l0 = exp2(-exp2(bf16_to_f32(a_log[vh]) * 1.4426950408889634f) * sp * 1.4426950408889634f);
+        beta_l0 = 1.0f / (1.0f + exp2(b_in[vh] * (-1.4426950408889634f)));
     }
     float decay = simd_broadcast_first(decay_l0);
     float beta = simd_broadcast_first(beta_l0);
@@ -2685,7 +2658,7 @@ kernel void moe8_accum_and_hc_write(
     uint gid [[thread_position_in_grid]]
 ) {
     if (gid >= 2048u) return;
-    float sg = 1.0f / (1.0f + exp(-sh_gate_1[0]));
+    float sg = 1.0f / (1.0f + exp2(sh_gate_1[0] * (-1.4426950408889634f)));
     float acc = sg * sh_out[gid];
     for (uint s = 0u; s < active_k; ++s) {
         acc = fma(top_weights[s], exp_out[s * 2048u + gid], acc);
@@ -3046,7 +3019,7 @@ kernel void stq_up_post_swiglu_down_prerot(
     threadgroup float s1[128];
     float up_v = hadamard128_reg(up_y_raw[idx], tid, s0, s1) * float(up_svh[col]);
     float g_v = gate_out[idx];
-    float mid = (g_v / (1.0f + exp(-g_v))) * up_v;
+    float mid = (g_v / (1.0f + exp2(g_v * (-1.4426950408889634f)))) * up_v;
     down_sc[idx] = hadamard128_reg(mid * float(down_suh[col]), tid, s0, s1);
 }
 
@@ -3974,7 +3947,7 @@ kernel void moe_batch_up_post_swiglu_down_prerot(
     threadgroup float s1[128];
     float up_v = hadamard128_reg(up_y_raw[idx], tid, s0, s1) * float(up_svh[col]);
     float g_v = gate_out[idx];
-    float mid = (g_v / (1.0f + exp(-g_v))) * up_v;
+    float mid = (g_v / (1.0f + exp2(g_v * (-1.4426950408889634f)))) * up_v;
     down_sc[idx] = hadamard128_reg(mid * float(down_suh[col]), tid, s0, s1);
 }
 
@@ -4439,7 +4412,7 @@ kernel void full_attn_decode_gqa_reduce(
         float sm = valid ? part_m[tid * 16u + h] : -INFINITY;
         float sl = valid ? part_l[tid * 16u + h] : 0.0f;
         float global_m = simd_max(sm);
-        float w = (valid && sl > 0.0f) ? exp(sm - global_m) : 0.0f;
+        float w = (valid && sl > 0.0f) ? exp2((sm - global_m) * 1.4426950408889634f) : 0.0f;
         float total_l = simd_sum(w * sl);
         if (tid < p.num_splits) sw[tid] = w;
         if (tid == 0u) tg_inv_l = 1.0f / max(total_l, 1e-12f);
@@ -4459,7 +4432,7 @@ kernel void full_attn_decode_gqa_reduce(
         total_acc = fma(sw[sp], part_out[(sp * 16u + h) * 256u + tid], total_acc);
     }
     uint o_idx = h * 256u + tid;
-    float sig_g = 1.0f / (1.0f + exp(-gate_all[o_idx]));
+    float sig_g = 1.0f / (1.0f + exp2(gate_all[o_idx] * (-1.4426950408889634f)));
     out_all[o_idx] = (total_acc * tg_inv_l) * sig_g;
 }
 
@@ -4490,7 +4463,7 @@ kernel void full_attn_decode_gqa_reduce_prerot(
         float sm = valid ? part_m[tid * 16u + h] : -INFINITY;
         float sl = valid ? part_l[tid * 16u + h] : 0.0f;
         float global_m = simd_max(sm);
-        float w = (valid && sl > 0.0f) ? exp(sm - global_m) : 0.0f;
+        float w = (valid && sl > 0.0f) ? exp2((sm - global_m) * 1.4426950408889634f) : 0.0f;
         float total_l = simd_sum(w * sl);
         if (tid < p.num_splits) sw[tid] = w;
         if (tid == 0u) tg_inv_l = 1.0f / max(total_l, 1e-12f);
