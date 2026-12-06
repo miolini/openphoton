@@ -6,6 +6,15 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-06] Task 71: Fix Disk Prefix-Cache Wall Time (`Conversation log:` Hoisting + `F_NOCACHE` + Single-Flush Prefix Superseding)
+- **Root Cause:**
+  - `prime-agent` emits `Conversation log: /Users/mio/.prime/agent/sessions/<uuid>.jsonl` at token `10,504`, breaking cache hits on the `11,043`/`12,786` disk checkpoints across every new session.
+  - `pin_sys_prefix_entry` flushed `4` intermediate checkpoints (`4096`, `8192`, `11043`, `12786`) rewriting `~730 MB × 4 = 2.9 GB` through macOS's page cache, evicting the 18 GB mmap'd model weights from 32 GB unified RAM and causing 20× SSD page-fault stalls (`2.0s -> 41.4s` per 512-token chunk).
+- **Fix (`qwen4.rs`):**
+  - Hoisted `conversation log:`, `conversation id:`, `session log:`, and `transcript:` in `split_static_and_dynamic_system` (and added unit test coverage).
+  - Removed intermediate `4096`-token disk flushes (saving only the final static system/workspace boundary), capped `sys_prefix_cache.bin` to `3` entries with strict-prefix superseding, and enabled `F_NOCACHE` (`fcntl(fd, 48, 1)`) on macOS so cache writes never evict model weights from RAM.
+- **Verification:** `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `32/32` workspace tests PASS; release CLI rebuilt and verified live with consecutive `prime-agent` sessions.
+
 ### [2026-12-06] Task 70: 10-Round Gated Decode & Bandwidth Optimization Loop (**`32.4 tok/s`** Peak 40L M=1, **`27.81 ms/tok`** Backbone, **`3,841 ms` / `7.0 tok/s`** 72L Serial — All-Time Records!)
 - **Summary (10 rounds, each gated by `diag_decode_profile_40l`, zero regressions kept):**
   - **R0 Baseline:** `total=37.19 ms/tok (26.9 tok/s)`, `backbone=33.08 ms/tok` (`30x_GDN=21.46ms`, `10x_Full=7.78ms`, `40x_MoE=24.23ms`).

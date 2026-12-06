@@ -835,7 +835,7 @@ impl Qwen4PhotonEngine {
                 &self.prefix_cache_sig,
                 rt.sys_prefix_mmap.as_ref(),
                 &cp_entry,
-                6,
+                3,
             ) {
                 Ok((mc, bytes)) => {
                     eprintln!(
@@ -1507,25 +1507,20 @@ impl Qwen4PhotonEngine {
             })
             .unwrap_or_default();
         // Each entry is `(token_pos, pin_to_disk)`:
-        // - Pinned (`true`): 4,096-token blocks, first `<|im_end|>` (system+tools), second `<|im_end|>` (workspace)
+        // - Pinned (`true`): first `<|im_end|>` (system+tools) and second `<|im_end|>` (workspace context)
+        //   (skipping 4096-token intermediate disk flushes avoids 2.9 GB of redundant disk writes & RAM eviction!)
         // - Rolling (`false`): final `<|im_end|>` before `<|im_start|>assistant\n<think>...` so EVERY
         //   multi-turn `prime-agent` follow-up (across off/low/high/xhigh & tool loops) hits 100% of prior turns!
         let mut checkpoint_positions: Vec<(usize, bool)> = Vec::new();
         if let Some(&sys_end) = im_end_positions.first() {
-            let mut blk = 4096usize;
-            while blk + 1024 < sys_end {
-                if blk > start_pos {
-                    checkpoint_positions.push((blk, true));
-                }
-                blk += 4096;
-            }
-            if sys_end > start_pos {
-                checkpoint_positions.push((sys_end, true));
-            }
             if let Some(&second_end) = im_end_positions.get(1) {
                 if second_end >= sys_end + 256 && second_end > start_pos {
                     checkpoint_positions.push((second_end, true));
+                } else if sys_end > start_pos {
+                    checkpoint_positions.push((sys_end, true));
                 }
+            } else if sys_end > start_pos {
+                checkpoint_positions.push((sys_end, true));
             }
         }
         let mut saved_last_im_end = false;
@@ -4359,7 +4354,11 @@ fn split_static_and_dynamic_system(sys: &str) -> (String, String) {
             || low.starts_with("working directory:")
             || low.starts_with("cwd:")
             || low.starts_with("session id:")
-            || low.starts_with("session_id:");
+            || low.starts_with("session_id:")
+            || low.starts_with("conversation log:")
+            || low.starts_with("conversation id:")
+            || low.starts_with("session log:")
+            || low.starts_with("transcript:");
         if is_dynamic {
             dynamic_lines.push(line);
         } else {
@@ -4638,13 +4637,16 @@ impl MmapSysPrefixCache {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
 
-        // 1. Decide which existing mmap entries to keep (drop duplicates & enforce max_entries)
+        // 1. Decide which existing mmap entries to keep (drop duplicates, superseded prefixes & enforce max_entries)
         let mut keep_indices: Vec<usize> = Vec::new();
         if let Some(ex) = existing {
             for (i, e) in ex.index.entries.iter().enumerate() {
-                if !(e.mode.to_exec_mode() == new_entry.mode
-                    && e.prompt_ids == new_entry.prompt_ids)
-                {
+                let same_mode = e.mode.to_exec_mode() == new_entry.mode;
+                let superseded = same_mode
+                    && (e.prompt_ids == new_entry.prompt_ids
+                        || (e.prompt_ids.len() < new_entry.prompt_ids.len()
+                            && new_entry.prompt_ids.starts_with(&e.prompt_ids)));
+                if !superseded {
                     keep_indices.push(i);
                 }
             }
@@ -4810,6 +4812,22 @@ impl MmapSysPrefixCache {
         let tmp = path.with_extension("bin.tmp");
         {
             let f = File::create(&tmp).map_err(|e| e.to_string())?;
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::unix::io::AsRawFd;
+                #[allow(unsafe_code)]
+                unsafe extern "C" {
+                    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+                }
+                const F_NOCACHE: i32 = 48;
+                // SAFETY: `f` is a valid open file descriptor; `F_NOCACHE=1` prevents
+                // writing the prefix cache from polluting macOS's unified memory page cache
+                // and evicting the 18 GB mmap'd model weights during prefill.
+                #[allow(unsafe_code)]
+                unsafe {
+                    let _ = fcntl(f.as_raw_fd(), F_NOCACHE, 1);
+                }
+            }
             let mut w = BufWriter::with_capacity(1 << 20, f);
             w.write_all(PREFIX_CACHE_MAGIC).map_err(|e| e.to_string())?;
             w.write_all(&(hdr_json.len() as u64).to_le_bytes())
@@ -4951,8 +4969,8 @@ mod diag_tests {
 
     #[test]
     fn system_prompt_hoists_dynamic_lines_for_prefix_cache_hits() {
-        let sys_a = "You are prime-agent.\nCurrent date and time: 2026-12-05 20:19\nCurrent working directory: /tmp/a\nBe concise.";
-        let sys_b = "You are prime-agent.\nCurrent date and time: 2026-12-05 20:35\nCurrent working directory: /tmp/b\nBe concise.";
+        let sys_a = "You are prime-agent.\nCurrent date and time: 2026-12-05 20:19\nCurrent working directory: /tmp/a\nConversation log: /Users/mio/.prime/agent/sessions/01a24b2a-1111.jsonl\nBe concise.";
+        let sys_b = "You are prime-agent.\nCurrent date and time: 2026-12-05 20:35\nCurrent working directory: /tmp/b\nConversation log: /Users/mio/.prime/agent/sessions/01a24b2a-2222.jsonl\nBe concise.";
         let tools = r#"[{"type":"function","function":{"name":"python_repl"}}]"#;
         let fa = Qwen4PhotonEngine::format_chat_prompt_with_tools(
             &[
