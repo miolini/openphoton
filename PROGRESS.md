@@ -6,6 +6,23 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-06] Task 57: 6th 10-Round Decode & Memory-Bandwidth Loop (32-Split FlashDecoding, 0-Byte-SRAM `moe8_down_ks`/`stq_spec1_ks`, 256-Col/TG `lm_head`, `max_diff = 0.00044`)
+- **Summary (10 rounds of independent analysis, planning, implementation & verification):**
+  - **Round 1 — 32-Split 8:1 GQA FlashDecoding (`kernels.metal`, `metal_gpu.rs`, `qwen4.rs`):** Scaled `num_splits` up to `32` when `kv_len >= 1024` (reusing `scratch.v_512` for `part_m`, zero extra buffer allocation) and expanded `sw[32]` in reduce kernels, doubling FlashDecoding GPU occupancy (`32 -> 64` TGs) at 12.5k context while preserving single-read 8:1 GQA bandwidth.
+  - **Round 2 — Dedicated 0-Byte-SRAM `moe8_down_matmul_ks` (`kernels.metal`, `metal_gpu.rs`):** Eliminated the static `1 KB` `s0/s1` threadgroup SRAM allocation and `proj_kind`/`ksplit==1` branches from Wave 6 MoE `down_proj` (`40 × 6 = 240` expert matmuls/tok).
+  - **Round 3 — Dedicated 0-Byte-SRAM `stq_spec1_matmul_ks` (`kernels.metal`, `metal_gpu.rs`):** Split `ksplit > 1` trunk projections (`q_proj`, `o_proj`, `out_proj`, `sh_down` — `90×/tok`) into a pure 0-byte-SRAM kernel for maximum GPU occupancy.
+  - **Round 4 — 256-Column/TG `stq_spec1_lmhead_m1` (`kernels.metal`, `metal_gpu.rs`):** Dedicated M=1 `lm_head` kernel (`970` TGs vs `1,940` TGs) sharing each `sc` `float2` load across 16 tiles (`256` output columns), cutting `lm_head` `sc` L2 traffic in half (`-7.75 MB/tok`).
+  - **Round 5 — Tile-Pointer Strength Reduction & `#pragma unroll(2)` in MoE STQ Matmuls (`kernels.metal`):** Replaced per-`tk` index multiplies with incremental `tile_ptr += tile_stride` and `#pragma unroll(2)` in `moe8_down_matmul_ks` and `moe8_gate_up_matmul`.
+  - **Round 6 — Tile-Pointer Strength Reduction Across Trunk & `lm_head` STQ Kernels (`kernels.metal`):** Applied `tile_ptr += tile_stride` and `#pragma unroll(2)` to `stq_spec1_matmul_ks`, `stq_spec1_matmul_dual`, and `stq_spec1_lmhead_m1`.
+  - **Round 7 — 256-Thread 8-Simdgroup `hc_group_norm_f32` (`kernels.metal`, `metal_gpu.rs`):** Doubled threads/TG (`128 -> 256`) across the `81×/tok` Hyper-Connection group norm, halving register usage (`vals[4] -> vals[2]`) and doubling active simdgroups.
+  - **Round 8 — Pipelined Scale/Bias Prefetch & `#pragma unroll(2)` in `hc_down_and_inj_m1` (`kernels.metal`):** Prefetched all 8 BF16 scales/biases alongside the 4 `uint4` weight quads and unrolled the `q` loop by 2 across the `80×/tok` (`170 MB/tok`) HC down projection.
+  - **Round 9 — Zero-Extra-Barrier SRAM Metadata Caching in `moe8_finish_down_accum_hc_write` (`kernels.metal`):** Cached `down_svh_off[ak]`, `top_weights[ak]`, and `sigmoid(sh_gate_1)` once per TG in SRAM before the first Hadamard barrier, eliminating 128× redundant global metadata loads per expert slot.
+  - **Round 10 — 2-Barrier `hadamard128_reg` in MoE Prefill Epilogues (`kernels.metal`):** Upgraded `stq_up_post_swiglu_down_prerot`, `moe_batch_prerot`, and `moe_batch_up_post_swiglu_down_prerot` from 5-barrier `hadamard128_tg` to 2-barrier `hadamard128_reg` (`-60%` barriers).
+- **Verification:**
+  - `diag_qwen4_batched_prefill_parity`: exact top-1 match (`" Paris"`), **`max_diff = 0.00044`**.
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **32 tests passed**, 0 warnings; `cargo build --release -p openphoton-cli` succeeded.
+  - Relaunched OpenPhoton server on `127.0.0.1:8090` and verified live in `prime-agent`.
+
 ### [2026-12-06] Task 56: 5th 10-Round Decode & Memory-Bandwidth Loop (2× GDN Occupancy `8 KB` SRAM, `-80` STQ Dispatches/Tok, `exp2` Pipelined FlashDecoding, All-Time Best `max_diff = 0.00026`)
 - **Summary (10 rounds of independent analysis, planning, implementation & verification):**
   - **Round 1 — Hybrid Register + `8 KB` SRAM GDN State Cache (`kernels.metal`):** Split `gdn_recurrence_step_fast` `state_s` caching into `float4 s_lo[16]` (registers) + `threadgroup float S_hi[64][32]` (`8 KB` SRAM vs `16 KB`), doubling max resident TGs/core (`2 -> 4`) across the `30×/tok` (`120 MB/tok` DRAM) GDN recurrence.

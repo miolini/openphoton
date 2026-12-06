@@ -223,6 +223,8 @@ pub struct MetalGpuContext {
     pub pipe_prerot_dual: ComputePipeline,
     pub pipe_prerot_triple: ComputePipeline,
     pub pipe_stq_spec1: ComputePipeline,
+    pub pipe_stq_spec1_ks: ComputePipeline,
+    pub pipe_stq_spec1_lmhead: ComputePipeline,
     pub pipe_stq_spec1_dual: ComputePipeline,
     pub pipe_stq_pair1: ComputePipeline,
     pub pipe_stq_finish: ComputePipeline,
@@ -250,6 +252,7 @@ pub struct MetalGpuContext {
     pub pipe_router_topk8: ComputePipeline,
     pub pipe_moe8_prerot: ComputePipeline,
     pub pipe_moe8_matmul: ComputePipeline,
+    pub pipe_moe8_down_ks: ComputePipeline,
     pub pipe_moe8_finish: ComputePipeline,
     pub pipe_moe8_finish_up_swiglu_prerot: ComputePipeline,
     pub pipe_moe8_gu_prerot: ComputePipeline,
@@ -317,6 +320,8 @@ impl MetalGpuContext {
             pipe_prerot_dual: load_pipe("hadamard128_scale_in_dual")?,
             pipe_prerot_triple: load_pipe("hadamard128_scale_in_triple")?,
             pipe_stq_spec1: load_pipe("stq_spec1_matmul")?,
+            pipe_stq_spec1_ks: load_pipe("stq_spec1_matmul_ks")?,
+            pipe_stq_spec1_lmhead: load_pipe("stq_spec1_lmhead_m1")?,
             pipe_stq_spec1_dual: load_pipe("stq_spec1_matmul_dual")?,
             pipe_stq_pair1: load_pipe("stq_pair1_matmul")?,
             pipe_stq_finish: load_pipe("stq_finish_ksplit")?,
@@ -344,6 +349,7 @@ impl MetalGpuContext {
             pipe_router_topk8: load_pipe("router_topk8_softmax")?,
             pipe_moe8_prerot: load_pipe("moe8_prerot")?,
             pipe_moe8_matmul: load_pipe("moe8_pair1_matmul")?,
+            pipe_moe8_down_ks: load_pipe("moe8_down_matmul_ks")?,
             pipe_moe8_finish: load_pipe("moe8_finish_ksplit")?,
             pipe_moe8_finish_up_swiglu_prerot: load_pipe("moe8_finish_up_swiglu_prerot")?,
             pipe_moe8_gu_prerot: load_pipe("moe8_gate_up_prerot")?,
@@ -891,17 +897,42 @@ impl MetalGpuContext {
             mask,
             ksplit: ksplit as u32,
         };
-        enc.set_compute_pipeline_state(&self.pipe_stq_spec1);
-        enc.set_input_buffer(0, Some(sc_buf), 0);
-        enc.set_input_buffer(1, Some(trellis_buf), trellis_off);
-        enc.set_input_buffer(2, Some(svh_buf), svh_off);
-        if ksplit == 1 {
+        if ksplit == 1 && m == 1 && out_dim >= 16384 && out_dim.is_multiple_of(256) {
+            enc.set_compute_pipeline_state(&self.pipe_stq_spec1_lmhead);
+            enc.set_input_buffer(0, Some(sc_buf), 0);
+            enc.set_input_buffer(1, Some(trellis_buf), trellis_off);
+            enc.set_input_buffer(2, Some(svh_buf), svh_off);
             enc.set_output_buffer(3, Some(y_buf), y_off);
+            enc.set_bytes(4, &sp);
+            enc.dispatch_thread_groups(
+                MTLSize {
+                    width: out_dim / 256,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 128,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            return 1;
+        }
+        if ksplit == 1 {
+            enc.set_compute_pipeline_state(&self.pipe_stq_spec1);
+            enc.set_input_buffer(0, Some(sc_buf), 0);
+            enc.set_input_buffer(1, Some(trellis_buf), trellis_off);
+            enc.set_input_buffer(2, Some(svh_buf), svh_off);
+            enc.set_output_buffer(3, Some(y_buf), y_off);
+            enc.set_bytes(4, &sp);
         } else {
             let (pbuf, poff) = partials_buf.unwrap();
-            enc.set_output_buffer(3, Some(pbuf), poff);
+            enc.set_compute_pipeline_state(&self.pipe_stq_spec1_ks);
+            enc.set_input_buffer(0, Some(sc_buf), 0);
+            enc.set_input_buffer(1, Some(trellis_buf), trellis_off);
+            enc.set_output_buffer(2, Some(pbuf), poff);
+            enc.set_bytes(3, &sp);
         }
-        enc.set_bytes(4, &sp);
         enc.dispatch_thread_groups(
             MTLSize {
                 width: out_dim / 128,
@@ -1119,17 +1150,42 @@ impl MetalGpuContext {
             mask,
             ksplit: ksplit as u32,
         };
-        enc.set_compute_pipeline_state(&self.pipe_stq_spec1);
-        enc.set_input_buffer(0, Some(sc_buf), 0);
-        enc.set_input_buffer(1, Some(trellis_buf), trellis_off);
-        enc.set_input_buffer(2, Some(svh_buf), svh_off);
-        if ksplit == 1 {
+        if ksplit == 1 && m == 1 && out_dim >= 16384 && out_dim.is_multiple_of(256) {
+            enc.set_compute_pipeline_state(&self.pipe_stq_spec1_lmhead);
+            enc.set_input_buffer(0, Some(sc_buf), 0);
+            enc.set_input_buffer(1, Some(trellis_buf), trellis_off);
+            enc.set_input_buffer(2, Some(svh_buf), svh_off);
             enc.set_output_buffer(3, Some(y_buf), y_off);
+            enc.set_bytes(4, &sp);
+            enc.dispatch_thread_groups(
+                MTLSize {
+                    width: out_dim / 256,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 128,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            return;
+        }
+        if ksplit == 1 {
+            enc.set_compute_pipeline_state(&self.pipe_stq_spec1);
+            enc.set_input_buffer(0, Some(sc_buf), 0);
+            enc.set_input_buffer(1, Some(trellis_buf), trellis_off);
+            enc.set_input_buffer(2, Some(svh_buf), svh_off);
+            enc.set_output_buffer(3, Some(y_buf), y_off);
+            enc.set_bytes(4, &sp);
         } else {
             let (pbuf, poff) = partials_buf.unwrap();
-            enc.set_output_buffer(3, Some(pbuf), poff);
+            enc.set_compute_pipeline_state(&self.pipe_stq_spec1_ks);
+            enc.set_input_buffer(0, Some(sc_buf), 0);
+            enc.set_input_buffer(1, Some(trellis_buf), trellis_off);
+            enc.set_output_buffer(2, Some(pbuf), poff);
+            enc.set_bytes(3, &sp);
         }
-        enc.set_bytes(4, &sp);
         enc.dispatch_thread_groups(
             MTLSize {
                 width: out_dim / 128,
@@ -1774,7 +1830,7 @@ impl MetalGpuContext {
                 depth: 1,
             },
             MTLSize {
-                width: 128,
+                width: 256,
                 height: 1,
                 depth: 1,
             },
@@ -2147,8 +2203,8 @@ impl MetalGpuContext {
             },
         );
 
-        // Wave 6: moe8_down_matmul -> exp_partials_buf (finished directly by fused moe8_finish_down_accum_hc_write!)
-        enc.set_compute_pipeline_state(&self.pipe_moe8_matmul);
+        // Wave 6: 0-byte-SRAM moe8_down_matmul_ks -> exp_partials_buf (finished directly by fused Wave 7!)
+        enc.set_compute_pipeline_state(&self.pipe_moe8_down_ks);
         enc.set_input_buffer(0, Some(exp_sc_buf), 0);
         enc.set_input_buffer(1, Some(exp_raw_buf), 0);
         enc.set_input_buffer(2, Some(table_buf), 0);
@@ -3461,7 +3517,9 @@ impl MetalGpuContext {
         kv_len: usize,
         scale: f32,
     ) {
-        let num_splits: usize = if kv_len >= 512 {
+        let num_splits: usize = if kv_len >= 1024 {
+            32
+        } else if kv_len >= 256 {
             16
         } else if kv_len >= 64 {
             8
@@ -3533,7 +3591,9 @@ impl MetalGpuContext {
         kv_len: usize,
         scale: f32,
     ) {
-        let num_splits: usize = if kv_len >= 512 {
+        let num_splits: usize = if kv_len >= 1024 {
+            32
+        } else if kv_len >= 256 {
             16
         } else if kv_len >= 64 {
             8
