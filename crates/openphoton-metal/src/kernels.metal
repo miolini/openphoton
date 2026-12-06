@@ -385,22 +385,21 @@ kernel void stq_spec1_matmul_ks(
     #define SIMD_RED8(A) \
         A += simd_shuffle_xor(A, 1u); \
         A += simd_shuffle_xor(A, 4u); \
-        A += simd_shuffle_xor(A, 8u); \
-        A *= 4096.0f;
+        A += simd_shuffle_xor(A, 8u);
     SIMD_RED8(acc0) SIMD_RED8(acc1) SIMD_RED8(acc2) SIMD_RED8(acc3)
     SIMD_RED8(acc4) SIMD_RED8(acc5) SIMD_RED8(acc6) SIMD_RED8(acc7)
     #undef SIMD_RED8
 
     if ((tid & 13u) == 0u) {
         uint out_base = (m * p.ksplit + ks) * p.out_dim + ob * 128u + c;
-        out_buf[out_base + 0u * 16u] = acc0;
-        out_buf[out_base + 1u * 16u] = acc1;
-        out_buf[out_base + 2u * 16u] = acc2;
-        out_buf[out_base + 3u * 16u] = acc3;
-        out_buf[out_base + 4u * 16u] = acc4;
-        out_buf[out_base + 5u * 16u] = acc5;
-        out_buf[out_base + 6u * 16u] = acc6;
-        out_buf[out_base + 7u * 16u] = acc7;
+        out_buf[out_base + 0u * 16u] = acc0 * 4096.0f;
+        out_buf[out_base + 1u * 16u] = acc1 * 4096.0f;
+        out_buf[out_base + 2u * 16u] = acc2 * 4096.0f;
+        out_buf[out_base + 3u * 16u] = acc3 * 4096.0f;
+        out_buf[out_base + 4u * 16u] = acc4 * 4096.0f;
+        out_buf[out_base + 5u * 16u] = acc5 * 4096.0f;
+        out_buf[out_base + 6u * 16u] = acc6 * 4096.0f;
+        out_buf[out_base + 7u * 16u] = acc7 * 4096.0f;
     }
 }
 
@@ -574,22 +573,21 @@ kernel void stq_spec1_matmul_dual(
     #define SIMD_RED8(A) \
         A += simd_shuffle_xor(A, 1u); \
         A += simd_shuffle_xor(A, 4u); \
-        A += simd_shuffle_xor(A, 8u); \
-        A *= 4096.0f;
+        A += simd_shuffle_xor(A, 8u);
     SIMD_RED8(acc0) SIMD_RED8(acc1) SIMD_RED8(acc2) SIMD_RED8(acc3)
     SIMD_RED8(acc4) SIMD_RED8(acc5) SIMD_RED8(acc6) SIMD_RED8(acc7)
     #undef SIMD_RED8
 
     if ((tid & 13u) == 0u) {
         uint out_base = ks * out_dim + ob * 128u + c;
-        out_buf[out_base + 0u * 16u] = acc0;
-        out_buf[out_base + 1u * 16u] = acc1;
-        out_buf[out_base + 2u * 16u] = acc2;
-        out_buf[out_base + 3u * 16u] = acc3;
-        out_buf[out_base + 4u * 16u] = acc4;
-        out_buf[out_base + 5u * 16u] = acc5;
-        out_buf[out_base + 6u * 16u] = acc6;
-        out_buf[out_base + 7u * 16u] = acc7;
+        out_buf[out_base + 0u * 16u] = acc0 * 4096.0f;
+        out_buf[out_base + 1u * 16u] = acc1 * 4096.0f;
+        out_buf[out_base + 2u * 16u] = acc2 * 4096.0f;
+        out_buf[out_base + 3u * 16u] = acc3 * 4096.0f;
+        out_buf[out_base + 4u * 16u] = acc4 * 4096.0f;
+        out_buf[out_base + 5u * 16u] = acc5 * 4096.0f;
+        out_buf[out_base + 6u * 16u] = acc6 * 4096.0f;
+        out_buf[out_base + 7u * 16u] = acc7 * 4096.0f;
     }
 }
 
@@ -691,22 +689,21 @@ kernel void stq_spec1_matmul_triple(
     #define SIMD_RED8(A) \
         A += simd_shuffle_xor(A, 1u); \
         A += simd_shuffle_xor(A, 4u); \
-        A += simd_shuffle_xor(A, 8u); \
-        A *= 4096.0f;
+        A += simd_shuffle_xor(A, 8u);
     SIMD_RED8(acc0) SIMD_RED8(acc1) SIMD_RED8(acc2) SIMD_RED8(acc3)
     SIMD_RED8(acc4) SIMD_RED8(acc5) SIMD_RED8(acc6) SIMD_RED8(acc7)
     #undef SIMD_RED8
 
     if ((tid & 13u) == 0u) {
         uint out_base = ks * out_dim + ob * 128u + c;
-        out_buf[out_base + 0u * 16u] = acc0;
-        out_buf[out_base + 1u * 16u] = acc1;
-        out_buf[out_base + 2u * 16u] = acc2;
-        out_buf[out_base + 3u * 16u] = acc3;
-        out_buf[out_base + 4u * 16u] = acc4;
-        out_buf[out_base + 5u * 16u] = acc5;
-        out_buf[out_base + 6u * 16u] = acc6;
-        out_buf[out_base + 7u * 16u] = acc7;
+        out_buf[out_base + 0u * 16u] = acc0 * 4096.0f;
+        out_buf[out_base + 1u * 16u] = acc1 * 4096.0f;
+        out_buf[out_base + 2u * 16u] = acc2 * 4096.0f;
+        out_buf[out_base + 3u * 16u] = acc3 * 4096.0f;
+        out_buf[out_base + 4u * 16u] = acc4 * 4096.0f;
+        out_buf[out_base + 5u * 16u] = acc5 * 4096.0f;
+        out_buf[out_base + 6u * 16u] = acc6 * 4096.0f;
+        out_buf[out_base + 7u * 16u] = acc7 * 4096.0f;
     }
 }
 
@@ -981,10 +978,14 @@ kernel void stq_finish_hc_write(
     threadgroup float s0[128];
     threadgroup float s1[128];
     float v = hadamard128_reg(sum, tid, s0, s1) * sv;
-    stream4[0u * 2048u + col] = fma(v, iv.x, stream4[0u * 2048u + col]);
-    stream4[1u * 2048u + col] = fma(v, iv.y, stream4[1u * 2048u + col]);
-    stream4[2u * 2048u + col] = fma(v, iv.z, stream4[2u * 2048u + col]);
-    stream4[3u * 2048u + col] = fma(v, iv.w, stream4[3u * 2048u + col]);
+    float s4_0 = stream4[0u * 2048u + col];
+    float s4_1 = stream4[1u * 2048u + col];
+    float s4_2 = stream4[2u * 2048u + col];
+    float s4_3 = stream4[3u * 2048u + col];
+    stream4[0u * 2048u + col] = fma(v, iv.x, s4_0);
+    stream4[1u * 2048u + col] = fma(v, iv.y, s4_1);
+    stream4[2u * 2048u + col] = fma(v, iv.z, s4_2);
+    stream4[3u * 2048u + col] = fma(v, iv.w, s4_3);
 }
 
 // Fused shared-expert gate_finish + up_finish + SwiGLU + down_prerot in ONE kernel!
@@ -1030,7 +1031,7 @@ kernel void stq_sh_gu_finish_swiglu_prerot(
     threadgroup float s1[128];
     float g_val = hadamard128_reg(g_sum, tid, s0, s1) * g_sv;
     float u_val = hadamard128_reg(u_sum, tid, s0, s1) * u_sv;
-    float mid = (g_val / (1.0f + exp(-g_val))) * u_val;
+    float mid = (g_val / (1.0f + exp2(g_val * (-1.4426950408889634f)))) * u_val;
     down_sc[col] = hadamard128_reg(mid * d_su, tid, s0, s1);
 }
 
@@ -1558,6 +1559,7 @@ kernel void bf16_router_and_shgate_m1(
     if (tgid.x == 64u) {
         device const packed_ushort4* w4 = (device const packed_ushort4*)sh_gate_w;
         float4 acc = float4(0.0f);
+        #pragma unroll(2)
         for (uint k = lane; k < n4; k += 32u) {
             float4 xv = x4[k];
             ushort4 w = ushort4(w4[k]);
@@ -1573,6 +1575,7 @@ kernel void bf16_router_and_shgate_m1(
     device const packed_ushort4* w4_2 = (device const packed_ushort4*)(router_w + (r0 + 2u) * in_dim);
     device const packed_ushort4* w4_3 = (device const packed_ushort4*)(router_w + (r0 + 3u) * in_dim);
     float4 a0 = float4(0.0f), a1 = float4(0.0f), a2 = float4(0.0f), a3 = float4(0.0f);
+    #pragma unroll(2)
     for (uint k = lane; k < n4; k += 32u) {
         float4 xv = x4[k];
         ushort4 w0 = ushort4(w4_0[k]);
@@ -2093,7 +2096,7 @@ kernel void router_topk8_softmax(
     float max_v = max(max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3])),
                       max(max(sg_max[4], sg_max[5]), max(sg_max[6], sg_max[7])));
 
-    float ev = exp(v - max_v);
+    float ev = exp2((v - max_v) * 1.4426950408889634f);
     float ssum = simd_sum(ev);
     if (lane == 0u) sg_sum[sg] = ssum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2624,7 +2627,7 @@ kernel void moe8_finish_gate_up_swiglu_prerot(
     threadgroup float s1[128];
     float g = hadamard128_reg(g_sum, tid, s0, s1) * g_sv;
     float u = hadamard128_reg(u_sum, tid, s0, s1) * u_sv;
-    float mid = (g / (1.0f + exp(-g))) * u;
+    float mid = (g / (1.0f + exp2(g * (-1.4426950408889634f)))) * u;
     down_sc[slot * p.out_dim + col] = hadamard128_reg(mid * d_su, tid, s0, s1);
 }
 
@@ -2658,7 +2661,7 @@ kernel void moe8_finish_up_swiglu_prerot(
     hadamard128_tg(blk, tid);
     float u = blk[tid] * float(up_svh[col]);
     float g = exp_gate[slot * p.out_dim + col];
-    float mid = (g / (1.0f + exp(-g))) * u;
+    float mid = (g / (1.0f + exp2(g * (-1.4426950408889634f)))) * u;
     blk[tid] = mid * float(down_suh[col]);
     hadamard128_tg(blk, tid);
     down_sc[slot * p.out_dim + col] = blk[tid];
@@ -2722,7 +2725,7 @@ kernel void moe8_finish_down_accum_hc_write(
         tg_w[tid] = top_weights[tid];
     }
     if (tid == 0u) {
-        tg_sg = 1.0f / (1.0f + exp(-sh_gate_1[0]));
+        tg_sg = 1.0f / (1.0f + exp2(sh_gate_1[0] * (-1.4426950408889634f)));
     }
 
     float sh_sv = float(sh_svh[col]);
@@ -2761,10 +2764,14 @@ kernel void moe8_finish_down_accum_hc_write(
         acc = fma(tg_w[slot], hadamard128_reg(sum, tid, s0, s1) * exp_sv, acc);
     }
 
-    stream4[0u * 2048u + col] = fma(acc, iv.x, stream4[0u * 2048u + col]);
-    stream4[1u * 2048u + col] = fma(acc, iv.y, stream4[1u * 2048u + col]);
-    stream4[2u * 2048u + col] = fma(acc, iv.z, stream4[2u * 2048u + col]);
-    stream4[3u * 2048u + col] = fma(acc, iv.w, stream4[3u * 2048u + col]);
+    float s4_0 = stream4[0u * 2048u + col];
+    float s4_1 = stream4[1u * 2048u + col];
+    float s4_2 = stream4[2u * 2048u + col];
+    float s4_3 = stream4[3u * 2048u + col];
+    stream4[0u * 2048u + col] = fma(acc, iv.x, s4_0);
+    stream4[1u * 2048u + col] = fma(acc, iv.y, s4_1);
+    stream4[2u * 2048u + col] = fma(acc, iv.z, s4_2);
+    stream4[3u * 2048u + col] = fma(acc, iv.w, s4_3);
 }
 
 // ============================================================================

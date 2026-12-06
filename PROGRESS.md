@@ -6,6 +6,14 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-06] Task 60 (100-Round Campaign — Phase 3, Rounds 21–30): `-17.92 MB/tok` MoE Partials, Router/SwiGLU `exp2` & MLP `stream4` RMW (`max_diff = 0.00038`)
+- **Summary (Rounds 21–30 of 100):**
+  - **R21–R22:** `#pragma unroll(2)` in `bf16_router_and_shgate_m1` and single-SFU `exp2` softmax in `router_topk8_softmax`.
+  - **R23–R24:** Reduced `moe8` `ksplit_gu` (`16 -> 8`, `-15.36 MB/tok` partials while Wave 4 stays saturated at `448` TGs) and `sh_gate+sh_up` (`16 -> 8`, `-2.56 MB/tok` partials).
+  - **R25–R28:** Hardware `exp2` SwiGLU/sigmoid across MoE epilogues + memory-level-parallelized 4-stream `stream4` RMW loads in `stq_finish_hc_write` and `moe8_finish_down_accum_hc_write`.
+  - **R29–R30:** Moved `* 4096.0f` inside `(tid & 13u) == 0u` across `stq_spec1_matmul_ks/dual/triple` (`-896` wasted FP32 muls/TG).
+- **Verification:** `fmt`, `clippy`, 32/32 workspace tests PASS; 72L parity `max_diff = 0.00038` (`" Paris"`).
+
 ### [2026-12-06] Task 59 (100-Round Campaign — Phase 2, Rounds 11–20): GDN & Full-Attn Deep Micro-Architecture (`max_diff = 0.00035`)
 - **Summary (Rounds 11–20 of 100):**
   - **R11–R13:** `simd_broadcast_first` for uniform GDN `decay`/`beta` (`32×` fewer SFU calls), incremental `s_ptr += 512` `state_s` pointer induction, and `#pragma unroll(2)` on `cg = 16..31` in `gdn_recurrence_step_fast`.

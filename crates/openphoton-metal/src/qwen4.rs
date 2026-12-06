@@ -2493,7 +2493,7 @@ impl Qwen4PhotonEngine {
             EXPERT_INTER,
             layer.sh_up.n,
             HIDDEN,
-            None,
+            Some(8),
         );
         let (ks_shg, ks_shu) = (ks_shgu, ks_shgu);
 
@@ -2525,7 +2525,7 @@ impl Qwen4PhotonEngine {
             &scratch.exp_out,
             HIDDEN,
             EXPERT_INTER,
-            16,
+            8,
             8,
             ak,
         );
