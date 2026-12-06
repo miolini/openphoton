@@ -25,6 +25,25 @@ struct PreRotParams {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct StqSpec1TripleParams {
+    in_dim: u32,
+    out0: u32,
+    out1: u32,
+    out2: u32,
+    n0: u32,
+    n1: u32,
+    n2: u32,
+    mult0: u32,
+    mask0: u32,
+    mult1: u32,
+    mask1: u32,
+    mult2: u32,
+    mask2: u32,
+    ksplit: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct StqSpec1DualParams {
     in_dim: u32,
     out0: u32,
@@ -226,6 +245,7 @@ pub struct MetalGpuContext {
     pub pipe_stq_spec1_ks: ComputePipeline,
     pub pipe_stq_spec1_lmhead: ComputePipeline,
     pub pipe_stq_spec1_dual: ComputePipeline,
+    pub pipe_stq_spec1_triple: ComputePipeline,
     pub pipe_stq_pair1: ComputePipeline,
     pub pipe_stq_finish: ComputePipeline,
     pub pipe_stq_finish_dual: ComputePipeline,
@@ -323,6 +343,7 @@ impl MetalGpuContext {
             pipe_stq_spec1_ks: load_pipe("stq_spec1_matmul_ks")?,
             pipe_stq_spec1_lmhead: load_pipe("stq_spec1_lmhead_m1")?,
             pipe_stq_spec1_dual: load_pipe("stq_spec1_matmul_dual")?,
+            pipe_stq_spec1_triple: load_pipe("stq_spec1_matmul_triple")?,
             pipe_stq_pair1: load_pipe("stq_pair1_matmul")?,
             pipe_stq_finish: load_pipe("stq_finish_ksplit")?,
             pipe_stq_finish_dual: load_pipe("stq_finish_ksplit_dual")?,
@@ -701,7 +722,9 @@ impl MetalGpuContext {
         let want = if out_dim <= 2048 {
             16
         } else if out_dim <= 8192 {
-            8
+            // out_dim=4096/8192 already has 32/64 output blocks (128/256 TGs at ksplit=4 -> 384 TGs in dual qkv+z!):
+            // cuts qkv/z/q partial-sum DRAM traffic in HALF (-15.4 MB/tok) while keeping M2 Pro 100% saturated!
+            4
         } else {
             1
         };
@@ -815,6 +838,74 @@ impl MetalGpuContext {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn encode_stq_spec1_matmul_triple(
+        &self,
+        enc: &ComputeCommandEncoder,
+        sc0_buf: &Buffer,
+        trellis_buf: &Buffer,
+        tr0_off: usize,
+        p0_buf: &Buffer,
+        out0: usize,
+        n0: usize,
+        sc1_buf: &Buffer,
+        tr1_off: usize,
+        p1_buf: &Buffer,
+        out1: usize,
+        n1: usize,
+        sc2_buf: &Buffer,
+        tr2_off: usize,
+        p2_buf: &Buffer,
+        out2: usize,
+        n2: usize,
+        in_dim: usize,
+    ) -> usize {
+        let (mult0, mask0) = spec1_w15_params(n0);
+        let (mult1, mask1) = spec1_w15_params(n1);
+        let (mult2, mask2) = spec1_w15_params(n2);
+        let ksplit = Self::choose_ksplit(in_dim, out0.max(out1).max(out2), 1, true).max(2);
+        let tp = StqSpec1TripleParams {
+            in_dim: in_dim as u32,
+            out0: out0 as u32,
+            out1: out1 as u32,
+            out2: out2 as u32,
+            n0: n0 as u32,
+            n1: n1 as u32,
+            n2: n2 as u32,
+            mult0,
+            mask0,
+            mult1,
+            mask1,
+            mult2,
+            mask2,
+            ksplit: ksplit as u32,
+        };
+        enc.set_compute_pipeline_state(&self.pipe_stq_spec1_triple);
+        enc.set_input_buffer(0, Some(sc0_buf), 0);
+        enc.set_input_buffer(1, Some(trellis_buf), tr0_off);
+        enc.set_output_buffer(2, Some(p0_buf), 0);
+        enc.set_input_buffer(3, Some(sc1_buf), 0);
+        enc.set_input_buffer(4, Some(trellis_buf), tr1_off);
+        enc.set_output_buffer(5, Some(p1_buf), 0);
+        enc.set_input_buffer(6, Some(sc2_buf), 0);
+        enc.set_input_buffer(7, Some(trellis_buf), tr2_off);
+        enc.set_output_buffer(8, Some(p2_buf), 0);
+        enc.set_bytes(9, &tp);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: (out0 + out1 + out2) / 128,
+                height: ksplit,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+        ksplit
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn encode_stq_spec1_matmul_dual(
         &self,
         enc: &ComputeCommandEncoder,
@@ -830,10 +921,13 @@ impl MetalGpuContext {
         out1: usize,
         n1: usize,
         in_dim: usize,
+        ksplit_override: Option<usize>,
     ) -> usize {
         let (mult0, mask0) = spec1_w15_params(n0);
         let (mult1, mask1) = spec1_w15_params(n1);
-        let ksplit = Self::choose_ksplit(in_dim, out0.max(out1), 1, true).max(2);
+        let ksplit = ksplit_override
+            .unwrap_or_else(|| Self::choose_ksplit(in_dim, out0.max(out1), 1, true))
+            .max(2);
         let dp = StqSpec1DualParams {
             in_dim: in_dim as u32,
             out0: out0 as u32,
@@ -2100,7 +2194,14 @@ impl MetalGpuContext {
         };
 
         // Wave 3: FUSED sh_gate_finish + sh_up_finish + SwiGLU + sh_down_prerot || moe8_gu_prerot!
-        let _ = (sh_gate_buf, sh_up_buf, sh_mid_buf, exp_out_buf, ks_shu);
+        let _ = (
+            sh_gate_buf,
+            sh_up_buf,
+            sh_mid_buf,
+            sh_out_buf,
+            exp_out_buf,
+            ks_shu,
+        );
         let fp_sh = KSplitFinishParams {
             out_dim: inter as u32,
             ksplit: ks_shg as u32,
@@ -2146,21 +2247,35 @@ impl MetalGpuContext {
             },
         );
 
-        // Wave 4: sh_down_matmul (writes partials_buf) || moe8_gu_matmul (writes exp_partials_buf)!
-        let ks_shd = self.encode_stq_spec1_matmul_only(
-            enc,
-            sc_buf,
-            trunk_stq_buf,
-            sh_down_trellis,
-            trunk_stq_buf,
-            sh_down_svh,
-            sh_out_buf,
-            0,
-            Some((partials_buf, 0)),
-            inter,
-            hidden,
-            sh_down_n,
-            1,
+        // Wave 4: sh_down_matmul (ks=4, -7.7 MB/tok partials while moe8_gu's 768 TGs saturate GPU!) || moe8_gu_matmul!
+        let _ = sh_down_svh;
+        let ks_shd: usize = 4;
+        let (mult_shd, mask_shd) = spec1_w15_params(sh_down_n);
+        let sp_shd = StqSpec1Params {
+            in_dim: inter as u32,
+            out_dim: hidden as u32,
+            n: sh_down_n as u32,
+            m: 1,
+            mult: mult_shd,
+            mask: mask_shd,
+            ksplit: ks_shd as u32,
+        };
+        enc.set_compute_pipeline_state(&self.pipe_stq_spec1_ks);
+        enc.set_input_buffer(0, Some(sc_buf), 0);
+        enc.set_input_buffer(1, Some(trunk_stq_buf), sh_down_trellis);
+        enc.set_output_buffer(2, Some(partials_buf), 0);
+        enc.set_bytes(3, &sp_shd);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: hidden / 128,
+                height: ks_shd,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
         );
         enc.set_compute_pipeline_state(&self.pipe_moe8_gu_matmul);
         enc.set_input_buffer(0, Some(exp_sc_buf), 0);

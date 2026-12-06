@@ -1958,26 +1958,16 @@ impl Qwen4PhotonEngine {
                                 &scratch.sc3,
                                 HIDDEN,
                             );
-                            // Concurrent Wave 2: q_matmul + k_matmul + v_matmul in parallel!
-                            let ks_q = self.gpu.encode_stq_spec1_matmul_only(
+                            // Concurrent Wave 2: fused triple q+k+v matmul in 1 GPU wave (-10 dispatches/tok)!
+                            let ks_qkv = self.gpu.encode_stq_spec1_matmul_triple(
                                 enc,
                                 &scratch.sc,
                                 &self.trunk_stq.buf,
                                 q_proj.trellis,
-                                &self.trunk_stq.buf,
-                                q_proj.svh,
-                                &scratch.qkv,
-                                0,
-                                Some((&scratch.partials, 0)),
-                                HIDDEN,
+                                &scratch.partials,
                                 8192,
                                 q_proj.n,
-                                1,
-                            );
-                            let ks_kv = self.gpu.encode_stq_spec1_matmul_dual(
-                                enc,
                                 &scratch.sc2,
-                                &self.trunk_stq.buf,
                                 k_proj.trellis,
                                 &scratch.partials2,
                                 512,
@@ -1989,7 +1979,7 @@ impl Qwen4PhotonEngine {
                                 v_proj.n,
                                 HIDDEN,
                             );
-                            let (ks_k, ks_v) = (ks_kv, ks_kv);
+                            let (ks_q, ks_k, ks_v) = (ks_qkv, ks_qkv, ks_qkv);
                             // Concurrent Wave 3: fused triple q+k+v finish in 1 dispatch (-20 dispatches/tok)!
                             self.gpu.encode_stq_spec1_finish_triple(
                                 enc,
@@ -2335,6 +2325,7 @@ impl Qwen4PhotonEngine {
             4096,
             z.n,
             HIDDEN,
+            None,
         );
         let (ks_qkv, ks_z) = (ks_qkvz, ks_qkvz);
         // Concurrent Wave 3: fused dual qkv+z finish in 1 dispatch (-30 dispatches/tok)!
@@ -2502,6 +2493,7 @@ impl Qwen4PhotonEngine {
             EXPERT_INTER,
             layer.sh_up.n,
             HIDDEN,
+            None,
         );
         let (ks_shg, ks_shu) = (ks_shgu, ks_shgu);
 

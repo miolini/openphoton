@@ -6,6 +6,15 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-06] Task 58 (100-Round Campaign — Phase 1, Rounds 1–10): `-24.1 MB/tok` Partial-Sum Bandwidth, Triple Full-Attn STQ Wave & Barrier-Hidden Epilogue Preloads (`max_diff = 0.00035`)
+- **Summary (Rounds 1–10 of 100):**
+  - **R1:** `ksplit = 4` for `out_dim >= 4096` (`qkv`, `z`, `q` -> `-15.4 MB/tok` partials while keeping `384` TGs saturated).
+  - **R2:** `ksplit = 4` for `sh_down` in Wave 4 (`-7.7 MB/tok` partials while `moe8_gu`'s 768 TGs saturate GPU).
+  - **R3:** Uniform `ksplit = 4` for Full-Attn `k+v` (`-1.0 MB/tok` partials, zero divergent finish loops).
+  - **R4:** Fused triple `stq_spec1_matmul_triple` for Full-Attn `q+k+v` in 1 GPU wave (`-10` dispatches/tok).
+  - **R5–R10:** Preloaded `svh`/`suh`/`norm_w`/`inj`/`gate`/`z` global loads BEFORE Hadamard & RMSNorm barriers across `stq_finish_ksplit_dual/triple`, `stq_finish_hc_write`, `stq_sh_gu_finish_swiglu_prerot`, `moe8_finish_gate_up_swiglu_prerot`, `stq_spec1_lmhead_m1`, `hadamard128_scale_in_dual/triple`, `moe8_gate_up_prerot`, `gdn_post_norm_gate_prerot`, `full_attn_decode_gqa_reduce_prerot`, `hc_group_norm_f32`, `full_attn_qkv_rope_append`, and `moe8_finish_down_accum_hc_write`.
+- **Verification:** `fmt`, `clippy`, 32/32 workspace tests PASS; 72L parity `max_diff = 0.00035` (`" Paris"`).
+
 ### [2026-12-06] Task 57: 6th 10-Round Decode & Memory-Bandwidth Loop (32-Split FlashDecoding, 0-Byte-SRAM `moe8_down_ks`/`stq_spec1_ks`, 256-Col/TG `lm_head`, `max_diff = 0.00044`)
 - **Summary (10 rounds of independent analysis, planning, implementation & verification):**
   - **Round 1 — 32-Split 8:1 GQA FlashDecoding (`kernels.metal`, `metal_gpu.rs`, `qwen4.rs`):** Scaled `num_splits` up to `32` when `kv_len >= 1024` (reusing `scratch.v_512` for `part_m`, zero extra buffer allocation) and expanded `sw[32]` in reduce kernels, doubling FlashDecoding GPU occupancy (`32 -> 64` TGs) at 12.5k context while preserving single-read 8:1 GQA bandwidth.
