@@ -6,6 +6,15 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 37: Hoist Dynamic Session Lines (Date/Time/CWD) Out of Static System Prefix for Cross-Session `mmap` Prefix Cache Hits
+- **Summary:**
+  - Diagnosed why brand-new `prime-agent` sessions missed the `11,039`-token `MmapSysPrefixCache` (`sys_prefix_cache.bin`): `prime-agent` embeds dynamic date/time and working-directory lines inside the system prompt, shifting token IDs by ~2 tokens between sessions.
+  - Added `split_static_and_dynamic_system` in `Qwen4PhotonEngine::format_chat_prompt_with_tools` (`crates/openphoton-metal/src/qwen4.rs`): hoists dynamic per-session lines (`Current date`, `Current time`, `Current working directory`, `Session ID`, etc.) into a second `<|im_start|>system\n...\n<|im_end|>\n` block immediately after the first `<|im_end|>`.
+  - Preserves 100% of dynamic context for the model while keeping the first `~11k`-token static system prompt + tools block byte-identical across sessions, timestamps, and working directories so `MmapSysPrefixCache` hits on Turn 1.
+  - Added unit test `system_prompt_hoists_dynamic_lines_for_prefix_cache_hits`.
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **30 tests passed**, 0 warnings; `cargo build --release -p openphoton-cli` succeeded.
+
 ### [2026-12-05] Task 36: Zero-Heap-RAM Memory-Mapped (`mmap`) System Prefix Cache (`OPHTPFX2`)
 - **Summary:**
   - Upgraded the disk-backed system prefix cache (`~/.cache/openphoton/sys_prefix_cache.bin`) in `crates/openphoton-metal/src/qwen4.rs` (adding `memmap2 = "0.9"` in `crates/openphoton-metal/Cargo.toml`) to a **64-byte-aligned memory-mapped format (`OPHTPFX2`)**:

@@ -885,20 +885,24 @@ impl Qwen4PhotonEngine {
                     tool_names.join(", ")
                 )
             };
-            let sys_body = if has_system {
-                format!(
-                    "{pin_header}{}\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{}\n</tools>\n\nFor each function call, return a function call within <tool_call></tool_call> XML tags:\n<tool_call>\n<function=FUNCTION_NAME>\n<parameter=PARAM_NAME>\nPARAM_VALUE\n</parameter>\n</function>\n</tool_call>",
-                    messages[0].1, tools
-                )
+            let (static_sys, dynamic_tail) = if has_system {
+                split_static_and_dynamic_system(&messages[0].1)
             } else {
-                format!(
-                    "{pin_header}You are a helpful assistant.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{}\n</tools>\n\nFor each function call, return a function call within <tool_call></tool_call> XML tags:\n<tool_call>\n<function=FUNCTION_NAME>\n<parameter=PARAM_NAME>\nPARAM_VALUE\n</parameter>\n</function>\n</tool_call>",
-                    tools
-                )
+                ("You are a helpful assistant.".to_string(), String::new())
             };
+            let sys_body = format!(
+                "{pin_header}{static_sys}\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{tools}\n</tools>\n\nFor each function call, return a function call within <tool_call></tool_call> XML tags:\n<tool_call>\n<function=FUNCTION_NAME>\n<parameter=PARAM_NAME>\nPARAM_VALUE\n</parameter>\n</function>\n</tool_call>"
+            );
             out.push_str("<|im_start|>system\n");
             out.push_str(&sys_body);
             out.push_str("<|im_end|>\n");
+            if !dynamic_tail.is_empty() {
+                // Placed AFTER the first `<|im_end|>` so the mmap system prefix cache checkpoints
+                // the 100% static ~11k-token system prompt + tools across all sessions & CWDs!
+                out.push_str("<|im_start|>system\n");
+                out.push_str(&dynamic_tail);
+                out.push_str("<|im_end|>\n");
+            }
             let start = if has_system { 1 } else { 0 };
             for (role, content) in &messages[start..] {
                 out.push_str("<|im_start|>");
@@ -4202,6 +4206,35 @@ fn read_mlx_8bit_row_fast(shard: &GpuShard, off: Mlx8Off, row: usize, cols: usiz
 
 const PREFIX_CACHE_MAGIC: &[u8; 8] = b"OPHTPFX2";
 
+/// Splits a system prompt into `(static_prefix, dynamic_tail)` by hoisting per-session dynamic
+/// lines (current date/time, working directory, session ID) out of the static system prompt.
+/// Preserves 100% of the information for the model while making the first `<|im_start|>system...<|im_end|>`
+/// block byte-identical across new `prime-agent` sessions so `MmapSysPrefixCache` hits instantly!
+fn split_static_and_dynamic_system(sys: &str) -> (String, String) {
+    let mut static_lines = Vec::new();
+    let mut dynamic_lines = Vec::new();
+    for line in sys.lines() {
+        let low = line.trim_start().to_ascii_lowercase();
+        let is_dynamic = low.starts_with("current date")
+            || low.starts_with("current time")
+            || low.starts_with("current local time")
+            || low.starts_with("today's date")
+            || low.starts_with("date:")
+            || low.starts_with("time:")
+            || low.starts_with("current working directory")
+            || low.starts_with("working directory:")
+            || low.starts_with("cwd:")
+            || low.starts_with("session id:")
+            || low.starts_with("session_id:");
+        if is_dynamic {
+            dynamic_lines.push(line);
+        } else {
+            static_lines.push(line);
+        }
+    }
+    (static_lines.join("\n"), dynamic_lines.join("\n"))
+}
+
 fn resolve_prefix_cache_path() -> Option<PathBuf> {
     if let Ok(v) = std::env::var("OPENPHOTON_PREFIX_CACHE") {
         let t = v.trim();
@@ -4731,6 +4764,34 @@ mod diag_tests {
         assert_eq!(fl, vec![0.25, -0.75]);
         assert!(MmapSysPrefixCache::open(&tmp, "wrong-sig").is_err());
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn system_prompt_hoists_dynamic_lines_for_prefix_cache_hits() {
+        let sys_a = "You are prime-agent.\nCurrent date and time: 2026-12-05 20:19\nCurrent working directory: /tmp/a\nBe concise.";
+        let sys_b = "You are prime-agent.\nCurrent date and time: 2026-12-05 20:35\nCurrent working directory: /tmp/b\nBe concise.";
+        let tools = r#"[{"type":"function","function":{"name":"python_repl"}}]"#;
+        let fa = Qwen4PhotonEngine::format_chat_prompt_with_tools(
+            &[
+                ("system".to_string(), sys_a.to_string()),
+                ("user".to_string(), "hi".to_string()),
+            ],
+            Some(tools),
+            false,
+        );
+        let fb = Qwen4PhotonEngine::format_chat_prompt_with_tools(
+            &[
+                ("system".to_string(), sys_b.to_string()),
+                ("user".to_string(), "hello".to_string()),
+            ],
+            Some(tools),
+            false,
+        );
+        let pfx_a = &fa[..fa.find("<|im_end|>").unwrap()];
+        let pfx_b = &fb[..fb.find("<|im_end|>").unwrap()];
+        assert_eq!(pfx_a, pfx_b, "static system prefix must be byte-identical");
+        assert!(fa.contains("2026-12-05 20:19") && fa.contains("/tmp/a"));
+        assert!(fb.contains("2026-12-05 20:35") && fb.contains("/tmp/b"));
     }
 
     #[test]
