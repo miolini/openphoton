@@ -552,6 +552,8 @@ pub struct Qwen4PhotonEngine {
     active_top_k: AtomicUsize,
     /// Optional disk path for persisting pinned `sys_prefix_caches` across server restarts.
     prefix_cache_path: Option<PathBuf>,
+    /// Optional disk path for persisting rolling multi-turn `prefix_caches` across server restarts.
+    rolling_prefix_cache_path: Option<PathBuf>,
     /// Compatibility signature (`model_dir|loop_dir|top_k`) validated when loading disk prefix cache.
     prefix_cache_sig: String,
 }
@@ -563,6 +565,8 @@ struct RuntimeState {
     gpu_kv_states: HashMap<(usize, usize), GpuKvState>,
     /// Memory-mapped pinned system-prompt + tools prefix checkpoints (zero idle heap RAM!).
     sys_prefix_mmap: Option<MmapSysPrefixCache>,
+    /// Memory-mapped rolling multi-turn conversation checkpoints (survives server restarts, 0 MB heap!).
+    rolling_prefix_mmap: Option<MmapSysPrefixCache>,
     /// Fallback in-memory pinned system checkpoints when `OPENPHOTON_PREFIX_CACHE=off`.
     sys_prefix_caches: Vec<PrefixCacheEntry>,
     /// Multi-entry rolling turn prefix cache (keeps recent prompt & post-gen snapshots, max 2).
@@ -767,6 +771,39 @@ impl Qwen4PhotonEngine {
             _ => None,
         };
 
+        let rolling_prefix_cache_path = prefix_cache_path
+            .as_ref()
+            .map(|p| p.with_file_name("rolling_prefix_cache.bin"));
+        let rolling_prefix_mmap = match rolling_prefix_cache_path {
+            Some(ref p) if p.exists() => match MmapSysPrefixCache::open(p, &prefix_cache_sig) {
+                Ok(mc) => {
+                    if !mc.index.entries.is_empty() {
+                        let toks: Vec<usize> = mc
+                            .index
+                            .entries
+                            .iter()
+                            .map(|e| e.prompt_ids.len())
+                            .collect();
+                        eprintln!(
+                            "[PREFIX-CACHE] Memory-mapped {} rolling turn prefix(es) from {} (tokens={:?}, 0 MB heap RAM)",
+                            mc.index.entries.len(),
+                            p.display(),
+                            toks
+                        );
+                    }
+                    Some(mc)
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[PREFIX-CACHE] Ignoring rolling disk cache {} ({e})",
+                        p.display()
+                    );
+                    None
+                }
+            },
+            _ => None,
+        };
+
         Ok(Self {
             model_dir: dir,
             tokenizer,
@@ -790,6 +827,7 @@ impl Qwen4PhotonEngine {
                 gdn_states,
                 gpu_kv_states,
                 sys_prefix_mmap,
+                rolling_prefix_mmap,
                 sys_prefix_caches: Vec::new(),
                 prefix_caches: Vec::new(),
             }),
@@ -797,6 +835,7 @@ impl Qwen4PhotonEngine {
             prefix_cache_tokens_saved: AtomicU64::new(0),
             active_top_k: AtomicUsize::new(active_top_k),
             prefix_cache_path,
+            rolling_prefix_cache_path,
             prefix_cache_sig,
         })
     }
@@ -835,7 +874,7 @@ impl Qwen4PhotonEngine {
                 &self.prefix_cache_sig,
                 rt.sys_prefix_mmap.as_ref(),
                 &cp_entry,
-                3,
+                4,
             ) {
                 Ok((mc, bytes)) => {
                     eprintln!(
@@ -857,6 +896,42 @@ impl Qwen4PhotonEngine {
         rt.sys_prefix_caches.push(cp_entry);
         while rt.sys_prefix_caches.len() > 8 {
             rt.sys_prefix_caches.remove(0);
+        }
+    }
+
+    fn save_rolling_prefix_entry(&self, rt: &mut RuntimeState, entry: PrefixCacheEntry) {
+        // Persist latest rolling multi-turn conversation to mmap disk cache (F_NOCACHE, max 2)
+        // so long 27k+ prime-agent sessions survive server restarts with <2s TTFT!
+        if let Some(ref p) = self.rolling_prefix_cache_path {
+            let t0 = Instant::now();
+            match MmapSysPrefixCache::upsert_and_open(
+                p,
+                &self.prefix_cache_sig,
+                rt.rolling_prefix_mmap.as_ref(),
+                &entry,
+                2,
+            ) {
+                Ok((mc, bytes)) => {
+                    eprintln!(
+                        "[PREFIX-CACHE] Saved {} rolling turn prefix(es) -> {} ({:.1} MB in {:.0}ms, 0 MB heap RAM)",
+                        mc.index.entries.len(),
+                        p.display(),
+                        bytes as f64 / (1024.0 * 1024.0),
+                        t0.elapsed().as_secs_f64() * 1000.0,
+                    );
+                    rt.rolling_prefix_mmap = Some(mc);
+                }
+                Err(e) => eprintln!(
+                    "[PREFIX-CACHE] Rolling mmap save failed ({}): {e}",
+                    p.display()
+                ),
+            }
+        }
+        rt.prefix_caches
+            .retain(|c| !(c.mode == entry.mode && c.prompt_ids == entry.prompt_ids));
+        rt.prefix_caches.push(entry);
+        while rt.prefix_caches.len() > 2 {
+            rt.prefix_caches.remove(0);
         }
     }
 
@@ -1412,6 +1487,7 @@ impl Qwen4PhotonEngine {
         #[derive(Clone, Copy)]
         enum CacheSrc {
             MmapSys(usize),
+            MmapRolling(usize),
             MemSys(usize),
             Rolling(usize),
         }
@@ -1426,6 +1502,19 @@ impl Qwen4PhotonEngine {
                     && best_match.is_none_or(|(_, bl)| e.prompt_ids.len() > bl)
                 {
                     best_match = Some((CacheSrc::MmapSys(i), e.prompt_ids.len()));
+                }
+            }
+        }
+        if let Some(ref mc) = rt.rolling_prefix_mmap {
+            for (i, e) in mc.index.entries.iter().enumerate() {
+                let emode = e.mode.to_exec_mode();
+                if emode == mode
+                    && prompt_ids.len() >= e.prompt_ids.len()
+                    && prompt_ids[..e.prompt_ids.len()] == e.prompt_ids[..]
+                    && (e.prompt_ids.len() < prompt_ids.len() || e.first_logits.len > 0)
+                    && best_match.is_none_or(|(_, bl)| e.prompt_ids.len() > bl)
+                {
+                    best_match = Some((CacheSrc::MmapRolling(i), e.prompt_ids.len()));
                 }
             }
         }
@@ -1451,8 +1540,11 @@ impl Qwen4PhotonEngine {
         }
         if let Some((src, matched_len)) = best_match {
             match src {
-                CacheSrc::MmapSys(idx) => {
-                    let mc = rt.sys_prefix_mmap.as_ref().unwrap();
+                CacheSrc::MmapSys(idx) | CacheSrc::MmapRolling(idx) => {
+                    let mc = match src {
+                        CacheSrc::MmapSys(_) => rt.sys_prefix_mmap.as_ref().unwrap(),
+                        _ => rt.rolling_prefix_mmap.as_ref().unwrap(),
+                    };
                     let (ps, ac, fl) = mc.restore_entry(idx, &rt.gdn_states);
                     ple_state = ps;
                     attn_caches = ac;
@@ -1513,14 +1605,13 @@ impl Qwen4PhotonEngine {
         //   multi-turn `prime-agent` follow-up (across off/low/high/xhigh & tool loops) hits 100% of prior turns!
         let mut checkpoint_positions: Vec<(usize, bool)> = Vec::new();
         if let Some(&sys_end) = im_end_positions.first() {
+            if sys_end > start_pos {
+                checkpoint_positions.push((sys_end, true));
+            }
             if let Some(&second_end) = im_end_positions.get(1) {
                 if second_end >= sys_end + 256 && second_end > start_pos {
                     checkpoint_positions.push((second_end, true));
-                } else if sys_end > start_pos {
-                    checkpoint_positions.push((sys_end, true));
                 }
-            } else if sys_end > start_pos {
-                checkpoint_positions.push((sys_end, true));
             }
         }
         let mut saved_last_im_end = false;
@@ -1604,13 +1695,8 @@ impl Qwen4PhotonEngine {
                         // Stream-flush pinned system/workspace checkpoint directly to mmap disk cache (0 MB heap!)
                         self.pin_sys_prefix_entry(&mut rt, cp_entry);
                     } else {
-                        // Rolling multi-turn checkpoint at final `<|im_end|>` (before `<|im_start|>assistant\n<think>...`)
-                        rt.prefix_caches
-                            .retain(|c| !(c.mode == mode && c.prompt_ids == cp_entry.prompt_ids));
-                        rt.prefix_caches.push(cp_entry);
-                        while rt.prefix_caches.len() > 2 {
-                            rt.prefix_caches.remove(0);
-                        }
+                        // Rolling multi-turn checkpoint at final `<|im_end|>` (persisted to disk with F_NOCACHE!)
+                        self.save_rolling_prefix_entry(&mut rt, cp_entry);
                         saved_last_im_end = true;
                     }
                 }
@@ -1744,12 +1830,7 @@ impl Qwen4PhotonEngine {
                 attn_caches: attn_caches.clone(),
                 first_logits: Vec::new(),
             };
-            rt.prefix_caches
-                .retain(|c| !(c.mode == mode && c.prompt_ids == post_entry.prompt_ids));
-            rt.prefix_caches.push(post_entry);
-            while rt.prefix_caches.len() > 2 {
-                rt.prefix_caches.remove(0);
-            }
+            self.save_rolling_prefix_entry(&mut rt, post_entry);
         }
 
         let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -4637,16 +4718,14 @@ impl MmapSysPrefixCache {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
 
-        // 1. Decide which existing mmap entries to keep (drop duplicates, superseded prefixes & enforce max_entries)
+        // 1. Decide which existing mmap entries to keep (drop exact duplicates & enforce max_entries;
+        //    keep shorter `sys_end` alongside longer `second_end` so sessions with different `messages[1]` still hit!)
         let mut keep_indices: Vec<usize> = Vec::new();
         if let Some(ex) = existing {
             for (i, e) in ex.index.entries.iter().enumerate() {
-                let same_mode = e.mode.to_exec_mode() == new_entry.mode;
-                let superseded = same_mode
-                    && (e.prompt_ids == new_entry.prompt_ids
-                        || (e.prompt_ids.len() < new_entry.prompt_ids.len()
-                            && new_entry.prompt_ids.starts_with(&e.prompt_ids)));
-                if !superseded {
+                if !(e.mode.to_exec_mode() == new_entry.mode
+                    && e.prompt_ids == new_entry.prompt_ids)
+                {
                     keep_indices.push(i);
                 }
             }

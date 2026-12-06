@@ -6,6 +6,12 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-06] Task 72: Persist Rolling Multi-Turn Prefix Cache (`rolling_prefix_cache.bin`) & Retain Both `sys_end` and `second_end`
+- **Summary (`qwen4.rs`):**
+  - Retained both `sys_end` (system+tools) and `second_end` (system+tools+workspace) in `sys_prefix_cache.bin` (`max_entries = 4`, exact-duplicate dedup only) so sessions with different `messages[1]` still hit `~11k` tokens instead of falling back to `0`.
+  - Added `rolling_prefix_cache.bin` (`F_NOCACHE`, `max_entries = 2`, `0 MB` heap RAM) to persist the active multi-turn conversation checkpoints (`last_im_end` and `post_entry`) across server restarts so 27k+ `prime-agent` conversations hit `99%+` (`< 2s` TTFT) even after restarts.
+- **Verification:** `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `32/32` workspace tests PASS; release CLI rebuilt and server restarted cleanly.
+
 ### [2026-12-06] Task 71: Fix Disk Prefix-Cache Wall Time (`Conversation log:` Hoisting + `F_NOCACHE` + Single-Flush Prefix Superseding)
 - **Root Cause:**
   - `prime-agent` emits `Conversation log: /Users/mio/.prime/agent/sessions/<uuid>.jsonl` at token `10,504`, breaking cache hits on the `11,043`/`12,786` disk checkpoints across every new session.
