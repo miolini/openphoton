@@ -1866,7 +1866,7 @@ impl Qwen4PhotonEngine {
 
         // Track Full-Attention layers updated on GPU without mid-token flush so we sync 2 KB
         // back into CPU `FullAttnCache` once after the end-of-token CommandBuffer completes.
-        let mut deferred_kv_sync: Vec<(usize, usize, usize)> = Vec::new();
+        let mut deferred_kv_sync: Vec<(usize, usize, usize)> = Vec::with_capacity(16);
 
         // Helper to run a range of layers reusing `active` CommandBuffer
         let mut run_range = |pass: usize,
@@ -1974,36 +1974,22 @@ impl Qwen4PhotonEngine {
                                 q_proj.n,
                                 1,
                             );
-                            let ks_k = self.gpu.encode_stq_spec1_matmul_only(
+                            let ks_kv = self.gpu.encode_stq_spec1_matmul_dual(
                                 enc,
                                 &scratch.sc2,
                                 &self.trunk_stq.buf,
                                 k_proj.trellis,
-                                &self.trunk_stq.buf,
-                                k_proj.svh,
-                                &scratch.k_512,
-                                0,
-                                Some((&scratch.partials2, 0)),
-                                HIDDEN,
+                                &scratch.partials2,
                                 512,
                                 k_proj.n,
-                                1,
-                            );
-                            let ks_v = self.gpu.encode_stq_spec1_matmul_only(
-                                enc,
                                 &scratch.sc3,
-                                &self.trunk_stq.buf,
                                 v_proj.trellis,
-                                &self.trunk_stq.buf,
-                                v_proj.svh,
-                                &scratch.v_512,
-                                0,
-                                Some((&scratch.partials3, 0)),
-                                HIDDEN,
+                                &scratch.partials3,
                                 512,
                                 v_proj.n,
-                                1,
+                                HIDDEN,
                             );
+                            let (ks_k, ks_v) = (ks_kv, ks_kv);
                             // Concurrent Wave 3: fused triple q+k+v finish in 1 dispatch (-20 dispatches/tok)!
                             self.gpu.encode_stq_spec1_finish_triple(
                                 enc,
@@ -2050,11 +2036,12 @@ impl Qwen4PhotonEngine {
                                 kv_idx,
                                 RMS_EPS,
                                 ROPE_THETA,
+                                true,
                             );
                             self.gpu.encode_full_attn_decode_gqa_fused_prerot(
                                 enc,
                                 &scratch.z,
-                                &scratch.gdn_y,
+                                &scratch.qkv,
                                 &gkv.k_buf,
                                 &gkv.v_buf,
                                 &scratch.partials,
@@ -2217,14 +2204,14 @@ impl Qwen4PhotonEngine {
             |deferred: &[(usize, usize, usize)],
              attn_caches: &mut HashMap<(usize, usize), FullAttnCache>,
              gpu_kv_states: &HashMap<(usize, usize), GpuKvState>| {
+                let mut k_buf = [0.0f32; 512];
+                let mut v_buf = [0.0f32; 512];
                 for &(pass, l, kv_idx) in deferred {
                     let gkv = gpu_kv_states.get(&(pass, l)).unwrap();
                     let cache = attn_caches.get_mut(&(pass, l)).unwrap();
-                    let k_vec =
-                        MetalGpuContext::read_f32_from_f16_at(&gkv.k_buf, kv_idx * 512, 512);
-                    let v_vec =
-                        MetalGpuContext::read_f32_from_f16_at(&gkv.v_buf, kv_idx * 512, 512);
-                    let compressed = cache.append(&k_vec, &v_vec, mode);
+                    MetalGpuContext::read_f32_from_f16_into(&gkv.k_buf, kv_idx * 512, &mut k_buf);
+                    MetalGpuContext::read_f32_from_f16_into(&gkv.v_buf, kv_idx * 512, &mut v_buf);
+                    let compressed = cache.append(&k_buf, &v_buf, mode);
                     if !compressed {
                         cache.gpu_dirty_from = cache.len();
                     }
@@ -2333,37 +2320,23 @@ impl Qwen4PhotonEngine {
             &scratch.b,
             HIDDEN,
         );
-        // Concurrent Wave 2: qkv_matmul + z_matmul in parallel!
-        let ks_qkv = self.gpu.encode_stq_spec1_matmul_only(
+        // Concurrent Wave 2: fused dual qkv+z matmul in 1 dispatch (-30 dispatches/tok)!
+        let ks_qkvz = self.gpu.encode_stq_spec1_matmul_dual(
             enc,
             &scratch.sc,
             &self.trunk_stq.buf,
             qkv.trellis,
-            &self.trunk_stq.buf,
-            qkv.svh,
-            &scratch.qkv,
-            0,
-            Some((&scratch.partials, 0)),
-            HIDDEN,
+            &scratch.partials,
             GDN_CONV_DIM,
             qkv.n,
-            1,
-        );
-        let ks_z = self.gpu.encode_stq_spec1_matmul_only(
-            enc,
             &scratch.sc2,
-            &self.trunk_stq.buf,
             z.trellis,
-            &self.trunk_stq.buf,
-            z.svh,
-            &scratch.z,
-            0,
-            Some((&scratch.partials2, 0)),
-            HIDDEN,
+            &scratch.partials2,
             4096,
             z.n,
-            1,
+            HIDDEN,
         );
+        let (ks_qkv, ks_z) = (ks_qkvz, ks_qkvz);
         // Concurrent Wave 3: fused dual qkv+z finish in 1 dispatch (-30 dispatches/tok)!
         self.gpu.encode_stq_spec1_finish_dual(
             enc,
@@ -2515,36 +2488,22 @@ impl Qwen4PhotonEngine {
             &scratch.top_weights,
             ak,
         );
-        let ks_shg = self.gpu.encode_stq_spec1_matmul_only(
+        let ks_shgu = self.gpu.encode_stq_spec1_matmul_dual(
             enc,
             &scratch.sc,
             &self.trunk_stq.buf,
             layer.sh_gate.trellis,
-            &self.trunk_stq.buf,
-            layer.sh_gate.svh,
-            &scratch.sh_gate,
-            0,
-            Some((&scratch.partials, 0)),
-            HIDDEN,
+            &scratch.partials,
             EXPERT_INTER,
             layer.sh_gate.n,
-            1,
-        );
-        let ks_shu = self.gpu.encode_stq_spec1_matmul_only(
-            enc,
             &scratch.sc2,
-            &self.trunk_stq.buf,
             layer.sh_up.trellis,
-            &self.trunk_stq.buf,
-            layer.sh_up.svh,
-            &scratch.sh_up,
-            0,
-            Some((&scratch.partials2, 0)),
-            HIDDEN,
+            &scratch.partials2,
             EXPERT_INTER,
             layer.sh_up.n,
-            1,
+            HIDDEN,
         );
+        let (ks_shg, ks_shu) = (ks_shgu, ks_shgu);
 
         // Concurrent Waves 3..6: interleave sh_expert with moe8_experts (sh_down_finish fused into Wave 7)!
         let ks_shd = self.gpu.encode_moe8_interleaved_with_shared(
@@ -5520,6 +5479,7 @@ mod diag_tests {
                             40,
                             RMS_EPS,
                             ROPE_THETA,
+                            false,
                         );
                         eng.gpu.encode_full_attn_decode_gqa(
                             &enc,

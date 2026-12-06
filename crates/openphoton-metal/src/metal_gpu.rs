@@ -25,6 +25,21 @@ struct PreRotParams {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct StqSpec1DualParams {
+    in_dim: u32,
+    out0: u32,
+    out1: u32,
+    n0: u32,
+    n1: u32,
+    mult0: u32,
+    mask0: u32,
+    mult1: u32,
+    mask1: u32,
+    ksplit: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct StqSpec1Params {
     in_dim: u32,
     out_dim: u32,
@@ -198,6 +213,7 @@ struct FullAttnPrepParams {
     kv_idx: u32,
     eps: f32,
     rope_theta: f32,
+    skip_gate: u32,
 }
 
 pub struct MetalGpuContext {
@@ -207,6 +223,7 @@ pub struct MetalGpuContext {
     pub pipe_prerot_dual: ComputePipeline,
     pub pipe_prerot_triple: ComputePipeline,
     pub pipe_stq_spec1: ComputePipeline,
+    pub pipe_stq_spec1_dual: ComputePipeline,
     pub pipe_stq_pair1: ComputePipeline,
     pub pipe_stq_finish: ComputePipeline,
     pub pipe_stq_finish_dual: ComputePipeline,
@@ -300,6 +317,7 @@ impl MetalGpuContext {
             pipe_prerot_dual: load_pipe("hadamard128_scale_in_dual")?,
             pipe_prerot_triple: load_pipe("hadamard128_scale_in_triple")?,
             pipe_stq_spec1: load_pipe("stq_spec1_matmul")?,
+            pipe_stq_spec1_dual: load_pipe("stq_spec1_matmul_dual")?,
             pipe_stq_pair1: load_pipe("stq_pair1_matmul")?,
             pipe_stq_finish: load_pipe("stq_finish_ksplit")?,
             pipe_stq_finish_dual: load_pipe("stq_finish_ksplit_dual")?,
@@ -607,6 +625,25 @@ impl MetalGpuContext {
         out
     }
 
+    /// Zero-allocation FP16->FP32 read from a `StorageModeShared` `Buffer` directly into `dst`.
+    #[allow(unsafe_code)]
+    pub fn read_f32_from_f16_into(buf: &Buffer, f16_offset: usize, dst: &mut [f32]) {
+        let len = dst.len();
+        let byte_off = f16_offset * std::mem::size_of::<u16>();
+        let byte_len = len * std::mem::size_of::<u16>();
+        assert!(
+            byte_off + byte_len <= buf.length(),
+            "read_f16_into overflow"
+        );
+        // SAFETY: `buf` is StorageModeShared with length >= `byte_off + byte_len` and GPU writes have completed.
+        unsafe {
+            let src = std::slice::from_raw_parts(buf.contents().add(byte_off) as *const u16, len);
+            for (d, &bits) in dst.iter_mut().zip(src.iter()) {
+                *d = half::f16::from_bits(bits).to_f32();
+            }
+        }
+    }
+
     /// Copies `byte_len` raw bytes from `src` to `dst` (`StorageModeShared`, offset 0).
     #[allow(unsafe_code)]
     pub fn copy_bytes(dst: &Buffer, src: &Buffer, byte_len: usize) {
@@ -769,6 +806,61 @@ impl MetalGpuContext {
                 depth: 1,
             },
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_stq_spec1_matmul_dual(
+        &self,
+        enc: &ComputeCommandEncoder,
+        sc0_buf: &Buffer,
+        trellis_buf: &Buffer,
+        tr0_off: usize,
+        p0_buf: &Buffer,
+        out0: usize,
+        n0: usize,
+        sc1_buf: &Buffer,
+        tr1_off: usize,
+        p1_buf: &Buffer,
+        out1: usize,
+        n1: usize,
+        in_dim: usize,
+    ) -> usize {
+        let (mult0, mask0) = spec1_w15_params(n0);
+        let (mult1, mask1) = spec1_w15_params(n1);
+        let ksplit = Self::choose_ksplit(in_dim, out0.max(out1), 1, true).max(2);
+        let dp = StqSpec1DualParams {
+            in_dim: in_dim as u32,
+            out0: out0 as u32,
+            out1: out1 as u32,
+            n0: n0 as u32,
+            n1: n1 as u32,
+            mult0,
+            mask0,
+            mult1,
+            mask1,
+            ksplit: ksplit as u32,
+        };
+        enc.set_compute_pipeline_state(&self.pipe_stq_spec1_dual);
+        enc.set_input_buffer(0, Some(sc0_buf), 0);
+        enc.set_input_buffer(1, Some(trellis_buf), tr0_off);
+        enc.set_output_buffer(2, Some(p0_buf), 0);
+        enc.set_input_buffer(3, Some(sc1_buf), 0);
+        enc.set_input_buffer(4, Some(trellis_buf), tr1_off);
+        enc.set_output_buffer(5, Some(p1_buf), 0);
+        enc.set_bytes(6, &dp);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: (out0 + out1) / 128,
+                height: ksplit,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+        ksplit
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3966,7 +4058,8 @@ impl MetalGpuContext {
             pos: start_pos as u32,
             kv_idx: base_kv as u32,
             eps,
-            rope_theta,
+            rope_theta: -rope_theta.log2() / 64.0,
+            skip_gate: 0,
         };
         enc.set_compute_pipeline_state(&self.pipe_full_attn_prep);
         enc.set_input_buffer(0, Some(qkv_buf), 0);
@@ -4011,12 +4104,14 @@ impl MetalGpuContext {
         kv_idx: usize,
         eps: f32,
         rope_theta: f32,
+        skip_gate: bool,
     ) {
         let pp = FullAttnPrepParams {
             pos: pos as u32,
             kv_idx: kv_idx as u32,
             eps,
-            rope_theta,
+            rope_theta: -rope_theta.log2() / 64.0,
+            skip_gate: u32::from(skip_gate),
         };
         enc.set_compute_pipeline_state(&self.pipe_full_attn_prep);
         enc.set_input_buffer(0, Some(qkv_buf), 0);

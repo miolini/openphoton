@@ -6,6 +6,23 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-06] Task 56: 5th 10-Round Decode & Memory-Bandwidth Loop (2× GDN Occupancy `8 KB` SRAM, `-80` STQ Dispatches/Tok, `exp2` Pipelined FlashDecoding, All-Time Best `max_diff = 0.00026`)
+- **Summary (10 rounds of independent analysis, planning, implementation & verification):**
+  - **Round 1 — Hybrid Register + `8 KB` SRAM GDN State Cache (`kernels.metal`):** Split `gdn_recurrence_step_fast` `state_s` caching into `float4 s_lo[16]` (registers) + `threadgroup float S_hi[64][32]` (`8 KB` SRAM vs `16 KB`), doubling max resident TGs/core (`2 -> 4`) across the `30×/tok` (`120 MB/tok` DRAM) GDN recurrence.
+  - **Round 2 — Fused Dual `stq_spec1_matmul_dual` (`kernels.metal`, `metal_gpu.rs`, `qwen4.rs`):** Merged `sh_gate+sh_up` (`40×/tok`), Full Attn `k+v` (`10×/tok`), and GDN `qkv+z` (`30×/tok`) into single dual-projection GPU waves with per-projection `spec1_w15_params(n0/n1)` (`-80` STQ matmul dispatches/tok).
+  - **Round 3 — Zero-Copy Full-Attn `gate` Read (`kernels.metal`, `metal_gpu.rs`, `qwen4.rs`):** Read `gate` directly from interleaved `scratch.qkv[h * 512 + 256 + d]` inside `full_attn_decode_gqa_reduce_prerot` and skipped `gate_out` writes in decode `full_attn_qkv_rope_append` (`-320 KB/tok` DRAM traffic).
+  - **Round 4 — Single-SFU `exp2` Partial RoPE (`kernels.metal`, `metal_gpu.rs`):** Precomputed `-log2(rope_theta) / 64.0` on host so `full_attn_qkv_rope_append` computes inverse frequencies with a single `exp2()` SFU instruction instead of `1.0 / pow(...)`.
+  - **Round 5 — Base-2 Hardware `exp2()` FlashDecoding (`kernels.metal`):** Pre-scaled `Q` by `scale * LOG2E` once outside the KV loop in `full_attn_decode_gqa_splitk`, replacing `exp()` with 1-cycle hardware `exp2()` across all 8 Q heads per KV token.
+  - **Round 6 — Software-Pipelined KV Prefetch in FlashDecoding (`kernels.metal`):** Overlapped `half4` KV DRAM fetches for `kv + 1` with the 8-head `simd_sum`/`exp2`/`fma` ALU loop of `kv` in `full_attn_decode_gqa_splitk`.
+  - **Round 7 — 4-Way Unrolled K-Split Reductions + `float4` `inj` Loads (`kernels.metal`):** Broke serial FP32 accumulation chains into 4 independent accumulators across `stq_finish_ksplit_dual`, `stq_finish_ksplit_triple`, `stq_finish_hc_write`, and `moe8_finish_down_accum_hc_write`, and replaced 4× scalar `inj` loads with 128-bit `float4` loads (`80×/tok`).
+  - **Round 8 — 4-Way Unrolled MoE Gate+Up SwiGLU Reductions (`kernels.metal`):** Applied 4-way independent accumulator unrolling to `stq_sh_gu_finish_swiglu_prerot` (`40×/tok`) and `moe8_finish_gate_up_swiglu_prerot` (`40×/tok`).
+  - **Round 9 — Vectorized `bf16x4_to_f32x4` + `dot()` GDN Conv1d (`kernels.metal`):** Replaced 32 scalar `bf16_to_f32` conv1d FMAs in `gdn_recurrence_step_fast` with vectorized `dot(float4(...), bf16x4_to_f32x4(...))`.
+  - **Round 10 — Zero-Allocation `sync_deferred` KV Sync (`metal_gpu.rs`, `qwen4.rs`):** Added `MetalGpuContext::read_f32_from_f16_into` and stack-allocated `[f32; 512]` buffers in `sync_deferred`, eliminating 20 heap `Vec<f32>` allocations (`40 KB/tok`) per decode token.
+- **Verification:**
+  - `diag_qwen4_batched_prefill_parity`: exact top-1 match (`" Paris"`), all-time lowest **`max_diff = 0.00026`**.
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **32 tests passed**, 0 warnings; `cargo build --release -p openphoton-cli` succeeded.
+  - Relaunched OpenPhoton server on `127.0.0.1:8090` and verified live in `prime-agent`.
+
 ### [2026-12-06] Task 55: 4th 10-Round Decode & Memory-Bandwidth Loop (Branchless 64-Bit STQ Unpack, Hoisted `4096.0f` Scale, Zero-Copy Sampling `-2 MB/tok`, `O(1)` Streaming Detokenizer, `max_diff = 0.00040`)
 - **Summary (10 rounds of independent analysis, planning, implementation & verification):**
   - **Round 1 — Single-Load 64-Bit `packed_ushort4` STQ Unpack (`kernels.metal`):** Upgraded `unpack_pair_fast` & `unpack_cw1_fast` to issue a single 64-bit `packed_ushort4` load when `i1 == i0 + 1` (and single 32-bit load when `i0 == i1`), halving global load instructions across all STQ matmuls.
