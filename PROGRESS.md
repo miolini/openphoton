@@ -6,6 +6,16 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 39: Hardware `simdgroup_float8x8` FlashAttention-2 Prefill + Batched GPU QKV RoPE (Prefill Step 1)
+- **Summary:**
+  - Profiled the 40-layer `Qwen4-35B-A3B` prefill stage (`diag_prefill_profile_40l`, `M=256`, `top_k=6`, `C_1=4`) and found `full+sh` scaling at `+0.65 ms/KV` (`241 ms` at `kv=256` -> `979 ms` at `kv=1,392` -> `~2,480 ms` at `kv=3,650`, 65% of total 12.8k prefill time) due to scalar 1-KV-per-iter `full_attn_prefill_gpu` and CPU `prepare_full_attn_kv_gpu`.
+  - Replaced `full_attn_prefill_gpu` in `crates/openphoton-metal/src/kernels.metal` with a **Hardware `simdgroup_float8x8` FlashAttention-2** kernel (`B_q=32` [4 tokens × 8 Q heads per KV head], `B_kv=32`, `D_step=32`, 13 KB SRAM, simdgroup-local online softmax with diagonal `A_scale` `simdgroup_multiply`).
+  - Generalized `full_attn_qkv_rope_append` to batched `M` tokens (`encode_full_attn_qkv_rope_batch` in `metal_gpu.rs`) and fused `q/k/v_proj -> QKV RMSNorm+RoPE+KV append -> FlashAttention-2 -> o_proj -> HC write -> MoE shared` into a **single zero-stall Metal CommandBuffer** per Full-Attention layer in `prefill_chunk_gpu` (`qwen4.rs`), eliminating 10 mid-layer GPU stalls and ~180 MB/chunk CPU↔GPU copies.
+- **Verification:**
+  - `diag_qwen4_batched_prefill_parity`: exact top-1 match (`" Paris"`), **`max_diff = 0.00003`**.
+  - `diag_prefill_profile_40l`: `full+sh` dropped from `979.1 ms -> 240.3 ms` (**`4.07×` faster** at `kv=1,392`), attention slope dropped **`8.7×`** (`+0.65 -> +0.075 ms/KV`), and chunk throughput jumped to **`151–157 tok/s`** at `kv=256..944`.
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **31 tests passed**, 0 warnings.
+
 ### [2026-12-05] Task 38: Full Qwen4-35B-A3B Reasoning Effort Support (`off`, `low`, `high`, `xhigh`) Across Derivation, Server, and `prime-agent`
 - **Summary:**
   - Matched the exact Qwen4-35B-A3B `chat_template.jinja` reasoning effort specification (`off`, `low`, `high`, `xhigh`) end-to-end:

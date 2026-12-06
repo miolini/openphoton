@@ -1777,6 +1777,12 @@ struct FullAttnParams {
     float scale;
 };
 
+// ============================================================================
+// 13a. Hardware simdgroup_float8x8 FlashAttention-2 Prefill Kernel
+//      Grid: (2 KV heads, ceil(M / 4), 1), TG: (128, 1, 1) = 4 simdgroups
+//      Each simdgroup sg owns 1 query token (t0 + sg) x 8 Q heads (1 KV head)
+//      Tiles: B_q = 32 (4 tok x 8 Q), B_kv = 32, D_step = 32 -> 13 KB SRAM!
+// ============================================================================
 kernel void full_attn_prefill_gpu(
     device const float* q_all [[buffer(0)]],    // [M, 16 * 256] (RMSNorm + RoPE applied)
     device const float* gate_all [[buffer(1)]], // [M, 16 * 256]
@@ -1784,7 +1790,7 @@ kernel void full_attn_prefill_gpu(
     device const float* v_all [[buffer(3)]],    // [base_kv + M, 2 * 256]
     device float* out_all [[buffer(4)]],        // [M, 16 * 256]
     constant FullAttnParams& p [[buffer(5)]],
-    uint tid [[thread_index_in_threadgroup]],   // 0..255 (head_dim)
+    uint tid [[thread_index_in_threadgroup]],   // 0..127 (4 simdgroups x 32 lanes)
     uint3 tgid [[threadgroup_position_in_grid]] // tgid.x = kvh (0..1), tgid.y = q_block (0..ceil(M/4)-1)
 ) {
     uint kvh = tgid.x;
@@ -1793,86 +1799,185 @@ kernel void full_attn_prefill_gpu(
     uint t_cnt = min(4u, p.M - t0);
     uint kv_max = p.base_kv + t0 + t_cnt;
 
-    // Load 4 tokens x 8 Q heads = 32 queries into registers (32 floats/thread)
-    float q_reg[32];
-    float acc[32];
-    for (uint qt = 0u; qt < 4u; ++qt) {
-        uint tok = t0 + qt;
-        for (uint qg = 0u; qg < 8u; ++qg) {
-            uint qi = qt * 8u + qg;
-            uint h = kvh * 8u + qg;
-            q_reg[qi] = (qt < t_cnt) ? q_all[tok * 4096u + h * 256u + tid] : 0.0f;
-            acc[qi] = 0.0f;
-        }
+    uint sg = tid >> 5;       // 0..3 -> query token offset within this block
+    uint lane = tid & 31u;    // 0..31
+    uint tok = t0 + sg;
+    bool valid_tok = (tok < p.M);
+    uint kv_limit = p.base_kv + tok;
+
+    // 13 KB total threadgroup SRAM (3 TGs resident per GPU core!)
+    threadgroup float Q_tg[32][32];
+    threadgroup float KV_tg[32][32];
+    threadgroup float P_tg[32][32];
+    threadgroup float A_diag[4][8][8];
+
+    // Zero A_diag[4][8][8] once (256 floats across 128 threads = 2 stores/thread)
+    {
+        uint idx0 = tid;
+        uint idx1 = tid + 128u;
+        A_diag[idx0 >> 6][(idx0 >> 3) & 7u][idx0 & 7u] = 0.0f;
+        A_diag[idx1 >> 6][(idx1 >> 3) & 7u][idx1 & 7u] = 0.0f;
     }
 
-    // Uniform per-query online softmax state in threadgroup memory (saves 64 registers/thread!)
-    threadgroup float m_tg[32];
-    threadgroup float l_tg[32];
-    threadgroup float sg_sums[32][8];
-    if (tid < 32u) {
-        m_tg[tid] = -INFINITY;
-        l_tg[tid] = 0.0f;
+    // 32 output 8x8 tiles per simdgroup = [8 Q heads, 256 head_dim]
+    simdgroup_float8x8 O[32];
+    for (uint i = 0u; i < 32u; ++i) {
+        O[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint sg = tid >> 5;
-    uint lane = tid & 31u;
+    float m_reg[8];
+    float l_reg[8];
+    for (uint r = 0u; r < 8u; ++r) {
+        m_reg[r] = -INFINITY;
+        l_reg[r] = 0.0f;
+    }
 
-    for (uint kv = 0u; kv < kv_max; ++kv) {
-        uint kv_idx = kv * 512u + kvh * 256u + tid;
-        float k_d = k_all[kv_idx];
-        float v_d = v_all[kv_idx];
+    // Coalesced loader indices: 128 threads load 32x32 = 1024 floats (8 contiguous floats/thread)
+    uint ld_row = tid >> 2;         // 0..31
+    uint ld_col = (tid & 3u) * 8u;  // 0, 8, 16, 24
+    uint q_tok_ld = t0 + (ld_row >> 3);
+    uint q_h_ld = kvh * 8u + (ld_row & 7u);
+    bool q_ld_valid = (q_tok_ld < p.M);
 
-        // Compute all 32 dot-product simd_sums in ONE pass before a single barrier!
-        for (uint qi = 0u; qi < 32u; ++qi) {
-            float ssum = simd_sum(q_reg[qi] * k_d);
-            if (lane == 0u) sg_sums[qi][sg] = ssum;
+    for (uint kv0 = 0u; kv0 < kv_max; kv0 += 32u) {
+        uint kv_cnt = min(32u, kv_max - kv0);
+        bool kv_ld_valid = (ld_row < kv_cnt);
+
+        // ---- Phase 1: S = Q @ K^T -> [8, 32] in S0..S3 ----
+        simdgroup_float8x8 S0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 S1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 S2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 S3 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+        for (uint d0 = 0u; d0 < 256u; d0 += 32u) {
+            // Load Q_tg[32][32] and K^T into KV_tg[32][32] (100% coalesced DRAM reads)
+            uint q_base = q_tok_ld * 4096u + q_h_ld * 256u + d0 + ld_col;
+            uint k_base = (kv0 + ld_row) * 512u + kvh * 256u + d0 + ld_col;
+            for (uint j = 0u; j < 8u; ++j) {
+                Q_tg[ld_row][ld_col + j] = q_ld_valid ? q_all[q_base + j] : 0.0f;
+                KV_tg[ld_col + j][ld_row] = kv_ld_valid ? k_all[k_base + j] : 0.0f;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint dk = 0u; dk < 32u; dk += 8u) {
+                simdgroup_float8x8 Aq, Bk0, Bk1, Bk2, Bk3;
+                simdgroup_load(Aq,  &Q_tg[sg * 8u][dk], 32);
+                simdgroup_load(Bk0, &KV_tg[dk][0],  32);
+                simdgroup_load(Bk1, &KV_tg[dk][8],  32);
+                simdgroup_load(Bk2, &KV_tg[dk][16], 32);
+                simdgroup_load(Bk3, &KV_tg[dk][24], 32);
+                simdgroup_multiply_accumulate(S0, Aq, Bk0, S0);
+                simdgroup_multiply_accumulate(S1, Aq, Bk1, S1);
+                simdgroup_multiply_accumulate(S2, Aq, Bk2, S2);
+                simdgroup_multiply_accumulate(S3, Aq, Bk3, S3);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Read-only pass on m_tg (ZERO data race across simdgroups!)
-        for (uint qt = 0u; qt < t_cnt; ++qt) {
-            if (kv <= p.base_kv + t0 + qt) {
-                for (uint qg = 0u; qg < 8u; ++qg) {
-                    uint qi = qt * 8u + qg;
-                    float dot = (sg_sums[qi][0] + sg_sums[qi][1] + sg_sums[qi][2] + sg_sums[qi][3]
-                               + sg_sums[qi][4] + sg_sums[qi][5] + sg_sums[qi][6] + sg_sums[qi][7]) * p.scale;
-                    float old_m = m_tg[qi];
-                    float new_m = max(old_m, dot);
-                    float alpha = exp(old_m - new_m);
-                    float prob = exp(dot - new_m);
-                    acc[qi] = fma(acc[qi], alpha, prob * v_d);
-                }
+        simdgroup_store(S0, &P_tg[sg * 8u][0],  32);
+        simdgroup_store(S1, &P_tg[sg * 8u][8],  32);
+        simdgroup_store(S2, &P_tg[sg * 8u][16], 32);
+        simdgroup_store(S3, &P_tg[sg * 8u][24], 32);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        // ---- Phase 2: Online Softmax (simdgroup-local, ZERO cross-SG barriers!) ----
+        bool kv_valid = valid_tok && (lane < kv_cnt) && (kv0 + lane <= kv_limit);
+        for (uint r = 0u; r < 8u; ++r) {
+            float s = kv_valid ? (P_tg[sg * 8u + r][lane] * p.scale) : -INFINITY;
+            float rmax = simd_max(s);
+            float new_m = max(m_reg[r], rmax);
+            float alpha = (m_reg[r] == -INFINITY) ? 0.0f : exp(m_reg[r] - new_m);
+            float prob = (kv_valid && new_m > -INFINITY) ? exp(s - new_m) : 0.0f;
+            float rsum = simd_sum(prob);
+            l_reg[r] = l_reg[r] * alpha + rsum;
+            m_reg[r] = new_m;
+            P_tg[sg * 8u + r][lane] = prob;
+            if (lane == r) {
+                A_diag[sg][r][r] = alpha;
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Parallel update of all 32 (m_tg, l_tg) in 1 simdgroup!
-        if (tid < 32u) {
-            uint qt = tid >> 3;
-            if (qt < t_cnt && kv <= p.base_kv + t0 + qt) {
-                float dot = (sg_sums[tid][0] + sg_sums[tid][1] + sg_sums[tid][2] + sg_sums[tid][3]
-                           + sg_sums[tid][4] + sg_sums[tid][5] + sg_sums[tid][6] + sg_sums[tid][7]) * p.scale;
-                float old_m = m_tg[tid];
-                float new_m = max(old_m, dot);
-                float alpha = exp(old_m - new_m);
-                float prob = exp(dot - new_m);
-                l_tg[tid] = fma(l_tg[tid], alpha, prob);
-                m_tg[tid] = new_m;
+        simdgroup_float8x8 A_scale, P0, P1, P2, P3;
+        simdgroup_load(A_scale, &A_diag[sg][0][0], 8);
+        simdgroup_load(P0, &P_tg[sg * 8u][0],  32);
+        simdgroup_load(P1, &P_tg[sg * 8u][8],  32);
+        simdgroup_load(P2, &P_tg[sg * 8u][16], 32);
+        simdgroup_load(P3, &P_tg[sg * 8u][24], 32);
+
+        // ---- Phase 3: O = diag(alpha) * O + P @ V ----
+        for (uint di = 0u; di < 8u; ++di) {
+            uint d0 = di * 32u;
+            uint v_base = (kv0 + ld_row) * 512u + kvh * 256u + d0 + ld_col;
+            for (uint j = 0u; j < 8u; ++j) {
+                KV_tg[ld_row][ld_col + j] = kv_ld_valid ? v_all[v_base + j] : 0.0f;
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            uint o_base = di * 4u;
+            simdgroup_multiply(O[o_base + 0u], A_scale, O[o_base + 0u]);
+            simdgroup_multiply(O[o_base + 1u], A_scale, O[o_base + 1u]);
+            simdgroup_multiply(O[o_base + 2u], A_scale, O[o_base + 2u]);
+            simdgroup_multiply(O[o_base + 3u], A_scale, O[o_base + 3u]);
+
+            simdgroup_float8x8 V0, V1, V2, V3;
+            simdgroup_load(V0, &KV_tg[0][0],  32);
+            simdgroup_load(V1, &KV_tg[0][8],  32);
+            simdgroup_load(V2, &KV_tg[0][16], 32);
+            simdgroup_load(V3, &KV_tg[0][24], 32);
+            simdgroup_multiply_accumulate(O[o_base + 0u], P0, V0, O[o_base + 0u]);
+            simdgroup_multiply_accumulate(O[o_base + 1u], P0, V1, O[o_base + 1u]);
+            simdgroup_multiply_accumulate(O[o_base + 2u], P0, V2, O[o_base + 2u]);
+            simdgroup_multiply_accumulate(O[o_base + 3u], P0, V3, O[o_base + 3u]);
+
+            simdgroup_load(V0, &KV_tg[8][0],  32);
+            simdgroup_load(V1, &KV_tg[8][8],  32);
+            simdgroup_load(V2, &KV_tg[8][16], 32);
+            simdgroup_load(V3, &KV_tg[8][24], 32);
+            simdgroup_multiply_accumulate(O[o_base + 0u], P1, V0, O[o_base + 0u]);
+            simdgroup_multiply_accumulate(O[o_base + 1u], P1, V1, O[o_base + 1u]);
+            simdgroup_multiply_accumulate(O[o_base + 2u], P1, V2, O[o_base + 2u]);
+            simdgroup_multiply_accumulate(O[o_base + 3u], P1, V3, O[o_base + 3u]);
+
+            simdgroup_load(V0, &KV_tg[16][0],  32);
+            simdgroup_load(V1, &KV_tg[16][8],  32);
+            simdgroup_load(V2, &KV_tg[16][16], 32);
+            simdgroup_load(V3, &KV_tg[16][24], 32);
+            simdgroup_multiply_accumulate(O[o_base + 0u], P2, V0, O[o_base + 0u]);
+            simdgroup_multiply_accumulate(O[o_base + 1u], P2, V1, O[o_base + 1u]);
+            simdgroup_multiply_accumulate(O[o_base + 2u], P2, V2, O[o_base + 2u]);
+            simdgroup_multiply_accumulate(O[o_base + 3u], P2, V3, O[o_base + 3u]);
+
+            simdgroup_load(V0, &KV_tg[24][0],  32);
+            simdgroup_load(V1, &KV_tg[24][8],  32);
+            simdgroup_load(V2, &KV_tg[24][16], 32);
+            simdgroup_load(V3, &KV_tg[24][24], 32);
+            simdgroup_multiply_accumulate(O[o_base + 0u], P3, V0, O[o_base + 0u]);
+            simdgroup_multiply_accumulate(O[o_base + 1u], P3, V1, O[o_base + 1u]);
+            simdgroup_multiply_accumulate(O[o_base + 2u], P3, V2, O[o_base + 2u]);
+            simdgroup_multiply_accumulate(O[o_base + 3u], P3, V3, O[o_base + 3u]);
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    for (uint qt = 0u; qt < t_cnt; ++qt) {
-        uint tok = t0 + qt;
-        for (uint qg = 0u; qg < 8u; ++qg) {
-            uint qi = qt * 8u + qg;
-            uint h = kvh * 8u + qg;
-            uint o_idx = tok * 4096u + h * 256u + tid;
-            float sig_g = 1.0f / (1.0f + exp(-gate_all[o_idx]));
-            out_all[o_idx] = (acc[qi] / l_tg[qi]) * sig_g;
+    // ---- Final Epilogue: normalize by l_reg[r] and apply sigmoid(gate) ----
+    for (uint di = 0u; di < 8u; ++di) {
+        uint o_base = di * 4u;
+        simdgroup_store(O[o_base + 0u], &P_tg[sg * 8u][0],  32);
+        simdgroup_store(O[o_base + 1u], &P_tg[sg * 8u][8],  32);
+        simdgroup_store(O[o_base + 2u], &P_tg[sg * 8u][16], 32);
+        simdgroup_store(O[o_base + 3u], &P_tg[sg * 8u][24], 32);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (valid_tok) {
+            uint d0 = di * 32u + lane;
+            for (uint r = 0u; r < 8u; ++r) {
+                uint h = kvh * 8u + r;
+                uint o_idx = tok * 4096u + h * 256u + d0;
+                float sig_g = 1.0f / (1.0f + exp(-gate_all[o_idx]));
+                out_all[o_idx] = (P_tg[sg * 8u + r][lane] / l_reg[r]) * sig_g;
+            }
         }
     }
 }
@@ -2406,13 +2511,13 @@ struct FullAttnPrepParams {
 };
 
 kernel void full_attn_qkv_rope_append(
-    device const float* qkv [[buffer(0)]],        // [16 * 512] interleaved (Q[256], gate[256])
-    device const float* k_in [[buffer(1)]],       // [2 * 256]
-    device const float* v_in [[buffer(2)]],       // [2 * 256]
+    device const float* qkv [[buffer(0)]],        // [M, 16 * 512] interleaved (Q[256], gate[256])
+    device const float* k_in [[buffer(1)]],       // [M, 2 * 256]
+    device const float* v_in [[buffer(2)]],       // [M, 2 * 256]
     device const bfloat* q_norm_w [[buffer(3)]],  // [256]
     device const bfloat* k_norm_w [[buffer(4)]],  // [256]
-    device float* q_out [[buffer(5)]],            // [16 * 256]
-    device float* gate_out [[buffer(6)]],         // [16 * 256]
+    device float* q_out [[buffer(5)]],            // [M, 16 * 256]
+    device float* gate_out [[buffer(6)]],         // [M, 16 * 256]
     device float* k_cache [[buffer(7)]],          // [cap, 512]
     device float* v_cache [[buffer(8)]],          // [cap, 512]
     constant FullAttnPrepParams& p [[buffer(9)]],
@@ -2420,15 +2525,20 @@ kernel void full_attn_qkv_rope_append(
     uint3 tgid [[threadgroup_position_in_grid]]
 ) {
     uint hid = tgid.x;
+    uint t = tgid.y;
+    uint pos = p.pos + t;
+    uint kv_idx = p.kv_idx + t;
     bool is_q = (hid < 16u);
     float val;
     if (is_q) {
-        val = qkv[hid * 512u + tid];
-        gate_out[hid * 256u + tid] = qkv[hid * 512u + 256u + tid];
+        uint qkv_off = t * 8192u + hid * 512u + tid;
+        val = qkv[qkv_off];
+        gate_out[t * 4096u + hid * 256u + tid] = qkv[qkv_off + 256u];
     } else {
         uint kvh = hid - 16u;
-        val = k_in[kvh * 256u + tid];
-        v_cache[p.kv_idx * 512u + kvh * 256u + tid] = v_in[kvh * 256u + tid];
+        uint kv_in_off = t * 512u + kvh * 256u + tid;
+        val = k_in[kv_in_off];
+        v_cache[kv_idx * 512u + kvh * 256u + tid] = v_in[kv_in_off];
     }
 
     float ss = simd_sum(val * val);
@@ -2453,7 +2563,7 @@ kernel void full_attn_qkv_rope_append(
     if (tid < 64u) {
         uint i = (tid < 32u) ? tid : (tid - 32u);
         float freq = 1.0f / pow(p.rope_theta, float(2u * i) * (1.0f / 64.0f));
-        float ang = float(p.pos) * freq;
+        float ang = float(pos) * freq;
         float sn = sin(ang);
         float cs = cos(ang);
         float x0 = rope_tmp[i];
@@ -2462,10 +2572,10 @@ kernel void full_attn_qkv_rope_append(
     }
 
     if (is_q) {
-        q_out[hid * 256u + tid] = out_v;
+        q_out[t * 4096u + hid * 256u + tid] = out_v;
     } else {
         uint kvh = hid - 16u;
-        k_cache[p.kv_idx * 512u + kvh * 256u + tid] = out_v;
+        k_cache[kv_idx * 512u + kvh * 256u + tid] = out_v;
     }
 }
 

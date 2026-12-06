@@ -2636,6 +2636,13 @@ impl Qwen4PhotonEngine {
                         o_proj,
                     } => {
                         let tp = Instant::now();
+                        let cache = attn_caches.get_mut(&(pass, l)).unwrap();
+                        let gkv = gpu_kv_states.get_mut(&(pass, l)).unwrap();
+                        let base_kv = cache.sync_to_gpu(&self.gpu, gkv)?;
+                        gkv.ensure_capacity(&self.gpu, base_kv + m, base_kv)?;
+
+                        // Single zero-stall CommandBuffer: QKV proj -> GPU RMSNorm+RoPE+KV append ->
+                        // Hardware simdgroup_float8x8 FlashAttention-2 -> O proj -> HC write -> MoE shared!
                         let cmd = self.gpu.new_command_buffer()?;
                         let enc = cmd.compute_command_encoder_no_fence();
                         self.encode_hc_read_batch_gpu(&enc, layer.hc_attn, pf, m);
@@ -2690,21 +2697,26 @@ impl Qwen4PhotonEngine {
                             v_proj.n,
                             m,
                         );
-                        enc.end_encoding();
-                        cmd.commit();
-                        cmd.wait_until_completed();
-
-                        // Causal PHOTON hierarchical KV-cache FlashAttention on Metal GPU (zero realloc!)
-                        let cache = attn_caches.get_mut(&(pass, l)).unwrap();
-                        let gkv = gpu_kv_states.get_mut(&(pass, l)).unwrap();
-                        let base_kv = self.prepare_full_attn_kv_gpu(
-                            q_norm, k_norm, start_pos, m, mode, cache, gkv, pf,
-                        )?;
-
-                        let cmd2 = self.gpu.new_command_buffer()?;
-                        let enc2 = cmd2.compute_command_encoder_no_fence();
+                        self.gpu.encode_full_attn_qkv_rope_batch(
+                            &enc,
+                            &pf.qkv,
+                            &pf.k_512,
+                            &pf.v_512,
+                            &self.trunk.buf,
+                            q_norm,
+                            k_norm,
+                            &pf.z,
+                            &pf.gdn_y,
+                            &gkv.k_buf,
+                            &gkv.v_buf,
+                            start_pos,
+                            base_kv,
+                            m,
+                            RMS_EPS,
+                            ROPE_THETA,
+                        );
                         self.gpu.encode_full_attn_prefill(
-                            &enc2,
+                            &enc,
                             &pf.z,
                             &pf.gdn_y,
                             &gkv.k_buf,
@@ -2715,7 +2727,7 @@ impl Qwen4PhotonEngine {
                             1.0 / (FULL_HEAD_DIM as f32).sqrt(),
                         );
                         self.gpu.encode_stq_spec1_prefill(
-                            &enc2,
+                            &enc,
                             &pf.x_in,
                             &pf.sc,
                             &self.trunk_stq.buf,
@@ -2732,16 +2744,36 @@ impl Qwen4PhotonEngine {
                             m,
                         );
                         self.gpu.encode_hc_write_batch(
-                            &enc2,
+                            &enc,
                             &pf.stream4,
                             &pf.out_2048,
                             &pf.hc_inj,
                             m,
                         );
-                        self.encode_moe_shared_batch_gpu(&enc2, layer, pf, m);
-                        enc2.end_encoding();
-                        cmd2.commit();
-                        cmd2.wait_until_completed();
+                        self.encode_moe_shared_batch_gpu(&enc, layer, pf, m);
+                        enc.end_encoding();
+                        cmd.commit();
+                        cmd.wait_until_completed();
+
+                        // Mirror only the M newly appended post-RoPE (k, v) entries into FullAttnCache
+                        // so PHOTON H3 compression & MmapSysPrefixCache stay exact.
+                        let k_new =
+                            MetalGpuContext::read_f32_at(&gkv.k_buf, base_kv * 512, m * 512);
+                        let v_new =
+                            MetalGpuContext::read_f32_at(&gkv.v_buf, base_kv * 512, m * 512);
+                        let mut any_compressed = false;
+                        for t in 0..m {
+                            if cache.append(
+                                &k_new[t * 512..(t + 1) * 512],
+                                &v_new[t * 512..(t + 1) * 512],
+                                mode,
+                            ) {
+                                any_compressed = true;
+                            }
+                        }
+                        if !any_compressed {
+                            cache.gpu_dirty_from = cache.len();
+                        }
                         t_full += tp.elapsed().as_secs_f64() * 1000.0;
                     }
                 }
@@ -5068,6 +5100,101 @@ mod diag_tests {
             ms256,
             256.0 / (ms256 / 1000.0),
             12000.0 / (256.0 / (ms256 / 1000.0)),
+        );
+        drop(rt);
+    }
+
+    #[test]
+    #[ignore]
+    fn diag_prefill_profile_40l() {
+        let dir = PathBuf::from("/Users/mio/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw");
+        if !dir.exists() {
+            return;
+        }
+        let eng = Qwen4PhotonEngine::load(&dir, None).expect("load 40L base Qwen4-35B");
+        eng.set_active_top_k(6);
+        let mode = ExecutionMode::default_recgen();
+
+        let mut rt = eng.runtime.lock().unwrap();
+        let RuntimeState {
+            ref scratch,
+            ref prefill,
+            ref gdn_states,
+            ref mut gpu_kv_states,
+            ..
+        } = *rt;
+
+        // Warm up once at M=64 so Metal shader caches & page tables are resident
+        for gs in gdn_states.values() {
+            MetalGpuContext::zero_bytes(&gs.conv_buf, 4 * GDN_CONV_DIM * 4);
+            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 4);
+        }
+        let mut attn = HashMap::new();
+        for l in 0..NUM_LAYERS {
+            if is_full_attn(l) {
+                attn.insert((0usize, l), FullAttnCache::new());
+            }
+        }
+        let mut ple = PleState::new(eng.eos_token_id);
+        let warm_ids: Vec<u32> = (100u32..164u32).collect();
+        let _ = eng
+            .prefill_chunk_gpu(
+                &warm_ids,
+                0,
+                false,
+                mode,
+                scratch,
+                prefill,
+                &mut ple,
+                gdn_states,
+                gpu_kv_states,
+                &mut attn,
+            )
+            .unwrap();
+
+        // Now simulate a realistic 8,192-token prefill in 32 chunks of M=256 and print profile at key positions
+        for gs in gdn_states.values() {
+            MetalGpuContext::zero_bytes(&gs.conv_buf, 4 * GDN_CONV_DIM * 4);
+            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 4);
+        }
+        attn.clear();
+        for l in 0..NUM_LAYERS {
+            if is_full_attn(l) {
+                attn.insert((0usize, l), FullAttnCache::new());
+            }
+        }
+        ple = PleState::new(eng.eos_token_id);
+        let chunk_ids: Vec<u32> = (200u32..456u32).collect();
+        let t_total = Instant::now();
+        for c in 0..17usize {
+            let start_pos = c * 256;
+            let tc = Instant::now();
+            eng.prefill_chunk_gpu(
+                &chunk_ids,
+                start_pos,
+                false,
+                mode,
+                scratch,
+                prefill,
+                &mut ple,
+                gdn_states,
+                gpu_kv_states,
+                &mut attn,
+            )
+            .unwrap();
+            let ms = tc.elapsed().as_secs_f64() * 1000.0;
+            if c == 0 || c == 3 || c == 7 || c == 15 || c == 16 {
+                let kv_len = attn.get(&(0, 3)).map(|a| a.len()).unwrap_or(0);
+                println!(
+                    "CHUNK c={c:2} pos={start_pos:5} kv_len={kv_len:4} | chunk_ms={ms:7.1}ms ({:5.1} tok/s)",
+                    256.0 / (ms / 1000.0)
+                );
+            }
+        }
+        let tot_s = t_total.elapsed().as_secs_f64();
+        println!(
+            "TOTAL 4352 tokens in {tot_s:.2}s ({:.1} eff tok/s)",
+            4352.0 / tot_s
         );
         drop(rt);
     }

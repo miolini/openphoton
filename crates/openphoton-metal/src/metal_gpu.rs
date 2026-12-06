@@ -1837,7 +1837,7 @@ impl MetalGpuContext {
                 depth: 1,
             },
             MTLSize {
-                width: 256,
+                width: 128,
                 height: 1,
                 depth: 1,
             },
@@ -2186,6 +2186,57 @@ impl MetalGpuContext {
     }
 
     /// Encodes zero-flush single-token Full-Attention Q/K RMSNorm + partial RoPE + direct KV append!
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_full_attn_qkv_rope_batch(
+        &self,
+        enc: &ComputeCommandEncoder,
+        qkv_buf: &Buffer,
+        k_in_buf: &Buffer,
+        v_in_buf: &Buffer,
+        trunk_buf: &Buffer,
+        q_norm_off: usize,
+        k_norm_off: usize,
+        q_out_buf: &Buffer,
+        gate_out_buf: &Buffer,
+        k_cache_buf: &Buffer,
+        v_cache_buf: &Buffer,
+        start_pos: usize,
+        base_kv: usize,
+        m: usize,
+        eps: f32,
+        rope_theta: f32,
+    ) {
+        let pp = FullAttnPrepParams {
+            pos: start_pos as u32,
+            kv_idx: base_kv as u32,
+            eps,
+            rope_theta,
+        };
+        enc.set_compute_pipeline_state(&self.pipe_full_attn_prep);
+        enc.set_input_buffer(0, Some(qkv_buf), 0);
+        enc.set_input_buffer(1, Some(k_in_buf), 0);
+        enc.set_input_buffer(2, Some(v_in_buf), 0);
+        enc.set_input_buffer(3, Some(trunk_buf), q_norm_off);
+        enc.set_input_buffer(4, Some(trunk_buf), k_norm_off);
+        enc.set_output_buffer(5, Some(q_out_buf), 0);
+        enc.set_output_buffer(6, Some(gate_out_buf), 0);
+        enc.set_output_buffer(7, Some(k_cache_buf), 0);
+        enc.set_output_buffer(8, Some(v_cache_buf), 0);
+        enc.set_bytes(9, &pp);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 18,
+                height: m,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn encode_full_attn_qkv_rope_append(
         &self,
