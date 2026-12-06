@@ -6,6 +6,16 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 40: `M=512` Prefill Chunking + `M_tile=16` MoE STQ Kernel + GPU `slot_tok` Gather (Prefill Step 2)
+- **Summary:**
+  - Increased `MAX_PREFILL_CHUNK` from `256 -> 512` (`crates/openphoton-metal/src/qwen4_gpu.rs`), amortizing all 40 layers' ~12.1 GB Switch-MoE 3-bit STQ expert weight reads over 2× more tokens (~12 slots/expert at `top_k=6`).
+  - Widened `moe_batch_pair1_p16` (`crates/openphoton-metal/src/kernels.metal`) from `M_tile=8 -> M_tile=16` (`N_tile=64`, reusing `w_tiles[4][16][16]` for zero-extra-barrier epilogue staging), unpacking each expert's STQ trellis weights once for up to 16 tokens instead of twice.
+  - Added GPU `slot_tok` gather directly inside `moe_batch_prerot` (eliminating `x_in` CPU read and ~960 MB/chunk `exp_x` CPU→GPU memcpy in `run_moe_experts_batch_gpu`).
+- **Verification:**
+  - `diag_qwen4_batched_prefill_parity`: exact top-1 match (`" Paris"`), **`max_diff = 0.00003`**.
+  - `diag_prefill_profile_40l` (`M=512`, `4,608` tokens): sustained **`195.3–199.6 tok/s`** (`~2.58s` per 512 tokens across `pos=1024..4096`), with `moe_gpu` cut **`1.58×`** (`1,360 -> 861 ms` per 512 tok), `moe_cpu` cut **`4.36×`** (`120 -> 27.5 ms`), and `full+sh` cut **`4.40×`** (`1,958 -> 445 ms`).
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **31 tests passed**, 0 warnings.
+
 ### [2026-12-05] Task 39: Hardware `simdgroup_float8x8` FlashAttention-2 Prefill + Batched GPU QKV RoPE (Prefill Step 1)
 - **Summary:**
   - Profiled the 40-layer `Qwen4-35B-A3B` prefill stage (`diag_prefill_profile_40l`, `M=256`, `top_k=6`, `C_1=4`) and found `full+sh` scaling at `+0.65 ms/KV` (`241 ms` at `kv=256` -> `979 ms` at `kv=1,392` -> `~2,480 ms` at `kv=3,650`, 65% of total 12.8k prefill time) due to scalar 1-KV-per-iter `full_attn_prefill_gpu` and CPU `prepare_full_attn_kv_gpu`.

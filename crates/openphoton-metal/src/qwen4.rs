@@ -3797,7 +3797,6 @@ impl Qwen4PhotonEngine {
         m: usize,
     ) -> Result<f64, String> {
         let router_all = MetalGpuContext::read_f32(&pf.router_256, m * NUM_EXPERTS);
-        let x_all = MetalGpuContext::read_f32(&pf.x_in, m * HIDDEN);
 
         let ak = self.active_top_k();
         // Route all M tokens (top-ak softmax, matching router_topk8_softmax) & bucket by expert_id
@@ -3832,11 +3831,11 @@ impl Qwen4PhotonEngine {
             }
         }
 
-        // Pack expert inputs contiguously by expert_id + build GPU ActiveExpert, slot_expert & scatter tables
+        // Build tiny GPU index tables only (ZERO CPU x_in read / exp_x 960 MB/chunk memcpy!)
         let total_slots = m * ak;
-        let mut exp_x_host = vec![0.0f32; total_slots * HIDDEN];
         let mut active: Vec<ActiveExpert> = Vec::with_capacity(NUM_EXPERTS);
         let mut slot_expert: Vec<u32> = Vec::with_capacity(total_slots);
+        let mut slot_tok: Vec<u32> = Vec::with_capacity(total_slots);
         let mut tok_slots_host = vec![0u32; total_slots];
         let mut tok_weights_host = vec![0.0f32; total_slots];
         let mut tok_fill = vec![0usize; m];
@@ -3848,9 +3847,8 @@ impl Qwen4PhotonEngine {
             }
             let slot_start = slot;
             for &(t, w) in items {
-                exp_x_host[slot * HIDDEN..(slot + 1) * HIDDEN]
-                    .copy_from_slice(&x_all[t * HIDDEN..(t + 1) * HIDDEN]);
                 slot_expert.push(eid as u32);
+                slot_tok.push(t as u32);
                 let k_idx = tok_fill[t];
                 tok_slots_host[t * ak + k_idx] = slot as u32;
                 tok_weights_host[t * ak + k_idx] = w;
@@ -3865,13 +3863,13 @@ impl Qwen4PhotonEngine {
                 _pad: 0,
             });
         }
-        MetalGpuContext::write_f32(&pf.exp_x, &exp_x_host);
         MetalGpuContext::write_slice(&pf.active_experts, &active);
         MetalGpuContext::write_slice(&pf.slot_expert, &slot_expert);
+        MetalGpuContext::write_slice(&pf.slot_tok, &slot_tok);
         MetalGpuContext::write_slice(&pf.tok_slots, &tok_slots_host);
         MetalGpuContext::write_f32(&pf.tok_weights, &tok_weights_host);
 
-        // Launch ALL active experts + GPU scatter-add + HC write in ONE CommandBuffer (ZERO CPU stream4/exp_out copy!)
+        // Launch ALL active experts (GPU gather + M_tile=16 STQ GEMM) + scatter-add + HC write in ONE CommandBuffer!
         let exp_buf = &self.expert_shards[layer_idx].buf;
         let exp_tbl = &self.expert_tables[layer_idx];
         let _ = layer;
@@ -3880,11 +3878,12 @@ impl Qwen4PhotonEngine {
         let enc = cmd.compute_command_encoder_no_fence();
         self.gpu.encode_moe_batch_proj(
             &enc,
-            &pf.exp_x,
+            &pf.x_in,
             exp_buf,
             exp_tbl,
             &pf.active_experts,
             &pf.slot_expert,
+            &pf.slot_tok,
             &pf.exp_sc,
             &pf.exp_y_raw,
             &pf.exp_gate,
@@ -3897,11 +3896,12 @@ impl Qwen4PhotonEngine {
         );
         self.gpu.encode_moe_batch_proj(
             &enc,
-            &pf.exp_x,
+            &pf.x_in,
             exp_buf,
             exp_tbl,
             &pf.active_experts,
             &pf.slot_expert,
+            &pf.slot_tok,
             &pf.exp_sc,
             &pf.exp_y_raw,
             &pf.exp_up,
@@ -3929,6 +3929,7 @@ impl Qwen4PhotonEngine {
             exp_tbl,
             &pf.active_experts,
             &pf.slot_expert,
+            &pf.slot_tok,
             &pf.exp_sc,
             &pf.exp_y_raw,
             &pf.exp_out,
@@ -5164,10 +5165,10 @@ mod diag_tests {
             }
         }
         ple = PleState::new(eng.eos_token_id);
-        let chunk_ids: Vec<u32> = (200u32..456u32).collect();
+        let chunk_ids: Vec<u32> = (200u32..712u32).collect();
         let t_total = Instant::now();
-        for c in 0..17usize {
-            let start_pos = c * 256;
+        for c in 0..9usize {
+            let start_pos = c * 512;
             let tc = Instant::now();
             eng.prefill_chunk_gpu(
                 &chunk_ids,
@@ -5183,18 +5184,16 @@ mod diag_tests {
             )
             .unwrap();
             let ms = tc.elapsed().as_secs_f64() * 1000.0;
-            if c == 0 || c == 3 || c == 7 || c == 15 || c == 16 {
-                let kv_len = attn.get(&(0, 3)).map(|a| a.len()).unwrap_or(0);
-                println!(
-                    "CHUNK c={c:2} pos={start_pos:5} kv_len={kv_len:4} | chunk_ms={ms:7.1}ms ({:5.1} tok/s)",
-                    256.0 / (ms / 1000.0)
-                );
-            }
+            let kv_len = attn.get(&(0, 3)).map(|a| a.len()).unwrap_or(0);
+            println!(
+                "CHUNK c={c:2} pos={start_pos:5} kv_len={kv_len:4} | chunk_ms={ms:7.1}ms ({:5.1} tok/s)",
+                512.0 / (ms / 1000.0)
+            );
         }
         let tot_s = t_total.elapsed().as_secs_f64();
         println!(
-            "TOTAL 4352 tokens in {tot_s:.2}s ({:.1} eff tok/s)",
-            4352.0 / tot_s
+            "TOTAL 4608 tokens in {tot_s:.2}s ({:.1} eff tok/s)",
+            4608.0 / tot_s
         );
         drop(rt);
     }

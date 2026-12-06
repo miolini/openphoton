@@ -1727,6 +1727,7 @@ impl MetalGpuContext {
         exp_table_buf: &Buffer,
         active_buf: &Buffer,
         slot_expert_buf: &Buffer,
+        slot_tok_buf: &Buffer,
         sc_all_buf: &Buffer,
         y_raw_all_buf: &Buffer,
         y_out_all_buf: &Buffer,
@@ -1750,6 +1751,7 @@ impl MetalGpuContext {
         enc.set_input_buffer(3, Some(slot_expert_buf), 0);
         enc.set_output_buffer(4, Some(sc_all_buf), 0);
         enc.set_bytes(5, &mp);
+        enc.set_input_buffer(6, Some(slot_tok_buf), 0);
         enc.dispatch_thread_groups(
             MTLSize {
                 width: in_dim / 128,
@@ -1773,7 +1775,7 @@ impl MetalGpuContext {
         enc.dispatch_thread_groups(
             MTLSize {
                 width: out_dim / 64,
-                height: max_cnt.div_ceil(8),
+                height: max_cnt.div_ceil(16),
                 depth: num_active,
             },
             MTLSize {

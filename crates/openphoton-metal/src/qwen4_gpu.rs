@@ -539,8 +539,8 @@ impl GpuScratch {
 }
 
 /// Maximum number of prompt tokens processed in a single batched GPU prefill chunk.
-/// 256 tokens gives 16x dense weight-read reduction and ~8x Switch-MoE expert reuse with ~105 MB scratch.
-pub const MAX_PREFILL_CHUNK: usize = 256;
+/// 512 tokens amortizes 40-layer Switch-MoE 3-bit STQ expert weight reads (~12 GB) over 2x more tokens (~12 slots/expert).
+pub const MAX_PREFILL_CHUNK: usize = 512;
 
 /// Pre-allocated Metal shared scratch buffers for batched GPU prompt prefill (`M <= MAX_PREFILL_CHUNK`).
 pub struct PrefillScratch {
@@ -581,6 +581,7 @@ pub struct PrefillScratch {
     /// and GPU scatter-add tables (`tok_slots [M * 8]` u32, `tok_weights [M * 8]` f32).
     pub active_experts: Buffer,
     pub slot_expert: Buffer,
+    pub slot_tok: Buffer,
     pub tok_slots: Buffer,
     pub tok_weights: Buffer,
     /// Batched `lm_head` (`[MAX_LM_BATCH, VOCAB_SIZE]` in-place) + 2-stage GPU argmax scratch!
@@ -631,6 +632,7 @@ impl PrefillScratch {
             exp_mid: gpu.alloc_shared(slots * EXPERT_INTER * 4)?,
             active_experts: gpu.alloc_shared(NUM_EXPERTS * 16)?,
             slot_expert: gpu.alloc_shared(slots * 4)?,
+            slot_tok: gpu.alloc_shared(slots * 4)?,
             tok_slots: gpu.alloc_shared(slots * 4)?,
             tok_weights: gpu.alloc_shared(slots * 4)?,
             lm_logits: gpu.alloc_shared(MAX_LM_BATCH * VOCAB_SIZE * 4)?,

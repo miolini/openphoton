@@ -1509,13 +1509,15 @@ struct MoeBatchParams {
 };
 
 // Grid: (in_dim / 128, total_slots, 1), TG: (128, 1, 1)
+// For proj_kind < 2 (gate/up), gathers directly from x_all[slot_tok[slot]] on GPU (ZERO CPU exp_x copy!).
 kernel void moe_batch_prerot(
-    device const float* x_all [[buffer(0)]],       // [total_slots, in_dim]
+    device const float* x_all [[buffer(0)]],       // [M, in_dim] for gate/up OR [total_slots, in_dim] for down
     device const uchar* exp_raw [[buffer(1)]],     // layer-{l}.safetensors
     device const ExpertMeta* table [[buffer(2)]],  // [256]
     device const uint* slot_expert [[buffer(3)]],  // [total_slots]
     device float* sc_all [[buffer(4)]],            // [total_slots, in_dim]
     constant MoeBatchParams& p [[buffer(5)]],
+    device const uint* slot_tok [[buffer(6)]],     // [total_slots] token index in 0..M-1
     uint tid [[thread_index_in_threadgroup]],
     uint3 tgid [[threadgroup_position_in_grid]]
 ) {
@@ -1527,16 +1529,16 @@ kernel void moe_batch_prerot(
     ulong suh_off = (p.proj_kind == 0u) ? em.gate_suh_off : ((p.proj_kind == 1u) ? em.up_suh_off : em.down_suh_off);
     device const half* suh = (device const half*)(exp_raw + suh_off);
 
+    uint src_row = (p.proj_kind < 2u) ? slot_tok[slot] : slot;
     uint idx = blk * 128u + tid;
     threadgroup float s_blk[128];
-    s_blk[tid] = x_all[slot * p.in_dim + idx] * float(suh[idx]);
+    s_blk[tid] = x_all[src_row * p.in_dim + idx] * float(suh[idx]);
     hadamard128_tg(s_blk, tid);
     sc_all[slot * p.in_dim + idx] = s_blk[tid];
 }
 
-// Grid: (out_dim / 64, (max_cnt + 7) / 8, num_active), TG: (128, 1, 1)
-// 1x4 simdgroup tiling (M_TILE=8, N_TILE=64): ALL 4 simdgroups compute 4 DIFFERENT 16-col output tiles!
-// 100% GPU simdgroup utilization even for ae.cnt <= 8 (up from 25%!), 4x fewer sc_tile loads!
+// Grid: (out_dim / 64, (max_cnt + 15) / 16, num_active), TG: (128, 1, 1)
+// 1x4 simdgroup tiling (M_TILE=16, N_TILE=64): unpacks STQ weights ONCE for up to 16 tokens/expert!
 kernel void moe_batch_pair1_p16(
     device const float* sc_all [[buffer(0)]],         // [total_slots, in_dim]
     device const uchar* exp_raw [[buffer(1)]],        // layer-{l}.safetensors
@@ -1548,10 +1550,10 @@ kernel void moe_batch_pair1_p16(
     uint3 tgid [[threadgroup_position_in_grid]]
 ) {
     uint tn_base = tgid.x * 4u;
-    uint m0 = tgid.y * 8u;
+    uint m0 = tgid.y * 16u;
     ActiveExpert ae = active[tgid.z];
     if (m0 >= ae.cnt) return;
-    uint m_cnt = min(8u, ae.cnt - m0);
+    uint m_cnt = min(16u, ae.cnt - m0);
     uint slot0 = ae.slot_start + m0;
 
     ExpertMeta em = table[ae.eid];
@@ -1577,15 +1579,19 @@ kernel void moe_batch_pair1_p16(
     uint ld_row = tid >> 4; // 0..7
     uint ld_col = tid & 15u;
 
-    threadgroup float sc_tile[8][16];
+    threadgroup float sc_tile[16][16];
     threadgroup float w_tiles[4][16][16];
 
-    simdgroup_float8x8 C0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 C1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 C00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 C01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 C10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 C11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    bool has_hi = (m_cnt > 8u);
 
     for (uint tk = 0u; tk < it; ++tk) {
         uint k_base = tk * 16u + ld_col;
-        sc_tile[ld_row][ld_col] = (ld_row < m_cnt) ? sc_all[(slot0 + ld_row) * p.in_dim + k_base] : 0.0f;
+        sc_tile[ld_row][ld_col]      = (ld_row < m_cnt) ? sc_all[(slot0 + ld_row) * p.in_dim + k_base] : 0.0f;
+        sc_tile[ld_row + 8u][ld_col] = (ld_row + 8u < m_cnt) ? sc_all[(slot0 + ld_row + 8u) * p.in_dim + k_base] : 0.0f;
 
         uint base_tile = (tk * ot + tn_base) * n;
         ushort cw0, cw1;
@@ -1605,22 +1611,34 @@ kernel void moe_batch_pair1_p16(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         simdgroup_float8x8 A0, A1, B00, B01, B10, B11;
-        simdgroup_load(A0, &sc_tile[0][0], 16);
-        simdgroup_load(A1, &sc_tile[0][8], 16);
         simdgroup_load(B00, &w_tiles[sg][0][0], 16);
         simdgroup_load(B01, &w_tiles[sg][0][8], 16);
         simdgroup_load(B10, &w_tiles[sg][8][0], 16);
         simdgroup_load(B11, &w_tiles[sg][8][8], 16);
-        simdgroup_multiply_accumulate(C0, A0, B00, C0);
-        simdgroup_multiply_accumulate(C1, A0, B01, C1);
-        simdgroup_multiply_accumulate(C0, A1, B10, C0);
-        simdgroup_multiply_accumulate(C1, A1, B11, C1);
+
+        simdgroup_load(A0, &sc_tile[0][0], 16);
+        simdgroup_load(A1, &sc_tile[0][8], 16);
+        simdgroup_multiply_accumulate(C00, A0, B00, C00);
+        simdgroup_multiply_accumulate(C01, A0, B01, C01);
+        simdgroup_multiply_accumulate(C00, A1, B10, C00);
+        simdgroup_multiply_accumulate(C01, A1, B11, C01);
+
+        if (has_hi) {
+            simdgroup_load(A0, &sc_tile[8][0], 16);
+            simdgroup_load(A1, &sc_tile[8][8], 16);
+            simdgroup_multiply_accumulate(C10, A0, B00, C10);
+            simdgroup_multiply_accumulate(C11, A0, B01, C11);
+            simdgroup_multiply_accumulate(C10, A1, B10, C10);
+            simdgroup_multiply_accumulate(C11, A1, B11, C11);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Reuse w_tiles[sg][0..8][0..16] to stage all 4 simdgroups simultaneously with ZERO extra barriers!
-    simdgroup_store(C0, &w_tiles[sg][0][0], 16);
-    simdgroup_store(C1, &w_tiles[sg][0][8], 16);
+    // Reuse w_tiles[sg][0..16][0..16] to stage ALL 16 rows x 4 simdgroups in ONE barrier!
+    simdgroup_store(C00, &w_tiles[sg][0][0], 16);
+    simdgroup_store(C01, &w_tiles[sg][0][8], 16);
+    simdgroup_store(C10, &w_tiles[sg][8][0], 16);
+    simdgroup_store(C11, &w_tiles[sg][8][8], 16);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (ld_row < m_cnt) {
@@ -1629,6 +1647,13 @@ kernel void moe_batch_pair1_p16(
         y_raw_all[row_off + 16u] = w_tiles[1][ld_row][ld_col];
         y_raw_all[row_off + 32u] = w_tiles[2][ld_row][ld_col];
         y_raw_all[row_off + 48u] = w_tiles[3][ld_row][ld_col];
+    }
+    if (ld_row + 8u < m_cnt) {
+        uint row_off = (slot0 + ld_row + 8u) * p.out_dim + tn_base * 16u + ld_col;
+        y_raw_all[row_off +  0u] = w_tiles[0][ld_row + 8u][ld_col];
+        y_raw_all[row_off + 16u] = w_tiles[1][ld_row + 8u][ld_col];
+        y_raw_all[row_off + 32u] = w_tiles[2][ld_row + 8u][ld_col];
+        y_raw_all[row_off + 48u] = w_tiles[3][ld_row + 8u][ld_col];
     }
 }
 
