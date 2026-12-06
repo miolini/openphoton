@@ -6,6 +6,14 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-06] Task 63 (100-Round Campaign — Phase 6, Rounds 51–60): Zero-Remaining `hadamard128_tg`, Prefill Pointer Strength Reduction, 1-Barrier `gdn_pre_conv_norm_batch` & Zero-Alloc Decode State (`max_diff = 0.00084`)
+- **Summary (Rounds 51–60 of 100):**
+  - **R51–R52:** Hardware `rotate()` in `moe_batch_pair1_p16` and tile-pointer strength reduction (`tile_ptr += tile_stride`) across `stq_spec1_prefill16`, `stq_pair1_prefill16`, and `moe_batch_pair1_p16`.
+  - **R53:** Vectorized `uchar4` weight dequant in `mlx_affine_8bit_prefill32` and `packed_ushort4` `bf16x4_to_f32x4` `dot()` + `exp2` SiLU + single-barrier dual `sg_q`/`sg_k` L2-norm in `gdn_pre_conv_norm_batch` (`3 -> 1` barriers).
+  - **R54–R55:** Upgraded all 4 remaining `hadamard128_tg` call sites (`stq_pair1_matmul`, `moe8_prerot`, `moe8_finish_ksplit`, `moe8_finish_up_swiglu_prerot`) to 2-barrier `hadamard128_reg` with barrier-hidden `svh`/`suh` preloads.
+  - **R56–R60:** Replaced per-token `Vec::with_capacity(16)` `deferred_kv_sync` with zero-alloc stack array `[(usize, usize, usize); 32]`; pre-allocated exact capacities for `recent`, `processed_ids`, and `full_text`; hoisted `has_stop_sequences`; skipped redundant `sync_to_gpu` calls on clean caches; and vectorized `FullAttnCache::append` chunk-averaging loop.
+- **Verification:** `fmt`, `clippy`, 32/32 workspace tests PASS; 72L parity `max_diff = 0.00084` (`" Paris"`).
+
 ### [2026-12-06] Task 62 (100-Round Campaign — Phase 5, Rounds 41–50): Prefill Pair1 Hoist, 2-Barrier `hadamard128_reg` Post-Had, Single-Read `hc_group_norm_batch` & `exp2` Prefill Epilogues (`max_diff = 0.00084`, `110.9 tok/s` 72L Prefill)
 - **Summary (Rounds 41–50 of 100):**
   - **R41–R42:** Hoisted `* 4096.0f` to epilogue + hardware `rotate()` in `stq_pair1_prefill16` (preserving exact `half_sum_scaled` in `stq_spec1_prefill16` for `<1e-3` FP16 subnormal parity).

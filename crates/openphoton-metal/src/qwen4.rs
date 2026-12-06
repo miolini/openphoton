@@ -382,10 +382,16 @@ impl FullAttnCache {
                             let mut avg_v = [0.0f32; Self::STRIDE];
                             for c in 0..chunk_size {
                                 let off = c * Self::STRIDE;
+                                let lk = &self.local_k[off..off + Self::STRIDE];
+                                let lv = &self.local_v[off..off + Self::STRIDE];
                                 for j in 0..Self::STRIDE {
-                                    avg_k[j] += self.local_k[off + j] * inv;
-                                    avg_v[j] += self.local_v[off + j] * inv;
+                                    avg_k[j] += lk[j];
+                                    avg_v[j] += lv[j];
                                 }
+                            }
+                            for j in 0..Self::STRIDE {
+                                avg_k[j] *= inv;
+                                avg_v[j] *= inv;
                             }
                             self.local_k.drain(..chunk_size * Self::STRIDE);
                             self.local_v.drain(..chunk_size * Self::STRIDE);
@@ -1644,8 +1650,10 @@ impl Qwen4PhotonEngine {
         }
 
         let mut rng = Rng::seed_from_u64(sampling.seed);
-        let mut recent: Vec<u32> = prompt_ids.to_vec();
-        let mut processed_ids: Vec<u32> = prompt_ids.to_vec();
+        let mut recent: Vec<u32> = Vec::with_capacity(prompt_ids.len() + max_new_tokens);
+        recent.extend_from_slice(prompt_ids);
+        let mut processed_ids: Vec<u32> = Vec::with_capacity(prompt_ids.len() + max_new_tokens);
+        processed_ids.extend_from_slice(prompt_ids);
         let mut next_tok = sample_next_token(
             last_logits.as_deref().ok_or("missing prefill logits")?,
             &recent,
@@ -1654,7 +1662,8 @@ impl Qwen4PhotonEngine {
         );
 
         let mut generated = Vec::with_capacity(max_new_tokens);
-        let mut full_text = String::new();
+        let mut full_text = String::with_capacity(max_new_tokens.min(4096) * 4);
+        let has_stop_sequences = sampling.stop_sequences.iter().any(|s| !s.is_empty());
         // O(1) incremental sliding-window detokenization (eliminates O(N^2) decode on long thinking runs!)
         let mut dec_anchor = 0usize;
         let mut dec_emitted = 0usize;
@@ -1687,14 +1696,16 @@ impl Qwen4PhotonEngine {
                 }
             }
 
-            // Check stop sequences
+            // Check stop sequences (skip loop entirely when none configured)
             let mut hit_stop = false;
-            for stop in &sampling.stop_sequences {
-                if !stop.is_empty() && full_text.ends_with(stop.as_str()) {
-                    let keep = full_text.len() - stop.len();
-                    full_text.truncate(keep);
-                    hit_stop = true;
-                    break;
+            if has_stop_sequences {
+                for stop in &sampling.stop_sequences {
+                    if !stop.is_empty() && full_text.ends_with(stop.as_str()) {
+                        let keep = full_text.len() - stop.len();
+                        full_text.truncate(keep);
+                        hit_stop = true;
+                        break;
+                    }
                 }
             }
             if hit_stop || generated.len() >= max_new_tokens {
@@ -1822,8 +1833,11 @@ impl Qwen4PhotonEngine {
         // the single zero-flush CommandBuffer so 100% of decode tokens run with ZERO mid-token stalls!
         for (&key, cache) in attn_caches.iter_mut() {
             if let Some(gkv) = gpu_kv_states.get_mut(&key) {
-                let cur = cache.sync_to_gpu(&self.gpu, gkv)?;
-                gkv.ensure_capacity(&self.gpu, cur + 1, cur)?;
+                let len = cache.len();
+                if cache.gpu_dirty_from != len || gkv.cap <= len {
+                    let cur = cache.sync_to_gpu(&self.gpu, gkv)?;
+                    gkv.ensure_capacity(&self.gpu, cur + 1, cur)?;
+                }
             }
         }
 
@@ -1865,15 +1879,17 @@ impl Qwen4PhotonEngine {
         };
 
         // Track Full-Attention layers updated on GPU without mid-token flush so we sync 2 KB
-        // back into CPU `FullAttnCache` once after the end-of-token CommandBuffer completes.
-        let mut deferred_kv_sync: Vec<(usize, usize, usize)> = Vec::with_capacity(16);
+        // back into CPU `FullAttnCache` once after the end-of-token CommandBuffer completes (zero heap alloc!).
+        let mut deferred_kv_sync = [(0usize, 0usize, 0usize); 32];
+        let mut deferred_kv_len = 0usize;
 
         // Helper to run a range of layers reusing `active` CommandBuffer
         let mut run_range = |pass: usize,
                              range: std::ops::Range<usize>,
                              ple_state: &mut PleState,
                              attn_caches: &mut HashMap<(usize, usize), FullAttnCache>,
-                             deferred_kv_sync: &mut Vec<(usize, usize, usize)>,
+                             deferred_kv_sync: &mut [(usize, usize, usize); 32],
+                             deferred_kv_len: &mut usize,
                              active: &mut Option<(
             candle_metal_kernels::metal::CommandBuffer,
             ComputeCommandEncoder,
@@ -2008,7 +2024,8 @@ impl Qwen4PhotonEngine {
                             // GQA Split-K FlashDecoding + o_proj + hc_write + MoE ALL in the SAME CommandBuffer!
                             let kv_idx = cache.len();
                             let kv_len = kv_idx + 1;
-                            deferred_kv_sync.push((pass, l, kv_idx));
+                            deferred_kv_sync[*deferred_kv_len] = (pass, l, kv_idx);
+                            *deferred_kv_len += 1;
                             let (_, ref enc) = active.as_ref().unwrap();
                             self.gpu.encode_full_attn_qkv_rope_append(
                                 enc,
@@ -2132,6 +2149,7 @@ impl Qwen4PhotonEngine {
             ple_state,
             attn_caches,
             &mut deferred_kv_sync,
+            &mut deferred_kv_len,
             &mut active,
         )?;
 
@@ -2166,6 +2184,7 @@ impl Qwen4PhotonEngine {
                     ple_state,
                     attn_caches,
                     &mut deferred_kv_sync,
+                    &mut deferred_kv_len,
                     &mut active,
                 )?;
                 if pass + 1 < num_passes {
@@ -2187,6 +2206,7 @@ impl Qwen4PhotonEngine {
             ple_state,
             attn_caches,
             &mut deferred_kv_sync,
+            &mut deferred_kv_len,
             &mut active,
         )?;
 
@@ -2210,7 +2230,11 @@ impl Qwen4PhotonEngine {
 
         if !compute_logits {
             flush(&mut active);
-            sync_deferred(&deferred_kv_sync, attn_caches, gpu_kv_states);
+            sync_deferred(
+                &deferred_kv_sync[..deferred_kv_len],
+                attn_caches,
+                gpu_kv_states,
+            );
             return Ok(());
         }
 
@@ -2240,7 +2264,11 @@ impl Qwen4PhotonEngine {
             );
         }
         flush(&mut active);
-        sync_deferred(&deferred_kv_sync, attn_caches, gpu_kv_states);
+        sync_deferred(
+            &deferred_kv_sync[..deferred_kv_len],
+            attn_caches,
+            gpu_kv_states,
+        );
 
         Ok(())
     }

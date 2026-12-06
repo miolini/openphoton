@@ -805,10 +805,10 @@ kernel void stq_pair1_matmul(
     }
 
     if (p.ksplit == 1u) {
-        threadgroup float y_blk[128];
-        y_blk[tid] = sum;
-        hadamard128_tg(y_blk, tid);
-        out_buf[m * p.out_dim + ob * 128u + tid] = y_blk[tid] * float(svh[ob * 128u + tid]);
+        float sv = float(svh[ob * 128u + tid]);
+        threadgroup float s0[128];
+        threadgroup float s1[128];
+        out_buf[m * p.out_dim + ob * 128u + tid] = hadamard128_reg(sum, tid, s0, s1) * sv;
     } else {
         out_buf[(m * p.ksplit + ks) * p.out_dim + ob * 128u + tid] = sum;
     }
@@ -2211,10 +2211,9 @@ kernel void moe8_prerot(
     device const float* x_ptr = (p.proj_kind < 2u) ? x_in : (x_in + slot * p.in_dim);
 
     uint idx = blk * 128u + tid;
-    threadgroup float s[128];
-    s[tid] = x_ptr[idx] * float(suh[idx]);
-    hadamard128_tg(s, tid);
-    exp_sc[slot * p.in_dim + idx] = s[tid];
+    threadgroup float s0[128];
+    threadgroup float s1[128];
+    exp_sc[slot * p.in_dim + idx] = hadamard128_reg(x_ptr[idx] * float(suh[idx]), tid, s0, s1);
 }
 
 // Parallel 8-expert Pair1-W16 STQ matmul: Grid (out_dim / 128, ksplit, 8), TG (128, 1, 1)
@@ -2446,14 +2445,14 @@ kernel void moe8_finish_ksplit(
     device const half* svh = (device const half*)(exp_raw + svh_off);
 
     uint col = ob * 128u + tid;
+    float sv = float(svh[col]);
     float sum = 0.0f;
     for (uint ks = 0u; ks < p.ksplit; ++ks) {
         sum += partials[(slot * p.ksplit + ks) * p.out_dim + col];
     }
-    threadgroup float y_blk[128];
-    y_blk[tid] = sum;
-    hadamard128_tg(y_blk, tid);
-    y_out[slot * p.out_dim + col] = y_blk[tid] * float(svh[col]);
+    threadgroup float s0[128];
+    threadgroup float s1[128];
+    y_out[slot * p.out_dim + col] = hadamard128_reg(sum, tid, s0, s1) * sv;
 }
 
 // Fused MoE gate+up prerot: Grid (in_dim / 128, active_k, 2), TG (128, 1, 1)
@@ -2661,19 +2660,18 @@ kernel void moe8_finish_up_swiglu_prerot(
     device const half* down_suh = (device const half*)(exp_raw + em.down_suh_off);
 
     uint col = ob * 128u + tid;
+    float usv = float(up_svh[col]);
+    float dsu = float(down_suh[col]);
+    float g = exp_gate[slot * p.out_dim + col];
     float sum = 0.0f;
     for (uint ks = 0u; ks < p.ksplit; ++ks) {
         sum += up_partials[(slot * p.ksplit + ks) * p.out_dim + col];
     }
-    threadgroup float blk[128];
-    blk[tid] = sum;
-    hadamard128_tg(blk, tid);
-    float u = blk[tid] * float(up_svh[col]);
-    float g = exp_gate[slot * p.out_dim + col];
+    threadgroup float s0[128];
+    threadgroup float s1[128];
+    float u = hadamard128_reg(sum, tid, s0, s1) * usv;
     float mid = (g / (1.0f + exp2(g * (-1.4426950408889634f)))) * u;
-    blk[tid] = mid * float(down_suh[col]);
-    hadamard128_tg(blk, tid);
-    down_sc[slot * p.out_dim + col] = blk[tid];
+    down_sc[slot * p.out_dim + col] = hadamard128_reg(mid * dsu, tid, s0, s1);
 }
 
 // Weighted accumulation of shared expert + 8 routed experts + hc_write directly into stream4!
@@ -2826,6 +2824,9 @@ kernel void stq_spec1_prefill16(
     simdgroup_float8x8 C3 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     UnpackIdx uidx = make_unpack_idx(p.n, tid);
+    device const ushort* tile_ptr0 = trellis + tn0 * p.n;
+    device const ushort* tile_ptr1 = trellis + tn1 * p.n;
+    uint tile_stride = ot * p.n;
 
     for (uint tk = 0u; tk < it; ++tk) {
         uint k_base = tk * 16u + ld_col;
@@ -2835,13 +2836,15 @@ kernel void stq_spec1_prefill16(
         sc_tile[ld_row + 24u][ld_col] = (ld_row + 24u < m_cnt) ? sc[(m0 + ld_row + 24u) * p.in_dim + k_base] : 0.0f;
 
         ushort cw0, cw1;
-        unpack_pair_fast(trellis + ((tk * ot + tn0) * p.n), uidx, cw0, cw1);
+        unpack_pair_fast(tile_ptr0, uidx, cw0, cw1);
         w_tile0[r0][c]      = half_sum_scaled((uint(cw0 & 0x7FFFu) * p.mult) & p.mask);
         w_tile0[r0 + 1u][c] = half_sum_scaled((uint(cw1 & 0x7FFFu) * p.mult) & p.mask);
 
-        unpack_pair_fast(trellis + ((tk * ot + tn1) * p.n), uidx, cw0, cw1);
+        unpack_pair_fast(tile_ptr1, uidx, cw0, cw1);
         w_tile1[r0][c]      = half_sum_scaled((uint(cw0 & 0x7FFFu) * p.mult) & p.mask);
         w_tile1[r0 + 1u][c] = half_sum_scaled((uint(cw1 & 0x7FFFu) * p.mult) & p.mask);
+        tile_ptr0 += tile_stride;
+        tile_ptr1 += tile_stride;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         simdgroup_float8x8 A0, A1, B00, B01, B10, B11;
@@ -2927,6 +2930,9 @@ kernel void stq_pair1_prefill16(
     simdgroup_float8x8 C3 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     UnpackIdx uidx = make_unpack_idx(p.n, tid);
+    device const ushort* tile_ptr0 = trellis + tn0 * p.n;
+    device const ushort* tile_ptr1 = trellis + tn1 * p.n;
+    uint tile_stride = ot * p.n;
 
     for (uint tk = 0u; tk < it; ++tk) {
         uint k_base = tk * 16u + ld_col;
@@ -2937,17 +2943,19 @@ kernel void stq_pair1_prefill16(
 
         ushort cw1;
         uint prod, rot_prod;
-        cw1 = unpack_cw1_fast(trellis + ((tk * ot + tn0) * p.n), uidx);
+        cw1 = unpack_cw1_fast(tile_ptr0, uidx);
         prod = uint(cw1) * p.mult;
         rot_prod = rotate(prod, p.rot);
         w_tile0[r0][c]      = half_sum_raw(prod & p.mask0);
         w_tile0[r0 + 1u][c] = half_sum_raw(rot_prod & p.mask1);
 
-        cw1 = unpack_cw1_fast(trellis + ((tk * ot + tn1) * p.n), uidx);
+        cw1 = unpack_cw1_fast(tile_ptr1, uidx);
         prod = uint(cw1) * p.mult;
         rot_prod = rotate(prod, p.rot);
         w_tile1[r0][c]      = half_sum_raw(prod & p.mask0);
         w_tile1[r0 + 1u][c] = half_sum_raw(rot_prod & p.mask1);
+        tile_ptr0 += tile_stride;
+        tile_ptr1 += tile_stride;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         simdgroup_float8x8 A0, A1, B00, B01, B10, B11;
@@ -3158,53 +3166,53 @@ kernel void gdn_pre_conv_norm_batch(
     uint d = tid;
 
     uint v_ch = 4096u + vh * 128u + d;
-    float v0 = (t >= 3u) ? qkv_all[(t - 3u) * 8192u + v_ch] : conv_buf[t * 8192u + v_ch];
-    float v1 = (t >= 2u) ? qkv_all[(t - 2u) * 8192u + v_ch] : conv_buf[(t + 1u) * 8192u + v_ch];
-    float v2 = (t >= 1u) ? qkv_all[(t - 1u) * 8192u + v_ch] : conv_buf[(t + 2u) * 8192u + v_ch];
-    float v3 = qkv_all[t * 8192u + v_ch];
-    float v_acc = v0 * bf16_to_f32(conv_w[v_ch * 4u + 0u])
-                + v1 * bf16_to_f32(conv_w[v_ch * 4u + 1u])
-                + v2 * bf16_to_f32(conv_w[v_ch * 4u + 2u])
-                + v3 * bf16_to_f32(conv_w[v_ch * 4u + 3u]);
-    qkv_norm[t * 8192u + v_ch] = v_acc / (1.0f + exp(-v_acc));
+    float4 vv = float4(
+        (t >= 3u) ? qkv_all[(t - 3u) * 8192u + v_ch] : conv_buf[t * 8192u + v_ch],
+        (t >= 2u) ? qkv_all[(t - 2u) * 8192u + v_ch] : conv_buf[(t + 1u) * 8192u + v_ch],
+        (t >= 1u) ? qkv_all[(t - 1u) * 8192u + v_ch] : conv_buf[(t + 2u) * 8192u + v_ch],
+        qkv_all[t * 8192u + v_ch]
+    );
+    float4 vw = bf16x4_to_f32x4(ushort4(*(device const packed_ushort4*)(conv_w + v_ch * 4u)));
+    float v_acc = dot(vv, vw);
+    qkv_norm[t * 8192u + v_ch] = v_acc / (1.0f + exp2(v_acc * (-1.4426950408889634f)));
 
     // Only even vh computes shared kh (16 heads) -> half the work!
     if ((vh & 1u) == 0u) {
         uint q_ch = kh * 128u + d;
         uint k_ch = 2048u + kh * 128u + d;
-        float q0 = (t >= 3u) ? qkv_all[(t - 3u) * 8192u + q_ch] : conv_buf[t * 8192u + q_ch];
-        float q1 = (t >= 2u) ? qkv_all[(t - 2u) * 8192u + q_ch] : conv_buf[(t + 1u) * 8192u + q_ch];
-        float q2 = (t >= 1u) ? qkv_all[(t - 1u) * 8192u + q_ch] : conv_buf[(t + 2u) * 8192u + q_ch];
-        float q3 = qkv_all[t * 8192u + q_ch];
-        float q_acc = q0 * bf16_to_f32(conv_w[q_ch * 4u + 0u])
-                    + q1 * bf16_to_f32(conv_w[q_ch * 4u + 1u])
-                    + q2 * bf16_to_f32(conv_w[q_ch * 4u + 2u])
-                    + q3 * bf16_to_f32(conv_w[q_ch * 4u + 3u]);
-        float qv = q_acc / (1.0f + exp(-q_acc));
+        float4 qvec = float4(
+            (t >= 3u) ? qkv_all[(t - 3u) * 8192u + q_ch] : conv_buf[t * 8192u + q_ch],
+            (t >= 2u) ? qkv_all[(t - 2u) * 8192u + q_ch] : conv_buf[(t + 1u) * 8192u + q_ch],
+            (t >= 1u) ? qkv_all[(t - 1u) * 8192u + q_ch] : conv_buf[(t + 2u) * 8192u + q_ch],
+            qkv_all[t * 8192u + q_ch]
+        );
+        float4 qw = bf16x4_to_f32x4(ushort4(*(device const packed_ushort4*)(conv_w + q_ch * 4u)));
+        float q_acc = dot(qvec, qw);
+        float qv = q_acc / (1.0f + exp2(q_acc * (-1.4426950408889634f)));
 
-        float k0 = (t >= 3u) ? qkv_all[(t - 3u) * 8192u + k_ch] : conv_buf[t * 8192u + k_ch];
-        float k1 = (t >= 2u) ? qkv_all[(t - 2u) * 8192u + k_ch] : conv_buf[(t + 1u) * 8192u + k_ch];
-        float k2 = (t >= 1u) ? qkv_all[(t - 1u) * 8192u + k_ch] : conv_buf[(t + 2u) * 8192u + k_ch];
-        float k3 = qkv_all[t * 8192u + k_ch];
-        float k_acc = k0 * bf16_to_f32(conv_w[k_ch * 4u + 0u])
-                    + k1 * bf16_to_f32(conv_w[k_ch * 4u + 1u])
-                    + k2 * bf16_to_f32(conv_w[k_ch * 4u + 2u])
-                    + k3 * bf16_to_f32(conv_w[k_ch * 4u + 3u]);
-        float kv = k_acc / (1.0f + exp(-k_acc));
+        float4 kvec = float4(
+            (t >= 3u) ? qkv_all[(t - 3u) * 8192u + k_ch] : conv_buf[t * 8192u + k_ch],
+            (t >= 2u) ? qkv_all[(t - 2u) * 8192u + k_ch] : conv_buf[(t + 1u) * 8192u + k_ch],
+            (t >= 1u) ? qkv_all[(t - 1u) * 8192u + k_ch] : conv_buf[(t + 2u) * 8192u + k_ch],
+            qkv_all[t * 8192u + k_ch]
+        );
+        float4 kw = bf16x4_to_f32x4(ushort4(*(device const packed_ushort4*)(conv_w + k_ch * 4u)));
+        float k_acc = dot(kvec, kw);
+        float kv = k_acc / (1.0f + exp2(k_acc * (-1.4426950408889634f)));
 
-        threadgroup float sg_red[4];
+        threadgroup float sg_q[4];
+        threadgroup float sg_k[4];
         uint sg = d >> 5;
         uint lane32 = d & 31u;
         float qs = simd_sum(qv * qv);
-        if (lane32 == 0u) sg_red[sg] = qs;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        qkv_norm[t * 8192u + q_ch] = qv * rsqrt(sg_red[0] + sg_red[1] + sg_red[2] + sg_red[3] + p.rms_eps) * 0.08838834764831845f;
-
         float ks = simd_sum(kv * kv);
+        if (lane32 == 0u) {
+            sg_q[sg] = qs;
+            sg_k[sg] = ks;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane32 == 0u) sg_red[sg] = ks;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        qkv_norm[t * 8192u + k_ch] = kv * rsqrt(sg_red[0] + sg_red[1] + sg_red[2] + sg_red[3] + p.rms_eps);
+        qkv_norm[t * 8192u + q_ch] = qv * rsqrt(((sg_q[0] + sg_q[1]) + (sg_q[2] + sg_q[3])) + p.rms_eps) * 0.08838834764831845f;
+        qkv_norm[t * 8192u + k_ch] = kv * rsqrt(((sg_k[0] + sg_k[1]) + (sg_k[2] + sg_k[3])) + p.rms_eps);
     }
 }
 
@@ -3842,19 +3850,20 @@ kernel void moe_batch_pair1_p16(
     simdgroup_float8x8 C11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     bool has_hi = (m_cnt > 8u);
     UnpackIdx uidx = make_unpack_idx(n, tid);
+    device const ushort* tile_ptr = trellis + tn_base * n;
+    uint tile_stride = ot * n;
 
     for (uint tk = 0u; tk < it; ++tk) {
         uint k_base = tk * 16u + ld_col;
         sc_tile[ld_row][ld_col]      = (ld_row < m_cnt) ? sc_all[(slot0 + ld_row) * p.in_dim + k_base] : 0.0f;
         sc_tile[ld_row + 8u][ld_col] = (ld_row + 8u < m_cnt) ? sc_all[(slot0 + ld_row + 8u) * p.in_dim + k_base] : 0.0f;
 
-        uint base_tile = (tk * ot + tn_base) * n;
         ushort cw1;
         uint prod, rot_prod;
         #define UNPACK_MOE_WT(K) \
-            cw1 = unpack_cw1_fast(trellis + base_tile + (K) * n, uidx); \
+            cw1 = unpack_cw1_fast(tile_ptr + (K) * n, uidx); \
             prod = uint(cw1) * mult; \
-            rot_prod = (prod << rot) | (prod >> (32u - rot)); \
+            rot_prod = rotate(prod, rot); \
             w_tiles[K][r0][c]      = half_sum_scaled(prod & mask0); \
             w_tiles[K][r0 + 1u][c] = half_sum_scaled(rot_prod & mask1);
 
@@ -3863,6 +3872,7 @@ kernel void moe_batch_pair1_p16(
         UNPACK_MOE_WT(2u)
         UNPACK_MOE_WT(3u)
         #undef UNPACK_MOE_WT
+        tile_ptr += tile_stride;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         simdgroup_float8x8 A0, A1, B00, B01, B10, B11;
@@ -4025,11 +4035,12 @@ kernel void mlx_affine_8bit_prefill32(
             x_tile[ld_row + 24u][ld_col] = (ld_row + 24u < m_cnt) ? x[(m0 + ld_row + 24u) * p.in_dim + k_base] : 0.0f;
 
             uint word = w_row_ptr[g * 16u + sub * 4u + ww];
+            float4 wv = fma(float4(as_type<uchar4>(word)), scale, bias);
             uint k0 = ww * 4u;
-            w_tile[k0 + 0u][wr] = fma(float(word & 0xFFu), scale, bias);
-            w_tile[k0 + 1u][wr] = fma(float((word >> 8) & 0xFFu), scale, bias);
-            w_tile[k0 + 2u][wr] = fma(float((word >> 16) & 0xFFu), scale, bias);
-            w_tile[k0 + 3u][wr] = fma(float((word >> 24) & 0xFFu), scale, bias);
+            w_tile[k0 + 0u][wr] = wv.x;
+            w_tile[k0 + 1u][wr] = wv.y;
+            w_tile[k0 + 2u][wr] = wv.z;
+            w_tile[k0 + 3u][wr] = wv.w;
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             simdgroup_float8x8 A0, A1, B0, B1, B2, B3;
