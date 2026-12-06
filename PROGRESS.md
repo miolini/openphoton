@@ -6,6 +6,14 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-06] Task 65 (100-Round Campaign — Phase 8, Rounds 71–80): `float4`/`half4` Full-Attn Prefill, 1-Barrier `simd_max` Argmax, Vectorized Loop-Mixer & `-1 KB` GDN SRAM (`max_diff = 0.00049`)
+- **Summary (Rounds 71–80 of 100):**
+  - **R71–R73:** Vectorized `full_attn_prefill_gpu` Phase 1 & Phase 3 with `float4` Q and `half4` K/V loads (`4×` fewer memory ops), single-SFU `exp2` online softmax & gate sigmoid, and hoisted `inv_l[8] = 1.0f / l_reg[r]` (`-64` FP32 divisions/thread).
+  - **R74–R75:** Upgraded `argmax_stage1` & `argmax_stage2` from 8-barrier tree reductions to 1-barrier `simd_max` + `simd_min` + `simd_broadcast`.
+  - **R76–R79:** Vectorized `loop_entry_norm_cat`, `loop_mixer_norm`, `loop_entry_blend`, and `loop_mixer_blend` with coalesced `float4` loads/stores, barrier-hidden weight preloads, and `rsqrt` scaling.
+  - **R80:** Switched `hc_up_mix_f32` to `packed_ushort4` BF16 scale/bias loads and deleted 2 unused `threadgroup float[128]` arrays in `gdn_recurrence_step_fast` (`-1 KB` SRAM/TG).
+- **Verification:** `fmt`, `clippy`, 32/32 workspace tests PASS; 72L parity `max_diff = 0.00049` (`" Paris"`).
+
 ### [2026-12-06] Task 64 (100-Round Campaign — Phase 7, Rounds 61–70): Zero-Alloc SSE Streaming, `TCP_NODELAY`, Fast JSON Escaping & Early Engine Lock Release
 - **Summary (Rounds 61–70 of 100):**
   - **R61:** Enabled `TCP_NODELAY` (`stream.set_nodelay(true)`) on all incoming HTTP connections to eliminate Nagle/delayed-ACK latency spikes on streamed SSE token frames.
