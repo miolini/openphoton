@@ -6,6 +6,16 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 36: Zero-Heap-RAM Memory-Mapped (`mmap`) System Prefix Cache (`OPHTPFX2`)
+- **Summary:**
+  - Upgraded the disk-backed system prefix cache (`~/.cache/openphoton/sys_prefix_cache.bin`) in `crates/openphoton-metal/src/qwen4.rs` (adding `memmap2 = "0.9"` in `crates/openphoton-metal/Cargo.toml`) to a **64-byte-aligned memory-mapped format (`OPHTPFX2`)**:
+    - **Zero idle heap RAM:** `MmapSysPrefixCache` maps the immutable file read-only (`Mmap::map`) and parses only the ~2 KB JSON index header at startup (`< 1 ms`), keeping 0 MB of pinned KV/GDN tensors in anonymous heap RAM so macOS never swaps them under 32 GB RAM pressure.
+    - **Direct mmap-to-Metal restore:** On a prefix cache hit, `restore_entry` copies `conv_buf` and `state_s` directly from aligned `&[f32]` mmap slices straight into Metal `StorageModeShared` buffers without intermediate heap allocations.
+    - **Zero-copy atomic upsert:** `MmapSysPrefixCache::upsert_and_open` copies kept entries' raw bytes directly from the existing `mmap` into `.bin.tmp`, appends the new entry, atomically renames to `sys_prefix_cache.bin`, and opens the fresh mapping.
+  - Updated `disk_prefix_cache_roundtrip` unit test to cover multi-entry `upsert_and_open`, zero-copy retention, `restore_entry`, and signature mismatch rejection.
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **29 tests passed**, 0 warnings; `cargo build --release -p openphoton-cli` succeeded.
+
 ### [2026-12-05] Task 35: Atomic Disk-Backed System Prefix Cache (`~/.cache/openphoton/sys_prefix_cache.bin`)
 - **Summary:**
   - Implemented pure-Rust crash-safe disk persistence for `Qwen4PhotonEngine`'s pinned `sys_prefix_caches` in `crates/openphoton-metal/src/qwen4.rs`:
