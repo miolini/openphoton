@@ -6,6 +6,14 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 42: Cut Prefill Working-Set RAM (~546 MB Peak Saved) & Fix `effort=off` Thinking Leak
+- **Summary:**
+  - Reduced `PrefillScratch` Metal shared memory footprint by **96 MB** (`crates/openphoton-metal/src/qwen4_gpu.rs`, `qwen4.rs`): skipped allocating unused `exp_x`, `loop_anchor`, and `loop_prev_exit` buffers when `loop_dir` is `None` (-64 MB), and aliased MoE `down`-projection output onto `exp_sc` (-32 MB).
+  - Stream-flushed each `4,096`/`8,192`/`sys_end` `mmap` checkpoint immediately inside the prefill loop and dropped it from heap RAM right away (cutting peak checkpoint heap RAM from ~450 MB to 0 MB to reduce macOS paging under 32 GB unified RAM).
+  - Fixed `effort=off` thinking-monologue leak in `prime-agent`: added trailing `\n` after `<think></think>` in `format_chat_prompt_with_effort` and guarded `split_thinking_and_content` (`crates/openphoton-serve/src/server.rs`) against bare `</think>` delimiters.
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **31 tests passed**, 0 warnings; `cargo build --release -p openphoton-cli` succeeded.
+
 ### [2026-12-05] Task 41: PHOTON Multi-Boundary Hierarchical `mmap` Prefix Cache + Prefill MoE Sparsity (`OPENPHOTON_PREFILL_TOP_K`) (Prefill Step 3)
 - **Summary:**
   - Upgraded `MmapSysPrefixCache` checkpointing in `crates/openphoton-metal/src/qwen4.rs` to **PHOTON Hierarchical Multi-Boundary Checkpointing**: during cold prefill of long system prompts (`>= 6k` tokens), checkpoints are saved at every `4,096`-token boundary (`4096`, `8192`, ...) in addition to the static `<|im_end|>` boundary (raising `max_entries` from `2 -> 6`, still 0 MB idle heap RAM), so cross-workspace or modified-tool `prime-agent` prompts match the longest shared prefix instead of recomputing from token 0.

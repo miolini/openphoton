@@ -463,6 +463,12 @@ fn split_thinking_and_content(text: &str, started_in_thinking: bool) -> (String,
                 return (reasoning, visible);
             }
         }
+        // Even if prompt ended with `<think></think>`, guard against bare `</think>` closing leaked reasoning.
+        if let Some(close) = text.find("</think>") {
+            let reasoning = text[..close].trim().to_string();
+            let visible = text[close + "</think>".len()..].trim_start().to_string();
+            return (reasoning, visible);
+        }
         return (String::new(), text.to_string());
     }
     if let Some(idx) = text.find("</think>") {

@@ -725,7 +725,7 @@ impl Qwen4PhotonEngine {
             }
         }
         let scratch = GpuScratch::new(&gpu)?;
-        let prefill = PrefillScratch::new(&gpu)?;
+        let prefill = PrefillScratch::new(&gpu, loop_dir.is_some())?;
 
         let active_top_k = std::env::var("OPENPHOTON_TOP_K")
             .ok()
@@ -1012,7 +1012,7 @@ impl Qwen4PhotonEngine {
         if enable_thinking {
             out.push_str("<|im_start|>assistant\n<think>");
         } else {
-            out.push_str("<|im_start|>assistant\n<think></think>");
+            out.push_str("<|im_start|>assistant\n<think></think>\n");
         }
         out
     }
@@ -1504,16 +1504,7 @@ impl Qwen4PhotonEngine {
             checkpoint_positions.push(sys_end);
         }
         let mut next_cp_idx = 0usize;
-        let mut completed_checkpoints: Vec<PrefixCacheEntry> = Vec::new();
-
         let t0 = Instant::now();
-        let RuntimeState {
-            ref scratch,
-            ref prefill,
-            ref gdn_states,
-            ref mut gpu_kv_states,
-            ..
-        } = *rt;
 
         // Prefill uncached prompt tokens in 512-token GPU batches (hardware simdgroup_float8x8 + FlashAttention-2!)
         let mut pos = start_pos;
@@ -1526,31 +1517,40 @@ impl Qwen4PhotonEngine {
                 }
             }
             let need_logits = pos + chunk_len == prompt_ids.len();
-            let logits_opt = if chunk_len == 1 {
-                self.step_token_gpu(
-                    prompt_ids[pos] as usize,
-                    pos,
-                    need_logits,
-                    mode,
-                    scratch,
-                    &mut ple_state,
-                    gdn_states,
-                    gpu_kv_states,
-                    &mut attn_caches,
-                )?
-            } else {
-                self.prefill_chunk_gpu(
-                    &prompt_ids[pos..pos + chunk_len],
-                    pos,
-                    need_logits,
-                    mode,
-                    scratch,
-                    prefill,
-                    &mut ple_state,
-                    gdn_states,
-                    gpu_kv_states,
-                    &mut attn_caches,
-                )?
+            let logits_opt = {
+                let RuntimeState {
+                    ref scratch,
+                    ref prefill,
+                    ref gdn_states,
+                    ref mut gpu_kv_states,
+                    ..
+                } = *rt;
+                if chunk_len == 1 {
+                    self.step_token_gpu(
+                        prompt_ids[pos] as usize,
+                        pos,
+                        need_logits,
+                        mode,
+                        scratch,
+                        &mut ple_state,
+                        gdn_states,
+                        gpu_kv_states,
+                        &mut attn_caches,
+                    )?
+                } else {
+                    self.prefill_chunk_gpu(
+                        &prompt_ids[pos..pos + chunk_len],
+                        pos,
+                        need_logits,
+                        mode,
+                        scratch,
+                        prefill,
+                        &mut ple_state,
+                        gdn_states,
+                        gpu_kv_states,
+                        &mut attn_caches,
+                    )?
+                }
             };
             if let Some(logits) = logits_opt {
                 last_logits = Some(logits);
@@ -1558,24 +1558,22 @@ impl Qwen4PhotonEngine {
             pos += chunk_len;
             if checkpoint_positions.get(next_cp_idx).copied() == Some(pos) {
                 next_cp_idx += 1;
-                let mut gdn_snapshots = HashMap::with_capacity(gdn_states.len());
-                for (&k, gs) in gdn_states {
+                // Stream-flush each checkpoint directly to mmap disk cache and drop immediately (0 MB heap growth!)
+                let mut gdn_snapshots = HashMap::with_capacity(rt.gdn_states.len());
+                for (&k, gs) in &rt.gdn_states {
                     gdn_snapshots.insert(k, gs.snapshot());
                 }
-                completed_checkpoints.push(PrefixCacheEntry {
+                let cp_entry = PrefixCacheEntry {
                     prompt_ids: prompt_ids[..pos].to_vec(),
                     mode,
                     ple_state: ple_state.clone(),
                     gdn_snapshots,
                     attn_caches: attn_caches.clone(),
                     first_logits: Vec::new(),
-                });
+                };
+                self.pin_sys_prefix_entry(&mut rt, cp_entry);
             }
             if !on_progress(pos, prompt_ids.len()) {
-                // Even if client disconnected mid-prefill, pin & mmap all checkpoints already completed!
-                for cp_entry in completed_checkpoints.drain(..) {
-                    self.pin_sys_prefix_entry(&mut rt, cp_entry);
-                }
                 return Err("client disconnected during prefill".to_string());
             }
         }
@@ -1583,8 +1581,8 @@ impl Qwen4PhotonEngine {
         // Snapshot full prompt before mutating `rt.prefix_caches`
         let full_entry = if prompt_ids.len() >= 2 {
             last_logits.as_ref().map(|logits_0| {
-                let mut gdn_snapshots = HashMap::with_capacity(gdn_states.len());
-                for (&k, gs) in gdn_states {
+                let mut gdn_snapshots = HashMap::with_capacity(rt.gdn_states.len());
+                for (&k, gs) in &rt.gdn_states {
                     gdn_snapshots.insert(k, gs.snapshot());
                 }
                 PrefixCacheEntry {
@@ -1599,9 +1597,6 @@ impl Qwen4PhotonEngine {
         } else {
             None
         };
-        for cp_entry in completed_checkpoints {
-            self.pin_sys_prefix_entry(&mut rt, cp_entry);
-        }
         if let Some(entry) = full_entry {
             rt.prefix_caches
                 .retain(|c| !(c.mode == mode && c.prompt_ids == entry.prompt_ids));
@@ -3973,7 +3968,7 @@ impl Qwen4PhotonEngine {
             &pf.slot_tok,
             &pf.exp_sc,
             &pf.exp_y_raw,
-            &pf.exp_out,
+            &pf.exp_sc,
             EXPERT_INTER,
             HIDDEN,
             total_slots,
@@ -3986,7 +3981,7 @@ impl Qwen4PhotonEngine {
             &pf.stream4,
             &pf.sh_out,
             &pf.sh_gate_1,
-            &pf.exp_out,
+            &pf.exp_sc,
             &pf.tok_slots,
             &pf.tok_weights,
             &pf.hc_inj,

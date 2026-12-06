@@ -596,9 +596,10 @@ pub struct PrefillScratch {
 pub const MAX_LM_BATCH: usize = 64;
 
 impl PrefillScratch {
-    pub fn new(gpu: &MetalGpuContext) -> Result<Self, String> {
+    pub fn new(gpu: &MetalGpuContext, has_loop: bool) -> Result<Self, String> {
         let m = MAX_PREFILL_CHUNK;
         let slots = m * TOP_K;
+        let loop_bytes = if has_loop { m * HC_DIM * 4 } else { 64 };
         Ok(Self {
             stream4: gpu.alloc_shared(m * HC_DIM * 4)?,
             hc_normed: gpu.alloc_shared(m * HC_DIM * 4)?,
@@ -623,8 +624,10 @@ impl PrefillScratch {
             sh_up: gpu.alloc_shared(m * EXPERT_INTER * 4)?,
             sh_mid: gpu.alloc_shared(m * EXPERT_INTER * 4)?,
             sh_out: gpu.alloc_shared(m * HIDDEN * 4)?,
-            exp_x: gpu.alloc_shared(slots * HIDDEN * 4)?,
-            exp_out: gpu.alloc_shared(slots * HIDDEN * 4)?,
+            // Only needed by loop_entry when `has_loop`; MoE gathers directly from `x_in` via `slot_tok`.
+            exp_x: gpu.alloc_shared(loop_bytes)?,
+            // Unused placeholder (MoE down-proj writes directly into `exp_sc` after `p16` finishes reading it!).
+            exp_out: gpu.alloc_shared(64)?,
             exp_sc: gpu.alloc_shared(slots * HIDDEN * 4)?,
             exp_y_raw: gpu.alloc_shared(slots * HIDDEN * 4)?,
             exp_gate: gpu.alloc_shared(slots * EXPERT_INTER * 4)?,
@@ -639,8 +642,8 @@ impl PrefillScratch {
             lm_part_vals: gpu.alloc_shared(MAX_LM_BATCH * 256 * 4)?,
             lm_part_idxs: gpu.alloc_shared(MAX_LM_BATCH * 256 * 4)?,
             lm_out_idxs: gpu.alloc_shared(MAX_LM_BATCH * 4)?,
-            loop_anchor: gpu.alloc_shared(m * HC_DIM * 4)?,
-            loop_prev_exit: gpu.alloc_shared(m * HC_DIM * 4)?,
+            loop_anchor: gpu.alloc_shared(loop_bytes)?,
+            loop_prev_exit: gpu.alloc_shared(loop_bytes)?,
         })
     }
 }
