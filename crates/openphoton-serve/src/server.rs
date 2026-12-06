@@ -16,8 +16,46 @@ use openphoton_metal::{
 use openphoton_model::{BaselineConfig, BaselineTransformer, PhotonConfig, PhotonModel};
 use openphoton_train::ByteTokenizer;
 
-use crate::json::{escape_json_str, parse_json, JsonValue};
+use crate::json::{escape_json_str, parse_json, push_escaped_json_str, JsonValue};
 use crate::metrics::ServerMetrics;
+
+/// Zero-allocation per-token SSE chunk writer with precomputed JSON prefixes.
+struct SseDeltaWriter {
+    reasoning_prefix: String,
+    content_prefix: String,
+    buf: String,
+}
+
+impl SseDeltaWriter {
+    fn new(id: &str, ts: u64, model_id: &str) -> Self {
+        let id_j = escape_json_str(id);
+        let model_j = escape_json_str(model_id);
+        let reasoning_prefix = format!(
+            "data: {{\"id\":{id_j},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{model_j},\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":"
+        );
+        let content_prefix = format!(
+            "data: {{\"id\":{id_j},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{model_j},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":"
+        );
+        Self {
+            reasoning_prefix,
+            content_prefix,
+            buf: String::with_capacity(256),
+        }
+    }
+
+    #[inline]
+    fn write_delta(&mut self, stream: &mut TcpStream, is_reasoning: bool, text: &str) -> bool {
+        self.buf.clear();
+        self.buf.push_str(if is_reasoning {
+            &self.reasoning_prefix
+        } else {
+            &self.content_prefix
+        });
+        push_escaped_json_str(&mut self.buf, text);
+        self.buf.push_str("},\"finish_reason\":null}]}\n\n");
+        stream.write_all(self.buf.as_bytes()).is_ok()
+    }
+}
 
 pub const MODEL_RECGEN: &str = "openphoton-recgen";
 pub const MODEL_HIERGEN: &str = "openphoton-hiergen";
@@ -277,6 +315,7 @@ fn handle_connection(
     metrics: &Arc<Mutex<ServerMetrics>>,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(300)))?;
+    let _ = stream.set_nodelay(true);
     let mut reader = BufReader::new(stream.try_clone()?);
 
     let mut request_line = String::new();
@@ -292,19 +331,22 @@ fn handle_connection(
 
     let mut content_length: usize = 0;
     let mut is_chunked = false;
+    let mut line = String::with_capacity(128);
     loop {
-        let mut line = String::new();
+        line.clear();
         reader.read_line(&mut line)?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             break;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
-            let kl = k.trim().to_ascii_lowercase();
+            let k_trim = k.trim();
             let vl = v.trim();
-            if kl == "content-length" {
+            if k_trim.eq_ignore_ascii_case("content-length") {
                 content_length = vl.parse().unwrap_or(0);
-            } else if kl == "transfer-encoding" && vl.to_ascii_lowercase().contains("chunked") {
+            } else if k_trim.eq_ignore_ascii_case("transfer-encoding")
+                && vl.to_ascii_lowercase().contains("chunked")
+            {
                 is_chunked = true;
             }
         }
@@ -671,7 +713,10 @@ fn parse_qwen4_xml_function(block: &str) -> Option<(String, String)> {
 /// Parses Qwen4 `<tool_call>...</tool_call>` (both JSON and `<function=...>` XML) and bare
 /// `<function=...>...</function>` blocks from model output.
 fn parse_qwen4_tool_calls(raw: &str) -> (String, Vec<(String, String)>) {
-    let mut content = String::new();
+    if !raw.contains("<tool_call>") && !raw.contains("<function=") && !raw.contains("\"name\"") {
+        return (raw.trim().to_string(), Vec::new());
+    }
+    let mut content = String::with_capacity(raw.len());
     let mut calls = Vec::new();
     let mut rest = raw;
     while let Some(start) = rest.find("<tool_call>") {
@@ -1271,8 +1316,8 @@ fn handle_chat_completions(
             stream.flush()?;
 
             let mut stream_hb = stream.try_clone()?;
-            let eng = engine.lock().unwrap();
             let has_tools = raw_tools.is_some();
+            let mut sse = SseDeltaWriter::new(&id, ts, model_id);
             let mut on_prog = |done: usize, total: usize| {
                 let secs = req_t0.elapsed().as_secs_f64();
                 eprintln!(
@@ -1281,7 +1326,7 @@ fn handle_chat_completions(
                     done as f64 / secs.max(0.001),
                 );
                 let hb = format!(": prefill {done}/{total}\n\n");
-                stream_hb.write_all(hb.as_bytes()).is_ok() && stream_hb.flush().is_ok()
+                stream_hb.write_all(hb.as_bytes()).is_ok()
             };
             let mut in_thinking = enable_thinking;
             let mut in_tool_call = false;
@@ -1291,14 +1336,7 @@ fn handle_chat_completions(
                     if let Some(idx) = rest.find("</think>") {
                         let before = &rest[..idx];
                         if !before.is_empty() {
-                            let chunk = format!(
-                                "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":{}}},\"finish_reason\":null}}]}}\n\n",
-                                escape_json_str(&id),
-                                escape_json_str(model_id),
-                                escape_json_str(before),
-                            );
-                            let _ = stream.write_all(chunk.as_bytes());
-                            let _ = stream.flush();
+                            let _ = sse.write_delta(stream, true, before);
                         }
                         in_thinking = false;
                         rest = &rest[idx + "</think>".len()..];
@@ -1306,14 +1344,7 @@ fn handle_chat_completions(
                             return true;
                         }
                     } else {
-                        let chunk = format!(
-                            "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":{}}},\"finish_reason\":null}}]}}\n\n",
-                            escape_json_str(&id),
-                            escape_json_str(model_id),
-                            escape_json_str(rest),
-                        );
-                        return stream.write_all(chunk.as_bytes()).is_ok()
-                            && stream.flush().is_ok();
+                        return sse.write_delta(stream, true, rest);
                     }
                 }
                 if has_tools {
@@ -1326,14 +1357,7 @@ fn handle_chat_completions(
                         };
                         if let Some(before) = rest.split(tag).next() {
                             if !before.is_empty() {
-                                let chunk = format!(
-                                    "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
-                                    escape_json_str(&id),
-                                    escape_json_str(model_id),
-                                    escape_json_str(before),
-                                );
-                                let _ = stream.write_all(chunk.as_bytes());
-                                let _ = stream.flush();
+                                let _ = sse.write_delta(stream, false, before);
                             }
                         }
                         return true;
@@ -1345,32 +1369,29 @@ fn handle_chat_completions(
                         return true;
                     }
                 }
-                let chunk = format!(
-                    "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
-                    escape_json_str(&id),
-                    escape_json_str(model_id),
-                    escape_json_str(rest),
-                );
-                stream.write_all(chunk.as_bytes()).is_ok() && stream.flush().is_ok()
+                sse.write_delta(stream, false, rest)
             };
-            let res = if matches!(mode, ExecutionMode::Baseline) {
-                eng.trunk.generate_stream_with_progress(
-                    &formatted,
-                    max_tokens,
-                    mode,
-                    &sampling,
-                    &mut on_prog,
-                    &mut on_tok,
-                )
-            } else {
-                eng.generate_stream_with_progress(
-                    &formatted,
-                    max_tokens,
-                    mode,
-                    &sampling,
-                    &mut on_prog,
-                    &mut on_tok,
-                )
+            let res = {
+                let eng = engine.lock().unwrap();
+                if matches!(mode, ExecutionMode::Baseline) {
+                    eng.trunk.generate_stream_with_progress(
+                        &formatted,
+                        max_tokens,
+                        mode,
+                        &sampling,
+                        &mut on_prog,
+                        &mut on_tok,
+                    )
+                } else {
+                    eng.generate_stream_with_progress(
+                        &formatted,
+                        max_tokens,
+                        mode,
+                        &sampling,
+                        &mut on_prog,
+                        &mut on_tok,
+                    )
+                }
             };
             match res {
                 Ok(gen) => {
@@ -1552,94 +1573,70 @@ fn handle_chat_completions(
             stream.flush()?;
 
             let mut stream_hb = stream.try_clone()?;
-            let eng = engine.lock().unwrap();
             let has_tools = raw_tools.is_some();
+            let mut sse = SseDeltaWriter::new(&id, ts, model_id);
             let mut in_thinking = enable_thinking;
             let mut in_tool_call = false;
-            let res = eng.generate_stream_with_progress(
-                &formatted,
-                max_tokens,
-                mode,
-                &sampling,
-                |done, total| {
-                    let secs = req_t0.elapsed().as_secs_f64();
-                    eprintln!(
-                        "[PREFILL] {done}/{total} ({:.0}%) elapsed={secs:.1}s ({:.1} tok/s)",
-                        (done as f64 / total.max(1) as f64) * 100.0,
-                        done as f64 / secs.max(0.001),
-                    );
-                    let hb = format!(": prefill {done}/{total}\n\n");
-                    stream_hb.write_all(hb.as_bytes()).is_ok() && stream_hb.flush().is_ok()
-                },
-                |delta| {
-                    let mut rest = delta;
-                    if in_thinking {
-                        if let Some(idx) = rest.find("</think>") {
-                            let before = &rest[..idx];
-                            if !before.is_empty() {
-                                let chunk = format!(
-                                    "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":{}}},\"finish_reason\":null}}]}}\n\n",
-                                    escape_json_str(&id),
-                                    escape_json_str(model_id),
-                                    escape_json_str(before),
-                                );
-                                let _ = stream.write_all(chunk.as_bytes());
-                                let _ = stream.flush();
+            let res = {
+                let eng = engine.lock().unwrap();
+                eng.generate_stream_with_progress(
+                    &formatted,
+                    max_tokens,
+                    mode,
+                    &sampling,
+                    |done, total| {
+                        let secs = req_t0.elapsed().as_secs_f64();
+                        eprintln!(
+                            "[PREFILL] {done}/{total} ({:.0}%) elapsed={secs:.1}s ({:.1} tok/s)",
+                            (done as f64 / total.max(1) as f64) * 100.0,
+                            done as f64 / secs.max(0.001),
+                        );
+                        let hb = format!(": prefill {done}/{total}\n\n");
+                        stream_hb.write_all(hb.as_bytes()).is_ok()
+                    },
+                    |delta| {
+                        let mut rest = delta;
+                        if in_thinking {
+                            if let Some(idx) = rest.find("</think>") {
+                                let before = &rest[..idx];
+                                if !before.is_empty() {
+                                    let _ = sse.write_delta(stream, true, before);
+                                }
+                                in_thinking = false;
+                                rest = &rest[idx + "</think>".len()..];
+                                if rest.is_empty() {
+                                    return true;
+                                }
+                            } else {
+                                return sse.write_delta(stream, true, rest);
                             }
-                            in_thinking = false;
-                            rest = &rest[idx + "</think>".len()..];
-                            if rest.is_empty() {
+                        }
+                        if has_tools {
+                            if rest.contains("<tool_call>") || rest.contains("<function=") {
+                                in_tool_call = true;
+                                let tag = if rest.contains("<tool_call>") {
+                                    "<tool_call>"
+                                } else {
+                                    "<function="
+                                };
+                                if let Some(before) = rest.split(tag).next() {
+                                    if !before.is_empty() {
+                                        let _ = sse.write_delta(stream, false, before);
+                                    }
+                                }
                                 return true;
                             }
-                        } else {
-                            let chunk = format!(
-                                "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":{}}},\"finish_reason\":null}}]}}\n\n",
-                                escape_json_str(&id),
-                                escape_json_str(model_id),
-                                escape_json_str(rest),
-                            );
-                            return stream.write_all(chunk.as_bytes()).is_ok()
-                                && stream.flush().is_ok();
-                        }
-                    }
-                    if has_tools {
-                        if rest.contains("<tool_call>") || rest.contains("<function=") {
-                            in_tool_call = true;
-                            let tag = if rest.contains("<tool_call>") {
-                                "<tool_call>"
-                            } else {
-                                "<function="
-                            };
-                            if let Some(before) = rest.split(tag).next() {
-                                if !before.is_empty() {
-                                    let chunk = format!(
-                                        "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
-                                        escape_json_str(&id),
-                                        escape_json_str(model_id),
-                                        escape_json_str(before),
-                                    );
-                                    let _ = stream.write_all(chunk.as_bytes());
-                                    let _ = stream.flush();
+                            if in_tool_call {
+                                if rest.contains("</tool_call>") || rest.contains("</function>") {
+                                    in_tool_call = false;
                                 }
+                                return true;
                             }
-                            return true;
                         }
-                        if in_tool_call {
-                            if rest.contains("</tool_call>") || rest.contains("</function>") {
-                                in_tool_call = false;
-                            }
-                            return true;
-                        }
-                    }
-                    let chunk = format!(
-                        "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{ts},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
-                        escape_json_str(&id),
-                        escape_json_str(model_id),
-                        escape_json_str(rest),
-                    );
-                    stream.write_all(chunk.as_bytes()).is_ok() && stream.flush().is_ok()
-                },
-            );
+                        sse.write_delta(stream, false, rest)
+                    },
+                )
+            };
 
             match res {
                 Ok(gen) => {

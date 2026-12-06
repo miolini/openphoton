@@ -6,6 +6,13 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-06] Task 64 (100-Round Campaign — Phase 7, Rounds 61–70): Zero-Alloc SSE Streaming, `TCP_NODELAY`, Fast JSON Escaping & Early Engine Lock Release
+- **Summary (Rounds 61–70 of 100):**
+  - **R61:** Enabled `TCP_NODELAY` (`stream.set_nodelay(true)`) on all incoming HTTP connections to eliminate Nagle/delayed-ACK latency spikes on streamed SSE token frames.
+  - **R62–R65 & R68–R69:** Added `push_escaped_json_str` (bulk byte-span copying + zero-`format!` hex escapes) in `json.rs` and reusable zero-alloc `SseDeltaWriter` (precomputed JSON prefixes + reusable `buf`) across both `Derived` and `Qwen4` streaming handlers, removing 4 heap allocations and redundant `TcpStream::flush()` calls per streamed token.
+  - **R66–R67 & R70:** Scoped `engine.lock()` tightly around `generate_stream_with_progress` so the GPU mutex releases before tool-call parsing and final TCP writes; reused HTTP header `line` buffer with `eq_ignore_ascii_case`; added zero-scan fast path in `parse_qwen4_tool_calls`.
+- **Verification:** `fmt`, `clippy`, 32/32 workspace tests PASS (including all `openphoton-serve` streaming, tool-call, and reasoning-effort tests).
+
 ### [2026-12-06] Task 63 (100-Round Campaign — Phase 6, Rounds 51–60): Zero-Remaining `hadamard128_tg`, Prefill Pointer Strength Reduction, 1-Barrier `gdn_pre_conv_norm_batch` & Zero-Alloc Decode State (`max_diff = 0.00084`)
 - **Summary (Rounds 51–60 of 100):**
   - **R51–R52:** Hardware `rotate()` in `moe_batch_pair1_p16` and tile-pointer strength reduction (`tile_ptr += tile_stride`) across `stq_spec1_prefill16`, `stq_pair1_prefill16`, and `moe_batch_pair1_p16`.
