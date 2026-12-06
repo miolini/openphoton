@@ -6,6 +6,17 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-06] Task 74: Pure-Rust Metal GPU `h2-coarse-ar` Trainer (`candle-core` + `candle-nn`), Persistent `OPHTTC01` Teacher Cache & `C_1 = 4` Distillation on `prime-agent` Traces
+- **Summary (`photon_train_gpu.rs`, `photon_derived.rs`, `openphoton-cli/src/main.rs`):**
+  - Added `crates/openphoton-metal/src/photon_train_gpu.rs`: pure-Rust Metal GPU autograd trainer (`candle-core` + `candle-nn`, `Device::new_metal(0)`) with persistent binary `OPHTTC01` teacher hidden cache (`TeacherChunkCache`), batched `[B=64, R_1+C_1, d_loc]` forward/backward + `AdamW` (cosine LR schedule, per-epoch Fisher-Yates minibatch shuffling, strided cross-trace validation, `L_mse + 10.0 * L_cos + alpha_rec * L_rec`), and parity unit test `metal_gpu_shell_forward_matches_cpu_autograd`.
+  - Enabled exact autoregressive intra-chunk decoding (`h2-coarse-ar`, `n_emit = 1`, full causal teacher-forcing over `C_1 = 4`) in `photon_derived.rs`, and upgraded `openphoton convert-qwen4` with `--mode`, `--chunk-size`, `--prefix-len`, `--local-dim`, `--local-layers`, `--steps`, `--max-seqs`, and `--teacher-cache`.
+- **Training Results (`Qwen4-35B-A3B` -> `models/qwen4-35b-prime-photon-c4`, `C_1 = 4, R_1 = 4, d_loc = 768, 4L`, `34.6M` params, `32` seqs / `22,232` tokens / `5,558` chunks):**
+  - **Phase A (Teacher Extraction, RAM contention removed):** `114.4 s` (58× faster than Task 73), persisted to `data/prime-agent-traces/teacher_cache_c4.bin` (`0.2 s` reload on subsequent runs).
+  - **Run 1 (`1,500` steps unshuffled, `5.0 * L_cos`):** `176.9 s` -> `Hidden Cos: 0.1302 -> 0.4386`, `Hidden MSE: 9.7108 -> 4.2384`, `L_rec: 0.9977 -> 0.3701`.
+  - **Run 2 (`3,000` steps Fisher-Yates shuffled, `10.0 * L_cos`):** `323.3 s` -> **`Hidden Cos: 0.1957 -> 0.7796`**, **`Hidden MSE: 9.6029 -> 2.0204`**, **`L_rec: 1.0021 -> 0.2298`**.
+  - **Generation & Speedup:** Matched the 35B teacher's exact opening tokens (`"The user is ..."`) on unseen `"What is the capital of France?"` (`Derived HierGen 400.5 ms` vs `Baseline 827.8 ms` = `2.07×` faster; long-context `Derived RecGen 791.0 ms` vs `1,261.8 ms`, `4.05×` smaller KV). Needs larger corpus (`256+` seqs) and/or token-level KL/CE loss for full multi-sentence coherence; live server remains on `h3-recgen`.
+- **Verification:** `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `33/33` workspace tests PASS; release CLI rebuilt and `openphoton serve` restarted on port `8090`.
+
 ### [2026-12-06] Task 73: Pure-Rust Multi-Schema `prime-agent` Trace Loader & `models/qwen4-35b-prime-photon` H2 Derivation
 - **Summary (`openphoton-cli/src/main.rs`):**
   - Added `load_prime_agent_corpus` supporting directories and all 3 `prime-agent` trace schemas (`semioz/prime-agent-traces`, `PrimeIntellect/runebench-traces` `verifiers-v1`, and native `~/.prime/agent/sessions/*.jsonl`), packing long multi-turn traces into ~2,800-char turn-aligned Qwen4 chat/tool-call windows (`12,185` windows across `147` files).

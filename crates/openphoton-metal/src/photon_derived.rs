@@ -1716,11 +1716,16 @@ impl Qwen4PhotonDerivedEngine {
         //    - 35B Looped Coarse Trunk runs ONLY ONCE every C_1 tokens!
         //    - Local Decoder emits up to C_1 hidden states in ONE parallel pass (bounded span <= R_1 + C_1)!
         //    - Frozen 248k-vocab Qwen4 lm_head runs in ONE batched `simdgroup_float8x8` GPU dispatch!
+        let is_ar_mode = self.shell.cfg.conversion_mode == "h2-coarse-ar";
         while generated.len() < max_new_tokens {
             let remaining = max_new_tokens - generated.len();
             let k = active_toks.len();
             let room = c1 - (k - 1);
-            let n_emit = remaining.min(room).min(MAX_LM_BATCH);
+            let n_emit = if is_ar_mode {
+                1
+            } else {
+                remaining.min(room).min(MAX_LM_BATCH)
+            };
             let finishes_chunk =
                 (k - 1) + n_emit == c1 && generated.len() + n_emit < max_new_tokens;
 

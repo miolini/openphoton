@@ -10,7 +10,7 @@ use std::time::Instant;
 use openphoton_convert::{convert_and_distill, ConversionStrategy, DistillConfig};
 use openphoton_core::Rng;
 use openphoton_metal::{
-    default_distill_corpus, distill_qwen4_to_photon, ExecutionMode, MetalPhotonEngine,
+    default_distill_corpus, distill_qwen4_to_photon_gpu, ExecutionMode, MetalPhotonEngine,
     PhotonShellConfig, Qwen4PhotonDerivedEngine, Qwen4PhotonEngine,
 };
 use openphoton_model::{BaselineConfig, BaselineTransformer, PhotonConfig, PhotonModel};
@@ -641,12 +641,15 @@ fn load_prime_agent_corpus(corpus_path: &str, max_seqs: usize) -> Vec<String> {
 fn cmd_convert_qwen4(
     qwen4_dir: &str,
     loop_dir: &str,
+    mode_str: &str,
     chunk_size: usize,
     prefix_len: usize,
     local_dim: usize,
+    local_layers: usize,
     steps: usize,
     max_seqs: usize,
     corpus_path: &str,
+    teacher_cache: &str,
     out_dir: &str,
 ) {
     assert!(!qwen4_dir.is_empty(), "convert-qwen4 requires --qwen4-dir");
@@ -671,22 +674,29 @@ fn cmd_convert_qwen4(
     };
     let cfg = PhotonShellConfig {
         architecture: "openphoton-h2-qwen4-35b-looped".to_string(),
-        conversion_mode: "h2-coarse-shell".to_string(),
+        conversion_mode: mode_str.to_string(),
         chunk_size,
         prefix_len,
         local_dim,
         local_inter: local_dim * 2,
         local_heads: (local_dim / 64).max(2),
+        local_layers,
         ..Default::default()
     };
-    let (_shell, report) = distill_qwen4_to_photon(
+    let tc_path = if teacher_cache.is_empty() {
+        None
+    } else {
+        Some(Path::new(teacher_cache))
+    };
+    let (_shell, report) = distill_qwen4_to_photon_gpu(
         &teacher,
         qwen4_dir,
         lp.map(|p| p.display().to_string()),
         &corpus_texts,
         cfg,
         steps,
-        3e-3,
+        1e-3,
+        tc_path,
         out_dir,
     )
     .unwrap_or_else(|e| panic!("distillation failed: {e}"));
@@ -998,15 +1008,28 @@ fn main() {
         "convert-qwen4" => {
             let qwen4_dir = parse_str_flag(&args[2..], "--qwen4-dir", "");
             let loop_dir = parse_str_flag(&args[2..], "--loop-dir", "");
-            let chunk_size = parse_usize_flag(&args[2..], "--chunk-size", 32);
-            let prefix_len = parse_usize_flag(&args[2..], "--prefix-len", 8);
-            let local_dim = parse_usize_flag(&args[2..], "--local-dim", 384);
-            let steps = parse_usize_flag(&args[2..], "--steps", 250);
-            let max_seqs = parse_usize_flag(&args[2..], "--max-seqs", 24);
+            let mode_str = parse_str_flag(&args[2..], "--mode", "h2-coarse-ar");
+            let chunk_size = parse_usize_flag(&args[2..], "--chunk-size", 4);
+            let prefix_len = parse_usize_flag(&args[2..], "--prefix-len", 4);
+            let local_dim = parse_usize_flag(&args[2..], "--local-dim", 768);
+            let local_layers = parse_usize_flag(&args[2..], "--local-layers", 4);
+            let steps = parse_usize_flag(&args[2..], "--steps", 1000);
+            let max_seqs = parse_usize_flag(&args[2..], "--max-seqs", 32);
             let corpus = parse_str_flag(&args[2..], "--corpus", "");
-            let out = parse_str_flag(&args[2..], "--out", "models/qwen4-35b-looped-photon");
+            let teacher_cache = parse_str_flag(&args[2..], "--teacher-cache", "");
+            let out = parse_str_flag(&args[2..], "--out", "models/qwen4-35b-prime-photon-c4");
             cmd_convert_qwen4(
-                qwen4_dir, loop_dir, chunk_size, prefix_len, local_dim, steps, max_seqs, corpus,
+                qwen4_dir,
+                loop_dir,
+                mode_str,
+                chunk_size,
+                prefix_len,
+                local_dim,
+                local_layers,
+                steps,
+                max_seqs,
+                corpus,
+                teacher_cache,
                 out,
             );
         }
