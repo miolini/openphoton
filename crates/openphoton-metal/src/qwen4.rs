@@ -1298,7 +1298,7 @@ impl Qwen4PhotonEngine {
         if !state.gdn_initialized {
             for gs in gdn_states.values() {
                 MetalGpuContext::zero_bytes(&gs.conv_buf, 4 * GDN_CONV_DIM * 4);
-                MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 4);
+                MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 2);
             }
             state.gdn_initialized = true;
             state.gdn_live_on_gpu = true;
@@ -1496,7 +1496,7 @@ impl Qwen4PhotonEngine {
         if start_pos == 0 {
             for gs in rt.gdn_states.values() {
                 MetalGpuContext::zero_bytes(&gs.conv_buf, 4 * GDN_CONV_DIM * 4);
-                MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 4);
+                MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 2);
             }
         }
 
@@ -5103,7 +5103,7 @@ mod diag_tests {
         let mut ple_s = PleState::new(eng.eos_token_id);
         for gs in gdn_states.values() {
             MetalGpuContext::zero_bytes(&gs.conv_buf, 4 * GDN_CONV_DIM * 4);
-            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 4);
+            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 2);
         }
         let t_serial = Instant::now();
         let mut logits_serial = Vec::new();
@@ -5139,7 +5139,7 @@ mod diag_tests {
         let mut ple_b = PleState::new(eng.eos_token_id);
         for gs in gdn_states.values() {
             MetalGpuContext::zero_bytes(&gs.conv_buf, 4 * GDN_CONV_DIM * 4);
-            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 4);
+            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 2);
         }
         let t_batch = Instant::now();
         let logits_batch = eng
@@ -5197,7 +5197,7 @@ mod diag_tests {
         let ids256: Vec<u32> = ids.iter().copied().cycle().take(256).collect();
         for gs in gdn_states.values() {
             MetalGpuContext::zero_bytes(&gs.conv_buf, 4 * GDN_CONV_DIM * 4);
-            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 4);
+            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 2);
         }
         let mut attn_256 = HashMap::new();
         for pass in 0..num_passes {
@@ -5255,7 +5255,7 @@ mod diag_tests {
         // Warm up once at M=64 so Metal shader caches & page tables are resident
         for gs in gdn_states.values() {
             MetalGpuContext::zero_bytes(&gs.conv_buf, 4 * GDN_CONV_DIM * 4);
-            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 4);
+            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 2);
         }
         let mut attn = HashMap::new();
         for l in 0..NUM_LAYERS {
@@ -5283,7 +5283,7 @@ mod diag_tests {
         // Now simulate a realistic 8,192-token prefill in 32 chunks of M=256 and print profile at key positions
         for gs in gdn_states.values() {
             MetalGpuContext::zero_bytes(&gs.conv_buf, 4 * GDN_CONV_DIM * 4);
-            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 4);
+            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 2);
         }
         attn.clear();
         for l in 0..NUM_LAYERS {
@@ -5346,7 +5346,7 @@ mod diag_tests {
 
         for gs in gdn_states.values() {
             MetalGpuContext::zero_bytes(&gs.conv_buf, 4 * GDN_CONV_DIM * 4);
-            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 4);
+            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 2);
         }
         let mut attn = HashMap::new();
         for l in 0..NUM_LAYERS {
@@ -5606,6 +5606,270 @@ mod diag_tests {
 
     #[test]
     #[ignore]
+    fn diag_spec_verify_and_gdn_profile() {
+        let dir = PathBuf::from("/Users/mio/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw");
+        if !dir.exists() {
+            return;
+        }
+        let eng = Qwen4PhotonEngine::load(&dir, None).expect("load 40L base Qwen4-35B");
+        eng.set_active_top_k(6);
+        let mode = ExecutionMode::default_recgen();
+
+        let mut rt = eng.runtime.lock().unwrap();
+        let RuntimeState {
+            ref scratch,
+            ref prefill,
+            ref gdn_states,
+            ref mut gpu_kv_states,
+            ..
+        } = *rt;
+
+        for gs in gdn_states.values() {
+            MetalGpuContext::zero_bytes(&gs.conv_buf, 4 * GDN_CONV_DIM * 4);
+            MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 2);
+        }
+        let mut attn = HashMap::new();
+        for l in 0..NUM_LAYERS {
+            if is_full_attn(l) {
+                attn.insert((0usize, l), FullAttnCache::new());
+            }
+        }
+        let mut ple = PleState::new(eng.eos_token_id);
+
+        // Warmup
+        let warm: Vec<u32> = (100u32..164u32).collect();
+        let _ = eng
+            .prefill_chunk_gpu(
+                &warm,
+                0,
+                true,
+                mode,
+                scratch,
+                prefill,
+                &mut ple,
+                gdn_states,
+                gpu_kv_states,
+                &mut attn,
+            )
+            .unwrap();
+
+        // 1. Measure M=1, M=2, M=4, M=6, M=8 verify step latency!
+        for &m in &[1usize, 2, 4, 6, 8] {
+            let ids: Vec<u32> = (200u32..200u32 + m as u32).collect();
+            let t0 = Instant::now();
+            let iters = 8usize;
+            for it in 0..iters {
+                if m == 1 {
+                    let _ = eng
+                        .step_token_gpu(
+                            ids[0] as usize,
+                            64 + it,
+                            true,
+                            mode,
+                            scratch,
+                            &mut ple,
+                            gdn_states,
+                            gpu_kv_states,
+                            &mut attn,
+                        )
+                        .unwrap();
+                } else {
+                    let _ = eng
+                        .prefill_chunk_gpu(
+                            &ids,
+                            64 + it * m,
+                            true,
+                            mode,
+                            scratch,
+                            prefill,
+                            &mut ple,
+                            gdn_states,
+                            gpu_kv_states,
+                            &mut attn,
+                        )
+                        .unwrap();
+                }
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+            println!(
+                "VERIFY M={m}: {ms:6.2} ms/step ({:5.1} ms/tok, peak {:5.1} tok/s if all accepted)",
+                ms / m as f64,
+                (m as f64) * 1000.0 / ms
+            );
+        }
+
+        // 2. Sub-profile 30x GDN + 40x Shared Expert at M=512:
+        //    How much is hc_read + stq projections vs gdn_seq vs moe_shared?
+        let m = 512usize;
+        let mut t_hc = 0.0f64;
+        let mut t_gdn_proj = 0.0f64;
+        let mut t_gdn_seq = 0.0f64;
+        let mut t_sh = 0.0f64;
+        for l in 0..NUM_LAYERS {
+            let layer = &eng.layers[l];
+            if let AttnOff::Gdn {
+                qkv,
+                z,
+                a,
+                b,
+                conv_w,
+                a_log,
+                dt_bias,
+                norm_w,
+                out_proj,
+            } = layer.attn
+            {
+                let gs = gdn_states.get(&(0, l)).unwrap();
+                // hc_read
+                let tp = Instant::now();
+                let cmd = eng.gpu.new_command_buffer().unwrap();
+                let enc = cmd.compute_command_encoder_no_fence();
+                eng.encode_hc_read_batch_gpu(&enc, layer.hc_attn, prefill, m);
+                enc.end_encoding();
+                cmd.commit();
+                cmd.wait_until_completed();
+                t_hc += tp.elapsed().as_secs_f64() * 1000.0;
+
+                // qkv + z + a + b + out_proj (STQ + MLX8)
+                let tp = Instant::now();
+                let cmd = eng.gpu.new_command_buffer().unwrap();
+                let enc = cmd.compute_command_encoder_no_fence();
+                eng.gpu.encode_stq_spec1_prefill(
+                    &enc,
+                    &prefill.x_in,
+                    &prefill.sc,
+                    &eng.trunk_stq.buf,
+                    qkv.trellis,
+                    &eng.trunk_stq.buf,
+                    qkv.suh,
+                    &eng.trunk_stq.buf,
+                    qkv.svh,
+                    &prefill.y_raw,
+                    &prefill.qkv,
+                    HIDDEN,
+                    GDN_CONV_DIM,
+                    qkv.n,
+                    m,
+                );
+                eng.gpu.encode_stq_spec1_prefill(
+                    &enc,
+                    &prefill.x_in,
+                    &prefill.sc,
+                    &eng.trunk_stq.buf,
+                    z.trellis,
+                    &eng.trunk_stq.buf,
+                    z.suh,
+                    &eng.trunk_stq.buf,
+                    z.svh,
+                    &prefill.y_raw,
+                    &prefill.z,
+                    HIDDEN,
+                    4096,
+                    z.n,
+                    m,
+                );
+                eng.gpu.encode_mlx_8bit(
+                    &enc,
+                    &prefill.x_in,
+                    0,
+                    &eng.trunk.buf,
+                    a.weight,
+                    &eng.trunk.buf,
+                    a.scales,
+                    &eng.trunk.buf,
+                    a.biases,
+                    &prefill.a,
+                    0,
+                    HIDDEN,
+                    32,
+                    m,
+                    1.0,
+                );
+                eng.gpu.encode_mlx_8bit(
+                    &enc,
+                    &prefill.x_in,
+                    0,
+                    &eng.trunk.buf,
+                    b.weight,
+                    &eng.trunk.buf,
+                    b.scales,
+                    &eng.trunk.buf,
+                    b.biases,
+                    &prefill.b,
+                    0,
+                    HIDDEN,
+                    32,
+                    m,
+                    1.0,
+                );
+                eng.gpu.encode_stq_spec1_prefill(
+                    &enc,
+                    &prefill.gdn_y,
+                    &prefill.sc,
+                    &eng.trunk_stq.buf,
+                    out_proj.trellis,
+                    &eng.trunk_stq.buf,
+                    out_proj.suh,
+                    &eng.trunk_stq.buf,
+                    out_proj.svh,
+                    &prefill.y_raw,
+                    &prefill.out_2048,
+                    4096,
+                    HIDDEN,
+                    out_proj.n,
+                    m,
+                );
+                enc.end_encoding();
+                cmd.commit();
+                cmd.wait_until_completed();
+                t_gdn_proj += tp.elapsed().as_secs_f64() * 1000.0;
+
+                // gdn_seq only
+                let tp = Instant::now();
+                let cmd = eng.gpu.new_command_buffer().unwrap();
+                let enc = cmd.compute_command_encoder_no_fence();
+                eng.gpu.encode_gdn_seq(
+                    &enc,
+                    &prefill.qkv,
+                    &prefill.y_raw,
+                    &prefill.z,
+                    &prefill.a,
+                    &prefill.b,
+                    &eng.trunk.buf,
+                    conv_w,
+                    a_log,
+                    dt_bias,
+                    norm_w,
+                    &gs.conv_buf,
+                    &gs.state_s,
+                    &prefill.gdn_y,
+                    m,
+                    RMS_EPS,
+                );
+                enc.end_encoding();
+                cmd.commit();
+                cmd.wait_until_completed();
+                t_gdn_seq += tp.elapsed().as_secs_f64() * 1000.0;
+
+                // moe_shared
+                let tp = Instant::now();
+                let cmd = eng.gpu.new_command_buffer().unwrap();
+                let enc = cmd.compute_command_encoder_no_fence();
+                eng.encode_moe_shared_batch_gpu(&enc, layer, prefill, m);
+                enc.end_encoding();
+                cmd.commit();
+                cmd.wait_until_completed();
+                t_sh += tp.elapsed().as_secs_f64() * 1000.0;
+            }
+        }
+        println!(
+            "GDN+SH SUB-PROFILE (M=512, 30L): hc_read={t_hc:.1}ms | gdn_stq_projs={t_gdn_proj:.1}ms | gdn_seq={t_gdn_seq:.1}ms | moe_shared={t_sh:.1}ms"
+        );
+        drop(rt);
+    }
+
+    #[test]
+    #[ignore]
     fn diag_h1_unet_quality_and_speed() {
         let dir = PathBuf::from("/Users/mio/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw");
         if !dir.exists() {
@@ -5664,7 +5928,7 @@ mod diag_tests {
             let ids256: Vec<u32> = (100u32..356u32).collect();
             for gs in gdn_states.values() {
                 MetalGpuContext::zero_bytes(&gs.conv_buf, 4 * GDN_CONV_DIM * 4);
-                MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 4);
+                MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 2);
             }
             let mut attn = HashMap::new();
             for l in 0..NUM_LAYERS {

@@ -6,6 +6,17 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 47: `float4` + `simd_broadcast` GDN Prefill (`2.82×` Faster `gdn_seq`) + FP16 `GpuGdnState.state_s`
+- **Summary:**
+  - Sub-profiled `gdn+sh` at `M=512` (`diag_spec_verify_and_gdn_profile`) and found `gdn_recurrence_seq` alone consumed `519.9 ms` (~40% of `gdn+sh`) due to 384 scalar global `q_t`/`k_t` reads per token per thread and 16 KB FP32 `S_tg` limiting occupancy to 2 TGs/core.
+  - Rewrote `gdn_recurrence_seq` (`crates/openphoton-metal/src/kernels.metal`) to load all 128 elements of `q_t`/`k_t` in 2 coalesced `float4` loads + hardware `simd_broadcast` (192× fewer global loads, 4× unrolled FMAs) with 8 KB FP16 `threadgroup half S_tg[128][32]` (2× higher GPU core occupancy), cutting `gdn_seq` from **`519.9 ms -> 184.1 ms` (`2.82×` faster)**.
+  - Converted persistent `GpuGdnState.state_s` (`qwen4_gpu.rs`, `qwen4.rs`, `kernels.metal`) to **FP16 (`half`)**, halving GDN recurrent state RAM (`60 -> 30 MB`) and halving `M=1` decode GDN state DRAM bandwidth (`180 -> 90 MB/tok`), while preserving `MmapSysPrefixCache` compatibility.
+- **Verification:**
+  - `diag_qwen4_batched_prefill_parity`: exact top-1 match (`" Paris"`), **`max_diff = 0.00164`**.
+  - `diag_decode_profile_40l` (`M=1`, `top_k=6`): new record **`21.8 tok/s`** (`45.81 ms/tok`, `backbone = 42.22 ms/tok`).
+  - `diag_prefill_profile_40l` (`M=512`, `OPENPHOTON_PREFILL_TOP_K=4`): new record **`234–240.8 tok/s`** sustained (`2.12s` per 512 tokens, `gdn+sh` down from `1,275 -> 868 ms`).
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **31 tests passed**, 0 warnings; `cargo build --release -p openphoton-cli` succeeded.
+
 ### [2026-12-05] Task 46: Concurrent Wave Execution for GDN, Full-Attention, and Interleaved Shared + Routed MoE (`-810` GPU Barriers/Token)
 - **Summary:**
   - Identified that `candle-metal-kernels` uses `MTLDispatchType::Concurrent` with automatic buffer-pointer hazard barriers, and our reused `scratch.sc` / `scratch.partials` pointers were serializing independent projections (`qkv/z/a/b`, `q/k/v`, `router/sh_gate/sh_up/sh_down/moe8`).
