@@ -6,6 +6,23 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-06] Task 70: 10-Round Gated Decode & Bandwidth Optimization Loop (**`32.4 tok/s`** Peak 40L M=1, **`27.81 ms/tok`** Backbone, **`3,841 ms` / `7.0 tok/s`** 72L Serial — All-Time Records!)
+- **Summary (10 rounds, each gated by `diag_decode_profile_40l`, zero regressions kept):**
+  - **R0 Baseline:** `total=37.19 ms/tok (26.9 tok/s)`, `backbone=33.08 ms/tok` (`30x_GDN=21.46ms`, `10x_Full=7.78ms`, `40x_MoE=24.23ms`).
+  - **R1 (Kept):** Pure 32-bit branchless funnel-shift (`((w0 << lshift) & hi_mask) | (w1 >> shift)`) in `unpack_pair_fast` & `unpack_cw1_fast`, eliminating software-emulated 64-bit `ulong` shifts -> `backbone 33.08 -> 30.63 ms/tok` (`-2.45 ms/tok`).
+  - **R2 (Kept):** `as_type<uint>` reinterpret in STQ unpack + `tile_ptr += tile_stride` + `svh` preload + batch-unpack in `stq_spec1_matmul`/`stq_spec1_matmul_ks` -> `total=31.82 ms/tok (31.4 tok/s)`, `backbone=29.97 ms/tok`, `lm_head=1.85 ms/tok`.
+  - **R3 (Reverted):** 4-way batch-unpack in MoE spilled registers (`40x_MoE 19.88 -> 23.51 ms`); immediately reverted per Rule 5.
+  - **R4 (Kept):** 2-way MLP batch-unpack in `stq_spec1_matmul_dual` & `stq_spec1_matmul_triple` -> **`total=30.86 ms/tok (32.4 tok/s)`**, `backbone=28.28 ms/tok`, `30x_GDN=17.92 ms`.
+  - **R5 (Reverted):** `12 KB` GDN SRAM (`s_lo[8]` + `S_hi[96][32]`) dropped TG residency from 4 -> 2 TGs/core (`30x_GDN 17.92 -> 18.32 ms`); immediately reverted.
+  - **R6 (Kept):** 2-way MLP batch-unpack in `moe8_gate_up_matmul` & `moe8_down_matmul_ks` -> `backbone=28.15 ms/tok` (`32.3 tok/s`).
+  - **R7 (Split):** Kept 4-TG `inj[4]` straggler split in `hc_down_and_inj_m1` (`grid 65 -> 68`); reverted 4-SG `hc_up_mix_f32` (`28.15 -> 31.49 ms`).
+  - **R8 (Kept):** `ksplit = 2` for `out_dim = 4096..=8192` (`-15.4 MB/tok` partial-sum DRAM) -> **`backbone=27.81 ms/tok`** (`30x_GDN=17.46 ms`, `10x_Full=6.59 ms`, `40x_MoE=18.69 ms` — all-time records!).
+  - **R9–R10 (Kept 2-way MLP, Reverted `ksplit=8`):** Upgraded `stq_spec1_matmul` (`lm_head` down to `0.70–2.24 ms/tok`) & `stq_spec1_matmul_ks` to 2-way MLP; restored `ksplit=16` for `out_dim <= 2048`.
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `32/32` workspace tests PASS.
+  - `diag_qwen4_batched_prefill_parity`: exact top-1 `" Paris"` (`max_diff = 0.00045`), 72L serial **`3,841.3 ms` (`7.0 tok/s`)** — new all-time record (down from `4,202.1 ms` at Task 68 and `4,556.1 ms` at Task 53!).
+  - Release binary rebuilt (`cargo build --release -p openphoton-cli`), server restarted on port `8090`, and verified live in `prime-agent`.
+
 ### [2026-12-06] Task 69: Persist Metal Performance Regression Gate & Workspace Skill (`/learn`)
 - **Summary:**
   - Updated `AGENTS.md` with Rule 5 (**Performance Regression Gate**): requires before/after `diag_decode_profile_40l` and `diag_qwen4_batched_prefill_parity` measurements (with daemon stopped) for every `openphoton-metal`/`openphoton-serve` optimization commit, forbidding net decode-speed regressions.

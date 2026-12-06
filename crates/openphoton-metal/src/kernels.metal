@@ -26,6 +26,8 @@ struct UnpackIdx {
     uint i0_2;
     uint i1_2;
     uint shift;
+    uint lshift;
+    uint hi_mask;
     uint fresh;
 };
 
@@ -39,29 +41,26 @@ inline UnpackIdx make_unpack_idx(uint n, uint tid) {
     uint index0 = bit0 >> 5;
     uint index1 = (bit2 - 1u) >> 5;
     uint shift = (index1 + 1u) * 32u - bit2;
+    uint lshift = (32u - shift) & 31u;
+    uint hi_mask = (shift != 0u) ? 0xFFFFFFFFu : 0u;
     uint i0 = (index0 >= word_count) ? (index0 - word_count) : index0;
     uint i1 = (index1 >= word_count) ? (index1 - word_count) : index1;
-    return UnpackIdx { i0 * 2u, i1 * 2u, shift, e1 - e0 };
+    return UnpackIdx { i0 * 2u, i1 * 2u, shift, lshift, hi_mask, e1 - e0 };
 }
 
 inline void unpack_pair_fast(device const ushort* words, UnpackIdx u, thread ushort& cw0, thread ushort& cw1) {
-    packed_ushort2 p0 = *(device const packed_ushort2*)(words + u.i0_2);
-    packed_ushort2 p1 = *(device const packed_ushort2*)(words + u.i1_2);
-    uint w0 = uint(p0.x) | (uint(p0.y) << 16);
-    uint w1 = uint(p1.x) | (uint(p1.y) << 16);
-    ulong merged = (ulong(w0) << 32) | ulong(w1);
-    uint funnel = uint(merged >> u.shift);
+    uint w0 = as_type<uint>(ushort2(*(device const packed_ushort2*)(words + u.i0_2)));
+    uint w1 = as_type<uint>(ushort2(*(device const packed_ushort2*)(words + u.i1_2)));
+    uint funnel = ((w0 << u.lshift) & u.hi_mask) | (w1 >> u.shift);
     cw0 = ushort((funnel >> u.fresh) & 0xFFFFu);
     cw1 = ushort(funnel & 0xFFFFu);
 }
 
 inline ushort unpack_cw1_fast(device const ushort* words, UnpackIdx u) {
-    packed_ushort2 p0 = *(device const packed_ushort2*)(words + u.i0_2);
-    packed_ushort2 p1 = *(device const packed_ushort2*)(words + u.i1_2);
-    uint w0 = uint(p0.x) | (uint(p0.y) << 16);
-    uint w1 = uint(p1.x) | (uint(p1.y) << 16);
-    ulong merged = (ulong(w0) << 32) | ulong(w1);
-    return ushort(uint(merged >> u.shift) & 0xFFFFu);
+    uint w0 = as_type<uint>(ushort2(*(device const packed_ushort2*)(words + u.i0_2)));
+    uint w1 = as_type<uint>(ushort2(*(device const packed_ushort2*)(words + u.i1_2)));
+    uint funnel = ((w0 << u.lshift) & u.hi_mask) | (w1 >> u.shift);
+    return ushort(funnel & 0xFFFFu);
 }
 
 // 2-barrier double-buffered Hadamard-128 (down from 5 barriers -> -4,500+ barriers/tok!):
@@ -208,67 +207,63 @@ kernel void stq_spec1_matmul(
 
     device const float* sc_m = sc + m * p.in_dim;
     UnpackIdx uidx = make_unpack_idx(p.n, tid);
+    uint tile_stride = ot * p.n;
+    device const ushort* tile_ptr = trellis + (tk0 * ot + tn_base) * p.n;
 
+    #pragma unroll(2)
     for (uint tk = tk0; tk < tk1; ++tk) {
         float2 sv = *(device const float2*)(sc_m + tk * 16u + r0);
-        uint base_tile = (tk * ot + tn_base) * p.n;
-        ushort cw0, cw1;
-        float w0, w1;
+        ushort c00, c01, c10, c11;
+        #define SPEC1_PAIR(I0, I1, A0, A1) \
+            unpack_pair_fast(tile_ptr + (I0) * p.n, uidx, c00, c01); \
+            unpack_pair_fast(tile_ptr + (I1) * p.n, uidx, c10, c11); \
+            A0 = fma(sv.x, half_sum_raw((uint(c00 & 0x7FFFu) * p.mult) & p.mask), fma(sv.y, half_sum_raw((uint(c01 & 0x7FFFu) * p.mult) & p.mask), A0)); \
+            A1 = fma(sv.x, half_sum_raw((uint(c10 & 0x7FFFu) * p.mult) & p.mask), fma(sv.y, half_sum_raw((uint(c11 & 0x7FFFu) * p.mult) & p.mask), A1));
 
-        #define SPEC1_TILE(IDX, ACC) \
-            unpack_pair_fast(trellis + base_tile + (IDX) * p.n, uidx, cw0, cw1); \
-            w0 = half_sum_raw((uint(cw0 & 0x7FFFu) * p.mult) & p.mask); \
-            w1 = half_sum_raw((uint(cw1 & 0x7FFFu) * p.mult) & p.mask); \
-            ACC = fma(sv.x, w0, fma(sv.y, w1, ACC));
-
-        SPEC1_TILE(0u, acc0)
-        SPEC1_TILE(1u, acc1)
-        SPEC1_TILE(2u, acc2)
-        SPEC1_TILE(3u, acc3)
-        SPEC1_TILE(4u, acc4)
-        SPEC1_TILE(5u, acc5)
-        SPEC1_TILE(6u, acc6)
-        SPEC1_TILE(7u, acc7)
-        #undef SPEC1_TILE
+        SPEC1_PAIR(0u, 1u, acc0, acc1)
+        SPEC1_PAIR(2u, 3u, acc2, acc3)
+        SPEC1_PAIR(4u, 5u, acc4, acc5)
+        SPEC1_PAIR(6u, 7u, acc6, acc7)
+        #undef SPEC1_PAIR
+        tile_ptr += tile_stride;
     }
 
-    // Lock-free intra-simdgroup reduction (ZERO 4 KB red[8][128] SRAM, ZERO barriers!) + hoisted * 4096.0f!
-    // All 8 threads for column `c` differ only in tid bits 0, 2, 3 -> XOR masks 1, 4, 8!
+    // Lock-free intra-simdgroup reduction (ZERO 4 KB red[8][128] SRAM, ZERO barriers!)
     #define SIMD_RED8(A) \
         A += simd_shuffle_xor(A, 1u); \
         A += simd_shuffle_xor(A, 4u); \
-        A += simd_shuffle_xor(A, 8u); \
-        A *= 4096.0f;
+        A += simd_shuffle_xor(A, 8u);
     SIMD_RED8(acc0) SIMD_RED8(acc1) SIMD_RED8(acc2) SIMD_RED8(acc3)
     SIMD_RED8(acc4) SIMD_RED8(acc5) SIMD_RED8(acc6) SIMD_RED8(acc7)
     #undef SIMD_RED8
 
     if (p.ksplit == 1u) {
+        float svh_v = float(svh[ob * 128u + tid]);
         threadgroup float s0[128];
         threadgroup float s1[128];
         if ((tid & 13u) == 0u) {
-            s0[0u * 16u + c] = acc0;
-            s0[1u * 16u + c] = acc1;
-            s0[2u * 16u + c] = acc2;
-            s0[3u * 16u + c] = acc3;
-            s0[4u * 16u + c] = acc4;
-            s0[5u * 16u + c] = acc5;
-            s0[6u * 16u + c] = acc6;
-            s0[7u * 16u + c] = acc7;
+            s0[0u * 16u + c] = acc0 * 4096.0f;
+            s0[1u * 16u + c] = acc1 * 4096.0f;
+            s0[2u * 16u + c] = acc2 * 4096.0f;
+            s0[3u * 16u + c] = acc3 * 4096.0f;
+            s0[4u * 16u + c] = acc4 * 4096.0f;
+            s0[5u * 16u + c] = acc5 * 4096.0f;
+            s0[6u * 16u + c] = acc6 * 4096.0f;
+            s0[7u * 16u + c] = acc7 * 4096.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float hv = hadamard128_reg(s0[tid], tid, s0, s1);
-        out_buf[m * p.out_dim + ob * 128u + tid] = hv * float(svh[ob * 128u + tid]);
+        out_buf[m * p.out_dim + ob * 128u + tid] = hv * svh_v;
     } else if ((tid & 13u) == 0u) {
         uint out_base = (m * p.ksplit + ks) * p.out_dim + ob * 128u + c;
-        out_buf[out_base + 0u * 16u] = acc0;
-        out_buf[out_base + 1u * 16u] = acc1;
-        out_buf[out_base + 2u * 16u] = acc2;
-        out_buf[out_base + 3u * 16u] = acc3;
-        out_buf[out_base + 4u * 16u] = acc4;
-        out_buf[out_base + 5u * 16u] = acc5;
-        out_buf[out_base + 6u * 16u] = acc6;
-        out_buf[out_base + 7u * 16u] = acc7;
+        out_buf[out_base + 0u * 16u] = acc0 * 4096.0f;
+        out_buf[out_base + 1u * 16u] = acc1 * 4096.0f;
+        out_buf[out_base + 2u * 16u] = acc2 * 4096.0f;
+        out_buf[out_base + 3u * 16u] = acc3 * 4096.0f;
+        out_buf[out_base + 4u * 16u] = acc4 * 4096.0f;
+        out_buf[out_base + 5u * 16u] = acc5 * 4096.0f;
+        out_buf[out_base + 6u * 16u] = acc6 * 4096.0f;
+        out_buf[out_base + 7u * 16u] = acc7 * 4096.0f;
     }
 }
 
@@ -313,24 +308,18 @@ kernel void stq_spec1_matmul_ks(
     #pragma unroll(2)
     for (uint tk = tk0; tk < tk1; ++tk) {
         float2 sv = *(device const float2*)(sc_m + tk * 16u + r0);
-        ushort cw0, cw1;
-        float w0, w1;
+        ushort c00, c01, c10, c11;
+        #define SPEC1_PAIR(I0, I1, A0, A1) \
+            unpack_pair_fast(tile_ptr + (I0) * p.n, uidx, c00, c01); \
+            unpack_pair_fast(tile_ptr + (I1) * p.n, uidx, c10, c11); \
+            A0 = fma(sv.x, half_sum_raw((uint(c00 & 0x7FFFu) * p.mult) & p.mask), fma(sv.y, half_sum_raw((uint(c01 & 0x7FFFu) * p.mult) & p.mask), A0)); \
+            A1 = fma(sv.x, half_sum_raw((uint(c10 & 0x7FFFu) * p.mult) & p.mask), fma(sv.y, half_sum_raw((uint(c11 & 0x7FFFu) * p.mult) & p.mask), A1));
 
-        #define SPEC1KS_TILE(IDX, ACC) \
-            unpack_pair_fast(tile_ptr + (IDX) * p.n, uidx, cw0, cw1); \
-            w0 = half_sum_raw((uint(cw0 & 0x7FFFu) * p.mult) & p.mask); \
-            w1 = half_sum_raw((uint(cw1 & 0x7FFFu) * p.mult) & p.mask); \
-            ACC = fma(sv.x, w0, fma(sv.y, w1, ACC));
-
-        SPEC1KS_TILE(0u, acc0)
-        SPEC1KS_TILE(1u, acc1)
-        SPEC1KS_TILE(2u, acc2)
-        SPEC1KS_TILE(3u, acc3)
-        SPEC1KS_TILE(4u, acc4)
-        SPEC1KS_TILE(5u, acc5)
-        SPEC1KS_TILE(6u, acc6)
-        SPEC1KS_TILE(7u, acc7)
-        #undef SPEC1KS_TILE
+        SPEC1_PAIR(0u, 1u, acc0, acc1)
+        SPEC1_PAIR(2u, 3u, acc2, acc3)
+        SPEC1_PAIR(4u, 5u, acc4, acc5)
+        SPEC1_PAIR(6u, 7u, acc6, acc7)
+        #undef SPEC1_PAIR
         tile_ptr += tile_stride;
     }
 
@@ -500,24 +489,18 @@ kernel void stq_spec1_matmul_dual(
     #pragma unroll(2)
     for (uint tk = tk0; tk < tk1; ++tk) {
         float2 sv = *(device const float2*)(sc_m + tk * 16u + r0);
-        ushort cw0, cw1;
-        float w0, w1;
+        ushort c00, c01, c10, c11;
+        #define SPEC1D_PAIR(I0, I1, A0, A1) \
+            unpack_pair_fast(tile_ptr + (I0) * n, uidx, c00, c01); \
+            unpack_pair_fast(tile_ptr + (I1) * n, uidx, c10, c11); \
+            A0 = fma(sv.x, half_sum_raw((uint(c00 & 0x7FFFu) * mult) & mask), fma(sv.y, half_sum_raw((uint(c01 & 0x7FFFu) * mult) & mask), A0)); \
+            A1 = fma(sv.x, half_sum_raw((uint(c10 & 0x7FFFu) * mult) & mask), fma(sv.y, half_sum_raw((uint(c11 & 0x7FFFu) * mult) & mask), A1));
 
-        #define SPEC1D_TILE(IDX, ACC) \
-            unpack_pair_fast(tile_ptr + (IDX) * n, uidx, cw0, cw1); \
-            w0 = half_sum_raw((uint(cw0 & 0x7FFFu) * mult) & mask); \
-            w1 = half_sum_raw((uint(cw1 & 0x7FFFu) * mult) & mask); \
-            ACC = fma(sv.x, w0, fma(sv.y, w1, ACC));
-
-        SPEC1D_TILE(0u, acc0)
-        SPEC1D_TILE(1u, acc1)
-        SPEC1D_TILE(2u, acc2)
-        SPEC1D_TILE(3u, acc3)
-        SPEC1D_TILE(4u, acc4)
-        SPEC1D_TILE(5u, acc5)
-        SPEC1D_TILE(6u, acc6)
-        SPEC1D_TILE(7u, acc7)
-        #undef SPEC1D_TILE
+        SPEC1D_PAIR(0u, 1u, acc0, acc1)
+        SPEC1D_PAIR(2u, 3u, acc2, acc3)
+        SPEC1D_PAIR(4u, 5u, acc4, acc5)
+        SPEC1D_PAIR(6u, 7u, acc6, acc7)
+        #undef SPEC1D_PAIR
         tile_ptr += tile_stride;
     }
 
@@ -616,24 +599,18 @@ kernel void stq_spec1_matmul_triple(
     #pragma unroll(2)
     for (uint tk = tk0; tk < tk1; ++tk) {
         float2 sv = *(device const float2*)(sc_m + tk * 16u + r0);
-        ushort cw0, cw1;
-        float w0, w1;
+        ushort c00, c01, c10, c11;
+        #define SPEC1T_PAIR(I0, I1, A0, A1) \
+            unpack_pair_fast(tile_ptr + (I0) * n, uidx, c00, c01); \
+            unpack_pair_fast(tile_ptr + (I1) * n, uidx, c10, c11); \
+            A0 = fma(sv.x, half_sum_raw((uint(c00 & 0x7FFFu) * mult) & mask), fma(sv.y, half_sum_raw((uint(c01 & 0x7FFFu) * mult) & mask), A0)); \
+            A1 = fma(sv.x, half_sum_raw((uint(c10 & 0x7FFFu) * mult) & mask), fma(sv.y, half_sum_raw((uint(c11 & 0x7FFFu) * mult) & mask), A1));
 
-        #define SPEC1T_TILE(IDX, ACC) \
-            unpack_pair_fast(tile_ptr + (IDX) * n, uidx, cw0, cw1); \
-            w0 = half_sum_raw((uint(cw0 & 0x7FFFu) * mult) & mask); \
-            w1 = half_sum_raw((uint(cw1 & 0x7FFFu) * mult) & mask); \
-            ACC = fma(sv.x, w0, fma(sv.y, w1, ACC));
-
-        SPEC1T_TILE(0u, acc0)
-        SPEC1T_TILE(1u, acc1)
-        SPEC1T_TILE(2u, acc2)
-        SPEC1T_TILE(3u, acc3)
-        SPEC1T_TILE(4u, acc4)
-        SPEC1T_TILE(5u, acc5)
-        SPEC1T_TILE(6u, acc6)
-        SPEC1T_TILE(7u, acc7)
-        #undef SPEC1T_TILE
+        SPEC1T_PAIR(0u, 1u, acc0, acc1)
+        SPEC1T_PAIR(2u, 3u, acc2, acc3)
+        SPEC1T_PAIR(4u, 5u, acc4, acc5)
+        SPEC1T_PAIR(6u, 7u, acc6, acc7)
+        #undef SPEC1T_PAIR
         tile_ptr += tile_stride;
     }
 
@@ -1295,32 +1272,23 @@ kernel void hc_down_and_inj_m1(
     uint3 tgid [[threadgroup_position_in_grid]]
 ) {
     device const float4* x4 = (device const float4*)x;
-    if (tgid.x == 64u) {
-        device const packed_ushort4* w4_0 = (device const packed_ushort4*)(inj_w + 0u * 8192u);
-        device const packed_ushort4* w4_1 = (device const packed_ushort4*)(inj_w + 1u * 8192u);
-        device const packed_ushort4* w4_2 = (device const packed_ushort4*)(inj_w + 2u * 8192u);
-        device const packed_ushort4* w4_3 = (device const packed_ushort4*)(inj_w + 3u * 8192u);
-        float4 a0 = float4(0.0f), a1 = float4(0.0f), a2 = float4(0.0f), a3 = float4(0.0f);
+    if (tgid.x >= 64u) {
+        uint row = tgid.x - 64u;
+        device const packed_ushort4* w4 = (device const packed_ushort4*)(inj_w + row * 8192u);
+        float4 a0 = float4(0.0f), a1 = float4(0.0f);
         #pragma unroll(2)
-        for (uint k = lane; k < 2048u; k += 32u) {
-            float4 xv = x4[k];
-            ushort4 w0 = ushort4(w4_0[k]);
-            ushort4 w1 = ushort4(w4_1[k]);
-            ushort4 w2 = ushort4(w4_2[k]);
-            ushort4 w3 = ushort4(w4_3[k]);
-            a0 = fma(xv, bf16x4_to_f32x4(w0), a0);
-            a1 = fma(xv, bf16x4_to_f32x4(w1), a1);
-            a2 = fma(xv, bf16x4_to_f32x4(w2), a2);
-            a3 = fma(xv, bf16x4_to_f32x4(w3), a3);
+        for (uint k = lane; k < 2048u; k += 64u) {
+            float4 xv0 = x4[k];
+            float4 xv1 = x4[k + 32u];
+            ushort4 w0 = ushort4(w4[k]);
+            ushort4 w1 = ushort4(w4[k + 32u]);
+            a0 = fma(xv0, bf16x4_to_f32x4(w0), a0);
+            a1 = fma(xv1, bf16x4_to_f32x4(w1), a1);
         }
-        float4 sv = float4(
-            simd_sum((a0.x + a0.y) + (a0.z + a0.w)),
-            simd_sum((a1.x + a1.y) + (a1.z + a1.w)),
-            simd_sum((a2.x + a2.y) + (a2.z + a2.w)),
-            simd_sum((a3.x + a3.y) + (a3.z + a3.w))
-        ) * 0.25f;
+        float4 a = a0 + a1;
+        float sv = simd_sum((a.x + a.y) + (a.z + a.w)) * 0.25f;
         if (lane == 0u) {
-            *(device float4*)inj_out = 2.0f / (1.0f + exp2(sv * (-1.4426950408889634f)));
+            inj_out[row] = 2.0f / (1.0f + exp2(sv * (-1.4426950408889634f)));
         }
         return;
     }
@@ -1756,7 +1724,7 @@ kernel void gdn_recurrence_step_fast(
     float beta = simd_broadcast_first(beta_l0);
 
     // 3. Hybrid register (c=0..63) + 8 KB SRAM (c=64..127) state_s cache:
-    // Cuts threadgroup SRAM in HALF (16 KB -> 8 KB -> 2x GPU occupancy on M2 Pro!), 100% exact FP32, ZERO barriers!
+    // Fits 4 TGs/core on M2 Pro's 32 KB threadgroup memory, 100% exact FP32, ZERO barriers!
     float4 s_lo[16];
     threadgroup float S_hi[64][32];
     device float* s_head = state_s + vh * 16384u + d;
@@ -1794,8 +1762,6 @@ kernel void gdn_recurrence_step_fast(
     float sk = ((sk0 + sk1) + (sk2 + sk3)) * decay;
     float delta = beta * (v_d - sk);
 
-    // Pre-multiply delta into kv? Wait: delta varies per lane (d), whereas kv varies per lane (cg)!
-    // So keep delta * kc per lane, using incremental s_ptr += 512u!
     s_ptr = s_head;
     float y0 = 0.0f, y1 = 0.0f, y2 = 0.0f, y3 = 0.0f;
     #pragma unroll
@@ -2332,27 +2298,19 @@ kernel void moe8_down_matmul_ks(
     #pragma unroll(2)
     for (uint tk = tk0; tk < tk1; ++tk) {
         float2 sv = *(device const float2*)(sc_m + tk * 16u + r0);
-        ushort cw1;
-        uint prod, rot_prod;
-        float w0, w1;
-
-        #define MOED_TILE(IDX, ACC) \
-            cw1 = unpack_cw1_fast(tile_ptr + (IDX) * n, uidx); \
-            prod = uint(cw1) * mult; \
-            rot_prod = rotate(prod, rot); \
-            w0 = half_sum_raw(prod & mask0); \
-            w1 = half_sum_raw(rot_prod & mask1); \
-            ACC = fma(sv.x, w0, fma(sv.y, w1, ACC));
-
-        MOED_TILE(0u, acc0)
-        MOED_TILE(1u, acc1)
-        MOED_TILE(2u, acc2)
-        MOED_TILE(3u, acc3)
-        MOED_TILE(4u, acc4)
-        MOED_TILE(5u, acc5)
-        MOED_TILE(6u, acc6)
-        MOED_TILE(7u, acc7)
-        #undef MOED_TILE
+        #define MOED_PAIR(I0, I1, A0, A1) { \
+            ushort cw_a = unpack_cw1_fast(tile_ptr + (I0) * n, uidx); \
+            ushort cw_b = unpack_cw1_fast(tile_ptr + (I1) * n, uidx); \
+            uint pa = uint(cw_a) * mult; \
+            uint pb = uint(cw_b) * mult; \
+            A0 = fma(sv.x, half_sum_raw(pa & mask0), fma(sv.y, half_sum_raw(rotate(pa, rot) & mask1), A0)); \
+            A1 = fma(sv.x, half_sum_raw(pb & mask0), fma(sv.y, half_sum_raw(rotate(pb, rot) & mask1), A1)); \
+        }
+        MOED_PAIR(0u, 1u, acc0, acc1)
+        MOED_PAIR(2u, 3u, acc2, acc3)
+        MOED_PAIR(4u, 5u, acc4, acc5)
+        MOED_PAIR(6u, 7u, acc6, acc7)
+        #undef MOED_PAIR
         tile_ptr += tile_stride;
     }
 
@@ -2491,27 +2449,19 @@ kernel void moe8_gate_up_matmul(
     #pragma unroll(2)
     for (uint tk = tk0; tk < tk1; ++tk) {
         float2 sv = *(device const float2*)(sc_m + tk * 16u + r0);
-        ushort cw1;
-        uint prod, rot_prod;
-        float w0, w1;
-
-        #define MOE_GU_TILE(IDX, ACC) \
-            cw1 = unpack_cw1_fast(tile_ptr + (IDX) * n, uidx); \
-            prod = uint(cw1) * mult; \
-            rot_prod = rotate(prod, rot); \
-            w0 = half_sum_raw(prod & mask0); \
-            w1 = half_sum_raw(rot_prod & mask1); \
-            ACC = fma(sv.x, w0, fma(sv.y, w1, ACC));
-
-        MOE_GU_TILE(0u, acc0)
-        MOE_GU_TILE(1u, acc1)
-        MOE_GU_TILE(2u, acc2)
-        MOE_GU_TILE(3u, acc3)
-        MOE_GU_TILE(4u, acc4)
-        MOE_GU_TILE(5u, acc5)
-        MOE_GU_TILE(6u, acc6)
-        MOE_GU_TILE(7u, acc7)
-        #undef MOE_GU_TILE
+        #define MOED_PAIR(I0, I1, A0, A1) { \
+            ushort cw_a = unpack_cw1_fast(tile_ptr + (I0) * n, uidx); \
+            ushort cw_b = unpack_cw1_fast(tile_ptr + (I1) * n, uidx); \
+            uint pa = uint(cw_a) * mult; \
+            uint pb = uint(cw_b) * mult; \
+            A0 = fma(sv.x, half_sum_raw(pa & mask0), fma(sv.y, half_sum_raw(rotate(pa, rot) & mask1), A0)); \
+            A1 = fma(sv.x, half_sum_raw(pb & mask0), fma(sv.y, half_sum_raw(rotate(pb, rot) & mask1), A1)); \
+        }
+        MOED_PAIR(0u, 1u, acc0, acc1)
+        MOED_PAIR(2u, 3u, acc2, acc3)
+        MOED_PAIR(4u, 5u, acc4, acc5)
+        MOED_PAIR(6u, 7u, acc6, acc7)
+        #undef MOED_PAIR
         tile_ptr += tile_stride;
     }
 

@@ -722,9 +722,9 @@ impl MetalGpuContext {
         let want = if out_dim <= 2048 {
             16
         } else if out_dim <= 8192 {
-            // out_dim=4096/8192 already has 32/64 output blocks (128/256 TGs at ksplit=4 -> 384 TGs in dual qkv+z!):
-            // cuts qkv/z/q partial-sum DRAM traffic in HALF (-15.4 MB/tok) while keeping M2 Pro 100% saturated!
-            4
+            // out_dim=4096/8192 has 32/64 output blocks (192 TGs in dual qkv+z at ksplit=2 -> 10.1 TGs/core):
+            // cuts qkv/z/q partial-sum DRAM traffic in HALF again (-15.4 MB/tok)!
+            2
         } else {
             1
         };
@@ -1901,7 +1901,7 @@ impl MetalGpuContext {
             enc.set_output_buffer(6, Some(inj_out_buf), 0);
             enc.dispatch_thread_groups(
                 MTLSize {
-                    width: 65,
+                    width: 68,
                     height: 1,
                     depth: 1,
                 },
