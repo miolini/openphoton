@@ -1782,41 +1782,42 @@ kernel void gdn_recurrence_step_fast(
     );
     float v_d = v_acc / (1.0f + exp(-v_acc));
 
-    float apd = a_in[vh] + bf16_to_f32(dt_bias[vh]);
-    float sp = (apd > 20.0f) ? apd : log(1.0f + exp(apd));
-    float decay = exp(-exp(bf16_to_f32(a_log[vh])) * sp);
-    float beta = 1.0f / (1.0f + exp(-b_in[vh]));
+    float decay_l0 = 0.0f, beta_l0 = 0.0f;
+    if (lane == 0u) {
+        float apd = a_in[vh] + bf16_to_f32(dt_bias[vh]);
+        float sp = (apd > 20.0f) ? apd : log(1.0f + exp(apd));
+        decay_l0 = exp(-exp(bf16_to_f32(a_log[vh])) * sp);
+        beta_l0 = 1.0f / (1.0f + exp(-b_in[vh]));
+    }
+    float decay = simd_broadcast_first(decay_l0);
+    float beta = simd_broadcast_first(beta_l0);
 
     // 3. Hybrid register (c=0..63) + 8 KB SRAM (c=64..127) state_s cache:
     // Cuts threadgroup SRAM in HALF (16 KB -> 8 KB -> 2x GPU occupancy on M2 Pro!), 100% exact FP32, ZERO barriers!
     float4 s_lo[16];
     threadgroup float S_hi[64][32];
     device float* s_head = state_s + vh * 16384u + d;
+    device float* s_ptr = s_head;
     float sk0 = 0.0f, sk1 = 0.0f, sk2 = 0.0f, sk3 = 0.0f;
     #pragma unroll
     for (uint cg = 0u; cg < 16u; ++cg) {
         float4 kc = simd_broadcast(kv, cg);
-        uint c = cg * 4u;
-        float4 sv = float4(
-            s_head[(c + 0u) * 128u],
-            s_head[(c + 1u) * 128u],
-            s_head[(c + 2u) * 128u],
-            s_head[(c + 3u) * 128u]
-        );
+        float4 sv = float4(s_ptr[0u], s_ptr[128u], s_ptr[256u], s_ptr[384u]);
         s_lo[cg] = sv;
         sk0 = fma(sv.x, kc.x, sk0);
         sk1 = fma(sv.y, kc.y, sk1);
         sk2 = fma(sv.z, kc.z, sk2);
         sk3 = fma(sv.w, kc.w, sk3);
+        s_ptr += 512u;
     }
+    #pragma unroll(2)
     for (uint cg = 16u; cg < 32u; ++cg) {
         float4 kc = simd_broadcast(kv, cg);
-        uint c = cg * 4u;
-        uint ch = c - 64u;
-        float s0 = s_head[(c + 0u) * 128u];
-        float s1 = s_head[(c + 1u) * 128u];
-        float s2 = s_head[(c + 2u) * 128u];
-        float s3 = s_head[(c + 3u) * 128u];
+        uint ch = (cg - 16u) * 4u;
+        float s0 = s_ptr[0u];
+        float s1 = s_ptr[128u];
+        float s2 = s_ptr[256u];
+        float s3 = s_ptr[384u];
         S_hi[ch + 0u][lane] = s0;
         S_hi[ch + 1u][lane] = s1;
         S_hi[ch + 2u][lane] = s2;
@@ -1825,43 +1826,48 @@ kernel void gdn_recurrence_step_fast(
         sk1 = fma(s1, kc.y, sk1);
         sk2 = fma(s2, kc.z, sk2);
         sk3 = fma(s3, kc.w, sk3);
+        s_ptr += 512u;
     }
     float sk = ((sk0 + sk1) + (sk2 + sk3)) * decay;
     float delta = beta * (v_d - sk);
 
+    // Pre-multiply delta into kv? Wait: delta varies per lane (d), whereas kv varies per lane (cg)!
+    // So keep delta * kc per lane, using incremental s_ptr += 512u!
+    s_ptr = s_head;
     float y0 = 0.0f, y1 = 0.0f, y2 = 0.0f, y3 = 0.0f;
     #pragma unroll
     for (uint cg = 0u; cg < 16u; ++cg) {
         float4 kc = simd_broadcast(kv, cg);
         float4 qc = simd_broadcast(qv, cg);
-        uint c = cg * 4u;
         float4 sv = fma(s_lo[cg], decay, delta * kc);
-        s_head[(c + 0u) * 128u] = sv.x;
-        s_head[(c + 1u) * 128u] = sv.y;
-        s_head[(c + 2u) * 128u] = sv.z;
-        s_head[(c + 3u) * 128u] = sv.w;
+        s_ptr[0u] = sv.x;
+        s_ptr[128u] = sv.y;
+        s_ptr[256u] = sv.z;
+        s_ptr[384u] = sv.w;
         y0 = fma(sv.x, qc.x, y0);
         y1 = fma(sv.y, qc.y, y1);
         y2 = fma(sv.z, qc.z, y2);
         y3 = fma(sv.w, qc.w, y3);
+        s_ptr += 512u;
     }
+    #pragma unroll(2)
     for (uint cg = 16u; cg < 32u; ++cg) {
         float4 kc = simd_broadcast(kv, cg);
         float4 qc = simd_broadcast(qv, cg);
-        uint c = cg * 4u;
-        uint ch = c - 64u;
+        uint ch = (cg - 16u) * 4u;
         float sv0 = fma(S_hi[ch + 0u][lane], decay, delta * kc.x);
         float sv1 = fma(S_hi[ch + 1u][lane], decay, delta * kc.y);
         float sv2 = fma(S_hi[ch + 2u][lane], decay, delta * kc.z);
         float sv3 = fma(S_hi[ch + 3u][lane], decay, delta * kc.w);
-        s_head[(c + 0u) * 128u] = sv0;
-        s_head[(c + 1u) * 128u] = sv1;
-        s_head[(c + 2u) * 128u] = sv2;
-        s_head[(c + 3u) * 128u] = sv3;
+        s_ptr[0u] = sv0;
+        s_ptr[128u] = sv1;
+        s_ptr[256u] = sv2;
+        s_ptr[384u] = sv3;
         y0 = fma(sv0, qc.x, y0);
         y1 = fma(sv1, qc.y, y1);
         y2 = fma(sv2, qc.z, y2);
         y3 = fma(sv3, qc.w, y3);
+        s_ptr += 512u;
     }
     y_raw_out[vh * 128u + d] = (y0 + y1) + (y2 + y3);
 }
@@ -1896,23 +1902,26 @@ kernel void gdn_post_norm_gate_prerot(
 
     float y_inv = rsqrt((sg_red[0] + sg_red[1] + sg_red[2] + sg_red[3]) * (1.0f / 128.0f) + p.rms_eps);
     float yn = yv * y_inv * nw;
-    float zg = 1.0f / (1.0f + exp(-zv));
+    float zg = 1.0f / (1.0f + exp2(zv * (-1.4426950408889634f)));
+
+    // Prefetch conv_buf shift inputs BEFORE hadamard128_reg barriers to hide 64 KB DRAM read latency!
+    float4 sh_c1 = float4(0.0f), sh_c2 = float4(0.0f), sh_q = float4(0.0f);
+    if (vh < 16u) {
+        uint g4 = vh * 128u + d;
+        sh_c1 = ((device const float4*)(conv_buf + 1u * 8192u))[g4];
+        sh_c2 = ((device const float4*)(conv_buf + 2u * 8192u))[g4];
+        sh_q = ((device const float4*)qkv_raw)[g4];
+    }
 
     threadgroup float s0[128];
     threadgroup float s1[128];
     sc_out[idx] = hadamard128_reg((yn * zg) * suhv, d, s0, s1);
 
-    // Fused vectorized float4 conv_buf shift (16 TGs * 128 threads * 4 floats = 8192):
-    // eliminates 30 separate gdn_shift_conv dispatches/tok!
     if (vh < 16u) {
         uint g4 = vh * 128u + d;
-        device float4* c0 = (device float4*)(conv_buf + 0u * 8192u);
-        device float4* c1 = (device float4*)(conv_buf + 1u * 8192u);
-        device float4* c2 = (device float4*)(conv_buf + 2u * 8192u);
-        device const float4* q4 = (device const float4*)qkv_raw;
-        c0[g4] = c1[g4];
-        c1[g4] = c2[g4];
-        c2[g4] = q4[g4];
+        ((device float4*)(conv_buf + 0u * 8192u))[g4] = sh_c1;
+        ((device float4*)(conv_buf + 1u * 8192u))[g4] = sh_c2;
+        ((device float4*)(conv_buf + 2u * 8192u))[g4] = sh_q;
     }
 }
 
@@ -4308,7 +4317,7 @@ kernel void full_attn_decode_gqa_splitk(
         l_i[qg] = 0.0f;
     }
 
-    // Software-pipelined KV prefetch: overlaps DRAM fetch of kv+1 with 8-head exp2/fma ALU of kv!
+    // Branchless software-pipelined KV prefetch: unconditional next-KV fetch inside hot loop + 1-step epilogue!
     if (kv0 < kv1) {
         uint kv_base = kv0 * 512u + kvh * 256u;
         device const half4* k4 = (device const half4*)(k_all + kv_base);
@@ -4318,32 +4327,34 @@ kernel void full_attn_decode_gqa_splitk(
         float4 vf0 = float4(v4[d_vec]);
         float4 vf1 = float4(v4[d_vec + 1u]);
 
-        for (uint kv = kv0; kv < kv1; ++kv) {
-            float4 nkf0 = float4(0.0f), nkf1 = float4(0.0f);
-            float4 nvf0 = float4(0.0f), nvf1 = float4(0.0f);
-            if (kv + 1u < kv1) {
-                uint nbase = (kv + 1u) * 512u + kvh * 256u;
-                device const half4* nk4 = (device const half4*)(k_all + nbase);
-                device const half4* nv4 = (device const half4*)(v_all + nbase);
-                nkf0 = float4(nk4[d_vec]);
-                nkf1 = float4(nk4[d_vec + 1u]);
-                nvf0 = float4(nv4[d_vec]);
-                nvf1 = float4(nv4[d_vec + 1u]);
+        #define FLASH_STEP_8Q(KF0, KF1, VF0, VF1) \
+            for (uint qg = 0u; qg < 8u; ++qg) { \
+                float dot_v = simd_sum(dot(q0[qg], (KF0)) + dot(q1[qg], (KF1))); \
+                float new_m = max(m_i[qg], dot_v); \
+                float alpha = exp2(m_i[qg] - new_m); \
+                float prob = exp2(dot_v - new_m); \
+                acc0[qg] = fma(acc0[qg], alpha, prob * (VF0)); \
+                acc1[qg] = fma(acc1[qg], alpha, prob * (VF1)); \
+                l_i[qg] = fma(l_i[qg], alpha, prob); \
+                m_i[qg] = new_m; \
             }
+
+        for (uint kv = kv0; kv + 1u < kv1; ++kv) {
+            uint nbase = (kv + 1u) * 512u + kvh * 256u;
+            device const half4* nk4 = (device const half4*)(k_all + nbase);
+            device const half4* nv4 = (device const half4*)(v_all + nbase);
+            float4 nkf0 = float4(nk4[d_vec]);
+            float4 nkf1 = float4(nk4[d_vec + 1u]);
+            float4 nvf0 = float4(nv4[d_vec]);
+            float4 nvf1 = float4(nv4[d_vec + 1u]);
             #pragma unroll
-            for (uint qg = 0u; qg < 8u; ++qg) {
-                float dot_v = simd_sum(dot(q0[qg], kf0) + dot(q1[qg], kf1));
-                float new_m = max(m_i[qg], dot_v);
-                float alpha = exp2(m_i[qg] - new_m);
-                float prob = exp2(dot_v - new_m);
-                acc0[qg] = fma(acc0[qg], alpha, prob * vf0);
-                acc1[qg] = fma(acc1[qg], alpha, prob * vf1);
-                l_i[qg] = fma(l_i[qg], alpha, prob);
-                m_i[qg] = new_m;
-            }
+            FLASH_STEP_8Q(kf0, kf1, vf0, vf1)
             kf0 = nkf0; kf1 = nkf1;
             vf0 = nvf0; vf1 = nvf1;
         }
+        #pragma unroll
+        FLASH_STEP_8Q(kf0, kf1, vf0, vf1)
+        #undef FLASH_STEP_8Q
     }
 
     #pragma unroll
@@ -4384,12 +4395,17 @@ kernel void full_attn_decode_gqa_reduce(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float total_acc = 0.0f;
-    for (uint sp = 0u; sp < p.num_splits; ++sp) {
-        float w = sw[sp];
-        if (w > 0.0f) {
-            total_acc = fma(w, part_out[(sp * 16u + h) * 256u + tid], total_acc);
-        }
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    uint sp = 0u;
+    for (; sp + 3u < p.num_splits; sp += 4u) {
+        a0 = fma(sw[sp + 0u], part_out[((sp + 0u) * 16u + h) * 256u + tid], a0);
+        a1 = fma(sw[sp + 1u], part_out[((sp + 1u) * 16u + h) * 256u + tid], a1);
+        a2 = fma(sw[sp + 2u], part_out[((sp + 2u) * 16u + h) * 256u + tid], a2);
+        a3 = fma(sw[sp + 3u], part_out[((sp + 3u) * 16u + h) * 256u + tid], a3);
+    }
+    float total_acc = (a0 + a1) + (a2 + a3);
+    for (; sp < p.num_splits; ++sp) {
+        total_acc = fma(sw[sp], part_out[(sp * 16u + h) * 256u + tid], total_acc);
     }
     uint o_idx = h * 256u + tid;
     float sig_g = 1.0f / (1.0f + exp(-gate_all[o_idx]));
@@ -4430,15 +4446,20 @@ kernel void full_attn_decode_gqa_reduce_prerot(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float total_acc = 0.0f;
-    for (uint sp = 0u; sp < p.num_splits; ++sp) {
-        float w = sw[sp];
-        if (w > 0.0f) {
-            total_acc = fma(w, part_out[(sp * 16u + h) * 256u + d], total_acc);
-        }
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    uint sp = 0u;
+    for (; sp + 3u < p.num_splits; sp += 4u) {
+        a0 = fma(sw[sp + 0u], part_out[((sp + 0u) * 16u + h) * 256u + d], a0);
+        a1 = fma(sw[sp + 1u], part_out[((sp + 1u) * 16u + h) * 256u + d], a1);
+        a2 = fma(sw[sp + 2u], part_out[((sp + 2u) * 16u + h) * 256u + d], a2);
+        a3 = fma(sw[sp + 3u], part_out[((sp + 3u) * 16u + h) * 256u + d], a3);
+    }
+    float total_acc = (a0 + a1) + (a2 + a3);
+    for (; sp < p.num_splits; ++sp) {
+        total_acc = fma(sw[sp], part_out[(sp * 16u + h) * 256u + d], total_acc);
     }
     // Read gate directly from interleaved qkv[h * 512 + 256 + d] — eliminates 16 KB gate_out copy per Full-Attn layer!
-    float sig_g = 1.0f / (1.0f + exp(-gate_v));
+    float sig_g = 1.0f / (1.0f + exp2(gate_v * (-1.4426950408889634f)));
     float val = (total_acc * tg_inv_l) * sig_g;
 
     threadgroup float s0[128];
@@ -4906,8 +4927,8 @@ kernel void full_attn_qkv_rope_append(
     uint lane = tid & 31u;
     if (lane == 0u) tg_ss[sg] = ss;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float tot = tg_ss[0] + tg_ss[1] + tg_ss[2] + tg_ss[3]
-              + tg_ss[4] + tg_ss[5] + tg_ss[6] + tg_ss[7];
+    float tot = ((tg_ss[0] + tg_ss[1]) + (tg_ss[2] + tg_ss[3]))
+              + ((tg_ss[4] + tg_ss[5]) + (tg_ss[6] + tg_ss[7]));
     float inv = rsqrt(tot * (1.0f / 256.0f) + p.eps);
     float normed = val * inv * w;
 

@@ -6,6 +6,15 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-06] Task 59 (100-Round Campaign — Phase 2, Rounds 11–20): GDN & Full-Attn Deep Micro-Architecture (`max_diff = 0.00035`)
+- **Summary (Rounds 11–20 of 100):**
+  - **R11–R13:** `simd_broadcast_first` for uniform GDN `decay`/`beta` (`32×` fewer SFU calls), incremental `s_ptr += 512` `state_s` pointer induction, and `#pragma unroll(2)` on `cg = 16..31` in `gdn_recurrence_step_fast`.
+  - **R14:** Prefetched `conv_buf` `c1/c2/q4` BEFORE `hadamard128_reg` barriers in `gdn_post_norm_gate_prerot` to hide `64 KB` conv shift DRAM reads.
+  - **R15:** Branchless software-pipelined KV prefetch loop (`kv + 1 < kv1` + 1-step epilogue) in `full_attn_decode_gqa_splitk`.
+  - **R16–R17:** 4-way unrolled split-K LSE reduction (`acc0..3`) in `full_attn_decode_gqa_reduce_prerot` and `full_attn_decode_gqa_reduce` (`4×` shorter FMA chain at `num_splits = 32`).
+  - **R18–R20:** Balanced binary tree RMSNorm reduction in `full_attn_qkv_rope_append` and single-SFU `exp2(-v * LOG2E)` sigmoid in GDN & Full-Attn epilogues.
+- **Verification:** `fmt`, `clippy`, 32/32 workspace tests PASS; 72L parity `max_diff = 0.00035` (`" Paris"`).
+
 ### [2026-12-06] Task 58 (100-Round Campaign — Phase 1, Rounds 1–10): `-24.1 MB/tok` Partial-Sum Bandwidth, Triple Full-Attn STQ Wave & Barrier-Hidden Epilogue Preloads (`max_diff = 0.00035`)
 - **Summary (Rounds 1–10 of 100):**
   - **R1:** `ksplit = 4` for `out_dim >= 4096` (`qkv`, `z`, `q` -> `-15.4 MB/tok` partials while keeping `384` TGs saturated).
