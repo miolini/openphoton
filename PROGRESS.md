@@ -6,6 +6,17 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 50: Multi-Turn Rolling Prefix Cache at `last_im_end` Boundary + FP16 `MmapSysPrefixCache` (`OPHTPFX3`)
+- **Summary:**
+  - **Root cause found in live multi-turn `prime-agent` logs:** Rolling `prefix_caches` snapshots were saved at `prompt_ids.len()` (AFTER `<|im_start|>assistant\n<think>\n`) and `processed_ids` (including `<think>...</think>`), so on subsequent `low`/`high`/`xhigh` turns (where historical assistant messages strip `<think>` traces), the rolling cache **always mismatched at token `N-3`** and fell all the way back to the system prompt (`~12.7k`), wasting `14–19s` re-prefilling conversation history on every turn.
+  - **Rolling Checkpoint at `last_im_end` (`crates/openphoton-metal/src/qwen4.rs`):**
+    - Added the final `<|im_end|>` boundary (right before `<|im_start|>assistant\n<think>...`) as a rolling-only checkpoint in `rt.prefix_caches` so **every subsequent turn** across `off`/`low`/`high`/`xhigh` and multi-step tool loops hits **100% of prior conversation history**.
+    - Tightened `rt.prefix_caches` cap from 4 to **2 entries** (`~400 MB` lower active heap RAM, reducing macOS swap/weight-eviction pressure).
+  - **FP16 KV Storage in `MmapSysPrefixCache` (`OPHTPFX3`, `crates/openphoton-metal/src/qwen4.rs`):**
+    - Stored `FullAttnCache` K/V slices in `sys_prefix_cache.bin` as **IEEE-754 FP16 (`half::f16`)** (matching GPU `GpuKvState` FP16) and capped pinned entries to 6 (down from 8), cutting `sys_prefix_cache.bin` size and disk-flush I/O by **>2×**.
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **32 tests passed** (including `disk_prefix_cache_roundtrip`), 0 warnings; `cargo build --release -p openphoton-cli` succeeded.
+
 ### [2026-12-05] Task 49: Zero-Flush 12.5k-Context Decode Pipeline, Lock-Free `half4` Split-K FlashDecoding + Fused `o_proj` Prerot, and Prefill Shared-Expert Epilogue Fusion
 - **Summary:**
   - **Zero-Flush Long-Context Decode (`crates/openphoton-metal/src/qwen4.rs`):**

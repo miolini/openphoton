@@ -829,7 +829,7 @@ impl Qwen4PhotonEngine {
                 &self.prefix_cache_sig,
                 rt.sys_prefix_mmap.as_ref(),
                 &cp_entry,
-                8,
+                6,
             ) {
                 Ok((mc, bytes)) => {
                     eprintln!(
@@ -1500,22 +1500,35 @@ impl Qwen4PhotonEngine {
                     .collect()
             })
             .unwrap_or_default();
-        let mut checkpoint_positions: Vec<usize> = Vec::new();
+        // Each entry is `(token_pos, pin_to_disk)`:
+        // - Pinned (`true`): 4,096-token blocks, first `<|im_end|>` (system+tools), second `<|im_end|>` (workspace)
+        // - Rolling (`false`): final `<|im_end|>` before `<|im_start|>assistant\n<think>...` so EVERY
+        //   multi-turn `prime-agent` follow-up (across off/low/high/xhigh & tool loops) hits 100% of prior turns!
+        let mut checkpoint_positions: Vec<(usize, bool)> = Vec::new();
         if let Some(&sys_end) = im_end_positions.first() {
             let mut blk = 4096usize;
             while blk + 1024 < sys_end {
                 if blk > start_pos {
-                    checkpoint_positions.push(blk);
+                    checkpoint_positions.push((blk, true));
                 }
                 blk += 4096;
             }
             if sys_end > start_pos {
-                checkpoint_positions.push(sys_end);
+                checkpoint_positions.push((sys_end, true));
             }
             if let Some(&second_end) = im_end_positions.get(1) {
                 if second_end >= sys_end + 256 && second_end > start_pos {
-                    checkpoint_positions.push(second_end);
+                    checkpoint_positions.push((second_end, true));
                 }
+            }
+        }
+        let mut saved_last_im_end = false;
+        if let Some(&last_im_end) = im_end_positions.last() {
+            if last_im_end > start_pos
+                && last_im_end < prompt_ids.len()
+                && !checkpoint_positions.iter().any(|&(p, _)| p == last_im_end)
+            {
+                checkpoint_positions.push((last_im_end, false));
             }
         }
         let mut next_cp_idx = 0usize;
@@ -1526,7 +1539,7 @@ impl Qwen4PhotonEngine {
         while pos < prompt_ids.len() {
             let remaining = prompt_ids.len() - pos;
             let mut chunk_len = remaining.min(MAX_PREFILL_CHUNK);
-            if let Some(&cp) = checkpoint_positions.get(next_cp_idx) {
+            if let Some(&(cp, _)) = checkpoint_positions.get(next_cp_idx) {
                 if pos < cp && pos + chunk_len > cp {
                     chunk_len = cp - pos;
                 }
@@ -1571,54 +1584,63 @@ impl Qwen4PhotonEngine {
                 last_logits = Some(logits);
             }
             pos += chunk_len;
-            if checkpoint_positions.get(next_cp_idx).copied() == Some(pos) {
-                next_cp_idx += 1;
-                // Stream-flush each checkpoint directly to mmap disk cache and drop immediately (0 MB heap growth!)
-                let mut gdn_snapshots = HashMap::with_capacity(rt.gdn_states.len());
-                for (&k, gs) in &rt.gdn_states {
-                    gdn_snapshots.insert(k, gs.snapshot());
+            if let Some(&(cp_pos, pin_to_disk)) = checkpoint_positions.get(next_cp_idx) {
+                if cp_pos == pos {
+                    next_cp_idx += 1;
+                    let mut gdn_snapshots = HashMap::with_capacity(rt.gdn_states.len());
+                    for (&k, gs) in &rt.gdn_states {
+                        gdn_snapshots.insert(k, gs.snapshot());
+                    }
+                    let cp_entry = PrefixCacheEntry {
+                        prompt_ids: prompt_ids[..pos].to_vec(),
+                        mode,
+                        ple_state: ple_state.clone(),
+                        gdn_snapshots,
+                        attn_caches: attn_caches.clone(),
+                        first_logits: Vec::new(),
+                    };
+                    if pin_to_disk {
+                        // Stream-flush pinned system/workspace checkpoint directly to mmap disk cache (0 MB heap!)
+                        self.pin_sys_prefix_entry(&mut rt, cp_entry);
+                    } else {
+                        // Rolling multi-turn checkpoint at final `<|im_end|>` (before `<|im_start|>assistant\n<think>...`)
+                        rt.prefix_caches
+                            .retain(|c| !(c.mode == mode && c.prompt_ids == cp_entry.prompt_ids));
+                        rt.prefix_caches.push(cp_entry);
+                        while rt.prefix_caches.len() > 2 {
+                            rt.prefix_caches.remove(0);
+                        }
+                        saved_last_im_end = true;
+                    }
                 }
-                let cp_entry = PrefixCacheEntry {
-                    prompt_ids: prompt_ids[..pos].to_vec(),
-                    mode,
-                    ple_state: ple_state.clone(),
-                    gdn_snapshots,
-                    attn_caches: attn_caches.clone(),
-                    first_logits: Vec::new(),
-                };
-                self.pin_sys_prefix_entry(&mut rt, cp_entry);
             }
             if !on_progress(pos, prompt_ids.len()) {
                 return Err("client disconnected during prefill".to_string());
             }
         }
 
-        // Snapshot full prompt before mutating `rt.prefix_caches`
-        let full_entry = if prompt_ids.len() >= 2 {
-            last_logits.as_ref().map(|logits_0| {
+        // Snapshot full prompt only for raw non-chat prompts without a `last_im_end` boundary
+        if !saved_last_im_end && prompt_ids.len() >= 2 {
+            if let Some(logits_0) = last_logits.as_ref() {
                 let mut gdn_snapshots = HashMap::with_capacity(rt.gdn_states.len());
                 for (&k, gs) in &rt.gdn_states {
                     gdn_snapshots.insert(k, gs.snapshot());
                 }
-                PrefixCacheEntry {
+                let entry = PrefixCacheEntry {
                     prompt_ids: prompt_ids.to_vec(),
                     mode,
                     ple_state: ple_state.clone(),
                     gdn_snapshots,
                     attn_caches: attn_caches.clone(),
                     first_logits: logits_0.clone(),
+                };
+                rt.prefix_caches
+                    .retain(|c| !(c.mode == mode && c.prompt_ids == entry.prompt_ids));
+                rt.prefix_caches.push(entry);
+                while rt.prefix_caches.len() > 2 {
+                    rt.prefix_caches.remove(0);
                 }
-            })
-        } else {
-            None
-        };
-        if let Some(entry) = full_entry {
-            rt.prefix_caches
-                .retain(|c| !(c.mode == mode && c.prompt_ids == entry.prompt_ids));
-            rt.prefix_caches.push(entry);
-        }
-        while rt.prefix_caches.len() > 2 {
-            rt.prefix_caches.remove(0);
+            }
         }
 
         let mut rng = Rng::seed_from_u64(sampling.seed);
@@ -1710,7 +1732,7 @@ impl Qwen4PhotonEngine {
             rt.prefix_caches
                 .retain(|c| !(c.mode == mode && c.prompt_ids == post_entry.prompt_ids));
             rt.prefix_caches.push(post_entry);
-            while rt.prefix_caches.len() > 4 {
+            while rt.prefix_caches.len() > 2 {
                 rt.prefix_caches.remove(0);
             }
         }
@@ -4388,7 +4410,7 @@ fn read_mlx_8bit_row_fast(shard: &GpuShard, off: Mlx8Off, row: usize, cols: usiz
     mlx_affine_8bit_row(&w, &s, &b, 0, cols)
 }
 
-const PREFIX_CACHE_MAGIC: &[u8; 8] = b"OPHTPFX2";
+const PREFIX_CACHE_MAGIC: &[u8; 8] = b"OPHTPFX3";
 
 /// Splits a system prompt into `(static_prefix, dynamic_tail)` by hoisting per-session dynamic
 /// lines (current date/time, working directory, session ID) out of the static system prompt.
@@ -4595,6 +4617,27 @@ impl MmapSysPrefixCache {
     }
 
     #[inline]
+    fn raw_f16_bytes(&self, m: MmapSliceMeta) -> &[u8] {
+        let start = self.data_base + m.off as usize;
+        let end = start + (m.len * 2).div_ceil(4) * 4;
+        &self.mmap[start..end]
+    }
+
+    #[inline]
+    fn f16_to_f32_vec(&self, m: MmapSliceMeta) -> Vec<f32> {
+        if m.len == 0 {
+            return Vec::new();
+        }
+        let start = self.data_base + m.off as usize;
+        let b = &self.mmap[start..start + m.len * 2];
+        b.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| half::f16::from_le_bytes(c).to_f32())
+            .collect()
+    }
+
+    #[inline]
     #[allow(unsafe_code)]
     fn f32_slice(&self, m: MmapSliceMeta) -> &[f32] {
         if m.len == 0 {
@@ -4637,12 +4680,12 @@ impl MmapSysPrefixCache {
             attn_caches.insert(
                 (a.pass, a.layer),
                 FullAttnCache {
-                    sink_k: self.f32_slice(a.sink_k).to_vec(),
-                    sink_v: self.f32_slice(a.sink_v).to_vec(),
-                    coarse_k: self.f32_slice(a.coarse_k).to_vec(),
-                    coarse_v: self.f32_slice(a.coarse_v).to_vec(),
-                    local_k: self.f32_slice(a.local_k).to_vec(),
-                    local_v: self.f32_slice(a.local_v).to_vec(),
+                    sink_k: self.f16_to_f32_vec(a.sink_k),
+                    sink_v: self.f16_to_f32_vec(a.sink_v),
+                    coarse_k: self.f16_to_f32_vec(a.coarse_k),
+                    coarse_v: self.f16_to_f32_vec(a.coarse_v),
+                    local_k: self.f16_to_f32_vec(a.local_k),
+                    local_v: self.f16_to_f32_vec(a.local_v),
                     gpu_dirty_from: 0,
                     peak_elements: a.peak_elements,
                     cumulative_reads: a.cumulative_reads,
@@ -4682,11 +4725,16 @@ impl MmapSysPrefixCache {
             }
         }
 
-        // 2. Plan 4-byte-aligned data offsets for kept entries + new_entry
+        // 2. Plan 4-byte-aligned data offsets (FP32 for GDN state_s/PLE, FP16 for FullAttn KV = 2x smaller!)
         let mut cur_off = 0u64;
-        let mut alloc = |len: usize| -> MmapSliceMeta {
-            let off = cur_off;
-            cur_off += (len as u64) * 4;
+        let alloc_f32 = |cur_off: &mut u64, len: usize| -> MmapSliceMeta {
+            let off = *cur_off;
+            *cur_off += (len as u64) * 4;
+            MmapSliceMeta { off, len }
+        };
+        let alloc_f16 = |cur_off: &mut u64, len: usize| -> MmapSliceMeta {
+            let off = *cur_off;
+            *cur_off += ((len as u64) * 2).div_ceil(4) * 4;
             MmapSliceMeta { off, len }
         };
 
@@ -4699,15 +4747,19 @@ impl MmapSysPrefixCache {
                     mode: oe.mode,
                     ple_prev: oe.ple_prev,
                     ple_seg_pos: oe.ple_seg_pos,
-                    ple_conv_buf: oe.ple_conv_buf.iter().map(|m| alloc(m.len)).collect(),
+                    ple_conv_buf: oe
+                        .ple_conv_buf
+                        .iter()
+                        .map(|m| alloc_f32(&mut cur_off, m.len))
+                        .collect(),
                     gdn: oe
                         .gdn
                         .iter()
                         .map(|g| MmapGdnMeta {
                             pass: g.pass,
                             layer: g.layer,
-                            conv: alloc(g.conv.len),
-                            state_s: alloc(g.state_s.len),
+                            conv: alloc_f32(&mut cur_off, g.conv.len),
+                            state_s: alloc_f32(&mut cur_off, g.state_s.len),
                         })
                         .collect(),
                     attn: oe
@@ -4716,18 +4768,18 @@ impl MmapSysPrefixCache {
                         .map(|a| MmapAttnMeta {
                             pass: a.pass,
                             layer: a.layer,
-                            sink_k: alloc(a.sink_k.len),
-                            sink_v: alloc(a.sink_v.len),
-                            coarse_k: alloc(a.coarse_k.len),
-                            coarse_v: alloc(a.coarse_v.len),
-                            local_k: alloc(a.local_k.len),
-                            local_v: alloc(a.local_v.len),
+                            sink_k: alloc_f16(&mut cur_off, a.sink_k.len),
+                            sink_v: alloc_f16(&mut cur_off, a.sink_v.len),
+                            coarse_k: alloc_f16(&mut cur_off, a.coarse_k.len),
+                            coarse_v: alloc_f16(&mut cur_off, a.coarse_v.len),
+                            local_k: alloc_f16(&mut cur_off, a.local_k.len),
+                            local_v: alloc_f16(&mut cur_off, a.local_v.len),
                             peak_elements: a.peak_elements,
                             cumulative_reads: a.cumulative_reads,
                             steps: a.steps,
                         })
                         .collect(),
-                    first_logits: alloc(oe.first_logits.len),
+                    first_logits: alloc_f32(&mut cur_off, oe.first_logits.len),
                 });
             }
         }
@@ -4746,7 +4798,7 @@ impl MmapSysPrefixCache {
                 .ple_state
                 .conv_buf
                 .iter()
-                .map(|r| alloc(r.len()))
+                .map(|r| alloc_f32(&mut cur_off, r.len()))
                 .collect(),
             gdn: gdn_keys
                 .iter()
@@ -4755,8 +4807,8 @@ impl MmapSysPrefixCache {
                     MmapGdnMeta {
                         pass,
                         layer,
-                        conv: alloc(conv.len()),
-                        state_s: alloc(s.len()),
+                        conv: alloc_f32(&mut cur_off, conv.len()),
+                        state_s: alloc_f32(&mut cur_off, s.len()),
                     }
                 })
                 .collect(),
@@ -4767,19 +4819,19 @@ impl MmapSysPrefixCache {
                     MmapAttnMeta {
                         pass,
                         layer,
-                        sink_k: alloc(ac.sink_k.len()),
-                        sink_v: alloc(ac.sink_v.len()),
-                        coarse_k: alloc(ac.coarse_k.len()),
-                        coarse_v: alloc(ac.coarse_v.len()),
-                        local_k: alloc(ac.local_k.len()),
-                        local_v: alloc(ac.local_v.len()),
+                        sink_k: alloc_f16(&mut cur_off, ac.sink_k.len()),
+                        sink_v: alloc_f16(&mut cur_off, ac.sink_v.len()),
+                        coarse_k: alloc_f16(&mut cur_off, ac.coarse_k.len()),
+                        coarse_v: alloc_f16(&mut cur_off, ac.coarse_v.len()),
+                        local_k: alloc_f16(&mut cur_off, ac.local_k.len()),
+                        local_v: alloc_f16(&mut cur_off, ac.local_v.len()),
                         peak_elements: ac.peak_elements,
                         cumulative_reads: ac.cumulative_reads,
                         steps: ac.steps,
                     }
                 })
                 .collect(),
-            first_logits: alloc(new_entry.first_logits.len()),
+            first_logits: alloc_f32(&mut cur_off, new_entry.first_logits.len()),
         });
 
         let index = MmapPrefixIndex {
@@ -4804,6 +4856,25 @@ impl MmapSysPrefixCache {
             }
             if off > 0 {
                 w.write_all(&buf[..off]).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        };
+        let write_f16s = |w: &mut BufWriter<File>, s: &[f32]| -> Result<(), String> {
+            let mut buf = [0u8; 4096];
+            let mut off = 0usize;
+            for &x in s {
+                buf[off..off + 2].copy_from_slice(&half::f16::from_f32(x).to_le_bytes());
+                off += 2;
+                if off == buf.len() {
+                    w.write_all(&buf).map_err(|e| e.to_string())?;
+                    off = 0;
+                }
+            }
+            if off > 0 {
+                w.write_all(&buf[..off]).map_err(|e| e.to_string())?;
+            }
+            if !(s.len() * 2).is_multiple_of(4) {
+                w.write_all(&[0u8; 2]).map_err(|e| e.to_string())?;
             }
             Ok(())
         };
@@ -4834,17 +4905,17 @@ impl MmapSysPrefixCache {
                             .map_err(|e| e.to_string())?;
                     }
                     for a in &oe.attn {
-                        w.write_all(ex.raw_bytes(a.sink_k))
+                        w.write_all(ex.raw_f16_bytes(a.sink_k))
                             .map_err(|e| e.to_string())?;
-                        w.write_all(ex.raw_bytes(a.sink_v))
+                        w.write_all(ex.raw_f16_bytes(a.sink_v))
                             .map_err(|e| e.to_string())?;
-                        w.write_all(ex.raw_bytes(a.coarse_k))
+                        w.write_all(ex.raw_f16_bytes(a.coarse_k))
                             .map_err(|e| e.to_string())?;
-                        w.write_all(ex.raw_bytes(a.coarse_v))
+                        w.write_all(ex.raw_f16_bytes(a.coarse_v))
                             .map_err(|e| e.to_string())?;
-                        w.write_all(ex.raw_bytes(a.local_k))
+                        w.write_all(ex.raw_f16_bytes(a.local_k))
                             .map_err(|e| e.to_string())?;
-                        w.write_all(ex.raw_bytes(a.local_v))
+                        w.write_all(ex.raw_f16_bytes(a.local_v))
                             .map_err(|e| e.to_string())?;
                     }
                     w.write_all(ex.raw_bytes(oe.first_logits))
@@ -4862,12 +4933,12 @@ impl MmapSysPrefixCache {
             }
             for &k in &attn_keys {
                 let ac = &new_entry.attn_caches[&k];
-                write_f32s(&mut w, &ac.sink_k)?;
-                write_f32s(&mut w, &ac.sink_v)?;
-                write_f32s(&mut w, &ac.coarse_k)?;
-                write_f32s(&mut w, &ac.coarse_v)?;
-                write_f32s(&mut w, &ac.local_k)?;
-                write_f32s(&mut w, &ac.local_v)?;
+                write_f16s(&mut w, &ac.sink_k)?;
+                write_f16s(&mut w, &ac.sink_v)?;
+                write_f16s(&mut w, &ac.coarse_k)?;
+                write_f16s(&mut w, &ac.coarse_v)?;
+                write_f16s(&mut w, &ac.local_k)?;
+                write_f16s(&mut w, &ac.local_v)?;
             }
             write_f32s(&mut w, &new_entry.first_logits)?;
             w.flush().map_err(|e| e.to_string())?;
