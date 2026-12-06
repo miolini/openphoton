@@ -434,6 +434,209 @@ fn build_server_blueprint(
     ModelBlueprint::from_models(&photon, &baseline, max_context)
 }
 
+/// Formats a single chat/trace message JSON object (`{role, content, tool_calls?}`) into Qwen4 chat markup.
+fn format_trace_message(msg: &serde_json::Value) -> Option<(String, String)> {
+    let role = msg.get("role").and_then(|x| x.as_str())?;
+    let mut text = String::new();
+    if let Some(s) = msg.get("content").and_then(|x| x.as_str()) {
+        text.push_str(s);
+    } else if let Some(arr) = msg.get("content").and_then(|x| x.as_array()) {
+        for part in arr {
+            let ptype = part.get("type").and_then(|x| x.as_str()).unwrap_or("");
+            match ptype {
+                "thinking" => {
+                    if let Some(th) = part.get("thinking").and_then(|x| x.as_str()) {
+                        if !th.is_empty() {
+                            text.push_str("<think>\n");
+                            text.push_str(th);
+                            text.push_str("\n</think>\n");
+                        }
+                    }
+                }
+                "toolCall" | "tool_call" => {
+                    if let Some(name) = part.get("name").and_then(|x| x.as_str()) {
+                        let args = part
+                            .get("arguments")
+                            .map(|a| a.to_string())
+                            .unwrap_or_default();
+                        text.push_str(&format!(
+                            "<tool_call>\n{{\"name\":\"{name}\",\"arguments\":{args}}}\n</tool_call>\n"
+                        ));
+                    }
+                }
+                _ => {
+                    if let Some(t) = part.get("text").and_then(|x| x.as_str()) {
+                        text.push_str(t);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(tcs) = msg.get("tool_calls").and_then(|x| x.as_array()) {
+        for tc in tcs {
+            let func = tc.get("function").unwrap_or(tc);
+            if let Some(name) = func.get("name").and_then(|x| x.as_str()) {
+                let args = func
+                    .get("arguments")
+                    .and_then(|a| a.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| {
+                        func.get("arguments")
+                            .map(|a| a.to_string())
+                            .unwrap_or_default()
+                    });
+                text.push_str(&format!(
+                    "\n<tool_call>\n{{\"name\":\"{name}\",\"arguments\":{args}}}\n</tool_call>"
+                ));
+            }
+        }
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some((role.to_string(), trimmed.to_string()))
+}
+
+/// Packs a sequence of `(role, content)` turns into ~2,800-char (~700–900 token) training windows
+/// so long multi-turn `prime-agent` traces contribute diverse tool calls & assistant replies.
+fn emit_turn_windows(turns: &[(String, String)], out: &mut Vec<String>) {
+    const MAX_WINDOW_CHARS: usize = 2800;
+    let mut cur = String::new();
+    let mut has_assistant = false;
+    for (role, body) in turns {
+        // Skip giant system prompts (> 4 KB) so training windows focus on active agent reasoning & tool use
+        if role == "system" && body.len() > 4000 {
+            continue;
+        }
+        let clipped = if body.len() > 1600 {
+            let mut end = 1600;
+            while !body.is_char_boundary(end) {
+                end -= 1;
+            }
+            &body[..end]
+        } else {
+            body.as_str()
+        };
+        let piece = format!("<|im_start|>{role}\n{clipped}<|im_end|>\n");
+        if !cur.is_empty() && cur.len() + piece.len() > MAX_WINDOW_CHARS {
+            if has_assistant && cur.len() >= 128 {
+                out.push(std::mem::take(&mut cur));
+                has_assistant = false;
+            } else {
+                cur.clear();
+                has_assistant = false;
+            }
+        }
+        if role == "assistant" {
+            has_assistant = true;
+        }
+        cur.push_str(&piece);
+    }
+    if has_assistant && cur.len() >= 128 {
+        out.push(cur);
+    }
+}
+
+/// Loads distillation training sequences from comma-separated files or directories supporting:
+/// - `semioz/prime-agent-traces` (`messages` array)
+/// - Native `prime-agent` session JSONL (`type == "message"`, e.g. `~/.prime/agent/sessions/*.jsonl`)
+/// - `PrimeIntellect/runebench-traces` (`verifiers-v1` `nodes[].message`)
+/// - Standard `{prompt, answer}` / `{text}` JSONL and plain-text paragraphs
+fn load_prime_agent_corpus(corpus_path: &str, max_seqs: usize) -> Vec<String> {
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    for part in corpus_path
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let p = Path::new(part);
+        if p.is_dir() {
+            if let Ok(rd) = fs::read_dir(p) {
+                let mut dir_files: Vec<std::path::PathBuf> = rd
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|fp| fp.extension().is_some_and(|ext| ext == "jsonl"))
+                    .collect();
+                dir_files.sort();
+                files.extend(dir_files);
+            }
+        } else {
+            files.push(p.to_path_buf());
+        }
+    }
+
+    let mut seqs: Vec<String> = Vec::new();
+    for fp in &files {
+        let Ok(raw) = fs::read_to_string(fp) else {
+            continue;
+        };
+        if fp.extension().is_some_and(|ext| ext == "jsonl") {
+            let mut session_turns: Vec<(String, String)> = Vec::new();
+            for line in raw.lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                    continue;
+                };
+                // 1. Native prime-agent session event line: {"type":"message","message":{...}}
+                if v.get("type").and_then(|x| x.as_str()) == Some("message") {
+                    if let Some(m) = v.get("message").and_then(format_trace_message) {
+                        session_turns.push(m);
+                    }
+                    continue;
+                }
+                // 2. Packed OpenAI-style trace: {"messages":[...]} (semioz/train.jsonl)
+                if let Some(msgs) = v.get("messages").and_then(|x| x.as_array()) {
+                    let turns: Vec<(String, String)> =
+                        msgs.iter().filter_map(format_trace_message).collect();
+                    emit_turn_windows(&turns, &mut seqs);
+                    continue;
+                }
+                // 3. PrimeIntellect/runebench-traces (verifiers-v1): {"nodes":[{"message":{...}}]}
+                if let Some(nodes) = v.get("nodes").and_then(|x| x.as_array()) {
+                    let turns: Vec<(String, String)> = nodes
+                        .iter()
+                        .filter_map(|n| n.get("message").and_then(format_trace_message))
+                        .collect();
+                    emit_turn_windows(&turns, &mut seqs);
+                    continue;
+                }
+                // 4. Legacy {prompt, answer} or {text}
+                let prompt = v.get("prompt").and_then(|x| x.as_str()).unwrap_or("");
+                let answer = v.get("answer").and_then(|x| x.as_str()).unwrap_or("");
+                if !prompt.is_empty() && !answer.is_empty() {
+                    seqs.push(format!(
+                        "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n{answer}<|im_end|>\n"
+                    ));
+                } else if let Some(txt) = v.get("text").and_then(|x| x.as_str()) {
+                    if !txt.is_empty() {
+                        seqs.push(txt.to_string());
+                    }
+                }
+            }
+            if !session_turns.is_empty() {
+                emit_turn_windows(&session_turns, &mut seqs);
+            }
+        } else {
+            for s in raw.split("\n\n").map(str::trim).filter(|s| !s.is_empty()) {
+                seqs.push(s.to_string());
+            }
+        }
+    }
+    println!(
+        "[convert-qwen4] Loaded {} turn-windows from {} file(s) (max_seqs={max_seqs})",
+        seqs.len(),
+        files.len()
+    );
+    if max_seqs > 0 && seqs.len() > max_seqs {
+        let stride = (seqs.len() / max_seqs).max(1);
+        seqs = seqs.into_iter().step_by(stride).take(max_seqs).collect();
+    }
+    seqs
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_convert_qwen4(
     qwen4_dir: &str,
@@ -464,46 +667,7 @@ fn cmd_convert_qwen4(
     let corpus_texts = if corpus_path.is_empty() {
         default_distill_corpus()
     } else {
-        let mut seqs: Vec<String> = Vec::new();
-        for part in corpus_path
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let raw = fs::read_to_string(part)
-                .unwrap_or_else(|e| panic!("failed to read corpus '{part}': {e}"));
-            if part.ends_with(".jsonl") {
-                for line in raw.lines() {
-                    let line = line.trim();
-                    if line.is_empty() {
-                        continue;
-                    }
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-                        let prompt = v.get("prompt").and_then(|x| x.as_str()).unwrap_or("");
-                        let answer = v.get("answer").and_then(|x| x.as_str()).unwrap_or("");
-                        if !prompt.is_empty() && !answer.is_empty() {
-                            seqs.push(format!(
-                                "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n{answer}<|im_end|>\n"
-                            ));
-                        } else if let Some(txt) = v.get("text").and_then(|x| x.as_str()) {
-                            if !txt.is_empty() {
-                                seqs.push(txt.to_string());
-                            }
-                        }
-                    }
-                }
-            } else {
-                for s in raw.split("\n\n").map(str::trim).filter(|s| !s.is_empty()) {
-                    seqs.push(s.to_string());
-                }
-            }
-        }
-        // Stride-sample across all loaded trajectories so every file/domain is evenly represented!
-        if max_seqs > 0 && seqs.len() > max_seqs {
-            let stride = (seqs.len() / max_seqs).max(1);
-            seqs = seqs.into_iter().step_by(stride).take(max_seqs).collect();
-        }
-        seqs
+        load_prime_agent_corpus(corpus_path, max_seqs)
     };
     let cfg = PhotonShellConfig {
         architecture: "openphoton-h2-qwen4-35b-looped".to_string(),

@@ -6,6 +6,16 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-06] Task 73: Pure-Rust Multi-Schema `prime-agent` Trace Loader & `models/qwen4-35b-prime-photon` H2 Derivation
+- **Summary (`openphoton-cli/src/main.rs`):**
+  - Added `load_prime_agent_corpus` supporting directories and all 3 `prime-agent` trace schemas (`semioz/prime-agent-traces`, `PrimeIntellect/runebench-traces` `verifiers-v1`, and native `~/.prime/agent/sessions/*.jsonl`), packing long multi-turn traces into ~2,800-char turn-aligned Qwen4 chat/tool-call windows (`12,185` windows across `147` files).
+  - Ran `openphoton convert-qwen4` on `Qwen4-35B-A3B` (`C_1 = 32, R_1 = 8, d_loc = 384`, `32` seqs / `21,344` tokens / `667` coarse chunks, `300` AdamW steps) and saved `models/qwen4-35b-prime-photon`.
+- **Results:**
+  - `Hidden Cos: 0.0215 -> 0.1157`, `Hidden MSE: 12.4357 -> 7.2312`, `L_rec: 1.0177 -> 0.2631`.
+  - Long-context benchmark: **`33.33×` smaller peak KV** (`368 KB` vs `12.29 MB`) and **`31.06×` speedup** (`1.82 s` vs `56.41 s`).
+  - Quality remains incoherent at `Hidden Cos = 0.1157` (300 CPU steps, hidden-only loss, `C_1 = 32`); live server remains on `h3-recgen` (`26–33 tok/s`, full 35B parity).
+- **Verification:** `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `32/32` workspace tests PASS.
+
 ### [2026-12-06] Task 72: Persist Rolling Multi-Turn Prefix Cache (`rolling_prefix_cache.bin`) & Retain Both `sys_end` and `second_end`
 - **Summary (`qwen4.rs`):**
   - Retained both `sys_end` (system+tools) and `second_end` (system+tools+workspace) in `sys_prefix_cache.bin` (`max_entries = 4`, exact-duplicate dedup only) so sessions with different `messages[1]` still hit `~11k` tokens instead of falling back to `0`.
