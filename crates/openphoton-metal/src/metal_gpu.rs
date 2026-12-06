@@ -180,6 +180,15 @@ struct LoopParams {
     eps: f32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FullAttnPrepParams {
+    pos: u32,
+    kv_idx: u32,
+    eps: f32,
+    rope_theta: f32,
+}
+
 pub struct MetalGpuContext {
     pub device: Device,
     queue: CommandQueue,
@@ -228,6 +237,7 @@ pub struct MetalGpuContext {
     pub pipe_bf16_nn_out8192: ComputePipeline,
     pub pipe_loop_entry_blend: ComputePipeline,
     pub pipe_loop_mixer_blend: ComputePipeline,
+    pub pipe_full_attn_prep: ComputePipeline,
 }
 
 impl MetalGpuContext {
@@ -296,6 +306,7 @@ impl MetalGpuContext {
             pipe_bf16_nn_out8192: load_pipe("bf16_nn_out8192")?,
             pipe_loop_entry_blend: load_pipe("loop_entry_blend")?,
             pipe_loop_mixer_blend: load_pipe("loop_mixer_blend")?,
+            pipe_full_attn_prep: load_pipe("full_attn_qkv_rope_append")?,
             device,
             queue,
         })
@@ -471,6 +482,24 @@ impl MetalGpuContext {
         // SAFETY: `buf` is StorageModeShared with length >= 4 and GPU writes have completed.
         unsafe {
             std::ptr::copy_nonoverlapping(buf.contents(), (&mut out as *mut u32) as *mut u8, 4);
+        }
+        out
+    }
+
+    /// Reads `len` `f32` values from a `StorageModeShared` `Buffer` starting at `f32_offset` floats.
+    #[allow(unsafe_code)]
+    pub fn read_f32_at(buf: &Buffer, f32_offset: usize, len: usize) -> Vec<f32> {
+        let byte_off = f32_offset * std::mem::size_of::<f32>();
+        let byte_len = len * std::mem::size_of::<f32>();
+        assert!(byte_off + byte_len <= buf.length(), "read_f32_at overflow");
+        let mut out = vec![0.0f32; len];
+        // SAFETY: `buf` is StorageModeShared with length >= `byte_off + byte_len` and no concurrent GPU writes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                buf.contents().add(byte_off),
+                out.as_mut_ptr() as *mut u8,
+                byte_len,
+            );
         }
         out
     }
@@ -1096,18 +1125,21 @@ impl MetalGpuContext {
         );
     }
 
-    /// Encodes GPU softmax + top-8 selection over router logits `[256]`.
+    /// Encodes GPU softmax + top-k (`1..=8`) selection over router logits `[256]`.
     pub fn encode_router_topk8(
         &self,
         enc: &ComputeCommandEncoder,
         logits_buf: &Buffer,
         top_ids_buf: &Buffer,
         top_weights_buf: &Buffer,
+        active_k: usize,
     ) {
+        let ak = active_k.clamp(1, 8) as u32;
         enc.set_compute_pipeline_state(&self.pipe_router_topk8);
         enc.set_input_buffer(0, Some(logits_buf), 0);
         enc.set_output_buffer(1, Some(top_ids_buf), 0);
         enc.set_output_buffer(2, Some(top_weights_buf), 0);
+        enc.set_bytes(3, &ak);
         enc.dispatch_thread_groups(
             MTLSize {
                 width: 1,
@@ -1138,7 +1170,9 @@ impl MetalGpuContext {
         out_dim: usize,
         proj_kind: u32,
         ksplit: usize,
+        active_k: usize,
     ) {
+        let ak = active_k.clamp(1, 8);
         let mp = MoeProjParams {
             in_dim: in_dim as u32,
             out_dim: out_dim as u32,
@@ -1155,7 +1189,7 @@ impl MetalGpuContext {
         enc.dispatch_thread_groups(
             MTLSize {
                 width: in_dim / 128,
-                height: 8,
+                height: ak,
                 depth: 1,
             },
             MTLSize {
@@ -1176,7 +1210,7 @@ impl MetalGpuContext {
             MTLSize {
                 width: out_dim / 128,
                 height: ksplit,
-                depth: 8,
+                depth: ak,
             },
             MTLSize {
                 width: 128,
@@ -1195,7 +1229,7 @@ impl MetalGpuContext {
         enc.dispatch_thread_groups(
             MTLSize {
                 width: out_dim / 128,
-                height: 8,
+                height: ak,
                 depth: 1,
             },
             MTLSize {
@@ -1217,7 +1251,9 @@ impl MetalGpuContext {
         exp_out_buf: &Buffer,
         top_weights_buf: &Buffer,
         inj_buf: &Buffer,
+        active_k: usize,
     ) {
+        let ak = active_k.clamp(1, 8) as u32;
         enc.set_compute_pipeline_state(&self.pipe_moe8_accum);
         enc.set_output_buffer(0, Some(stream4_buf), 0);
         enc.set_input_buffer(1, Some(sh_out_buf), 0);
@@ -1225,6 +1261,7 @@ impl MetalGpuContext {
         enc.set_input_buffer(3, Some(exp_out_buf), 0);
         enc.set_input_buffer(4, Some(top_weights_buf), 0);
         enc.set_input_buffer(5, Some(inj_buf), 0);
+        enc.set_bytes(6, &ak);
         enc.dispatch_thread_groups(
             MTLSize {
                 width: 2048 / 256,
@@ -1891,7 +1928,9 @@ impl MetalGpuContext {
         tok_weights_buf: &Buffer,
         inj_buf: &Buffer,
         m: usize,
+        active_k: usize,
     ) {
+        let ak = active_k.clamp(1, 8) as u32;
         enc.set_compute_pipeline_state(&self.pipe_moe_batch_scatter);
         enc.set_output_buffer(0, Some(stream4_buf), 0);
         enc.set_input_buffer(1, Some(sh_out_buf), 0);
@@ -1900,6 +1939,7 @@ impl MetalGpuContext {
         enc.set_input_buffer(4, Some(tok_slots_buf), 0);
         enc.set_input_buffer(5, Some(tok_weights_buf), 0);
         enc.set_input_buffer(6, Some(inj_buf), 0);
+        enc.set_bytes(7, &ak);
         enc.dispatch_thread_groups(
             MTLSize {
                 width: 2048 / 256,
@@ -2135,6 +2175,57 @@ impl MetalGpuContext {
             MTLSize {
                 width: 4,
                 height: m,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    /// Encodes zero-flush single-token Full-Attention Q/K RMSNorm + partial RoPE + direct KV append!
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_full_attn_qkv_rope_append(
+        &self,
+        enc: &ComputeCommandEncoder,
+        qkv_buf: &Buffer,
+        k_in_buf: &Buffer,
+        v_in_buf: &Buffer,
+        trunk_buf: &Buffer,
+        q_norm_off: usize,
+        k_norm_off: usize,
+        q_out_buf: &Buffer,
+        gate_out_buf: &Buffer,
+        k_cache_buf: &Buffer,
+        v_cache_buf: &Buffer,
+        pos: usize,
+        kv_idx: usize,
+        eps: f32,
+        rope_theta: f32,
+    ) {
+        let pp = FullAttnPrepParams {
+            pos: pos as u32,
+            kv_idx: kv_idx as u32,
+            eps,
+            rope_theta,
+        };
+        enc.set_compute_pipeline_state(&self.pipe_full_attn_prep);
+        enc.set_input_buffer(0, Some(qkv_buf), 0);
+        enc.set_input_buffer(1, Some(k_in_buf), 0);
+        enc.set_input_buffer(2, Some(v_in_buf), 0);
+        enc.set_input_buffer(3, Some(trunk_buf), q_norm_off);
+        enc.set_input_buffer(4, Some(trunk_buf), k_norm_off);
+        enc.set_output_buffer(5, Some(q_out_buf), 0);
+        enc.set_output_buffer(6, Some(gate_out_buf), 0);
+        enc.set_output_buffer(7, Some(k_cache_buf), 0);
+        enc.set_output_buffer(8, Some(v_cache_buf), 0);
+        enc.set_bytes(9, &pp);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 18,
+                height: 1,
                 depth: 1,
             },
             MTLSize {

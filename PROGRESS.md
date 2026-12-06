@@ -6,6 +6,23 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 34: Zero-Flush GPU Full-Attention Decode, Configurable `OPENPHOTON_TOP_K` Switch-MoE & 5×–6× Real `prime-agent` Speedup with Autonomous DeepSWE-mini Verification
+- **Summary:**
+  - Eliminated all 10 per-token CPU-GPU pipeline stalls in `step_token_gpu` (`crates/openphoton-metal/src/{kernels.metal,metal_gpu.rs,qwen4.rs}`) via a new `full_attn_qkv_rope_append` Metal kernel (`Grid (18, 1, 1), TG (256, 1, 1)`) + `FullAttnCache::can_fast_gpu_append` + deferred end-of-token 2 KB KV readback. On non-compressing decode steps, all 40 layers + `final_hc` + `lm_head` now execute in ONE continuous GPU CommandBuffer (after Layer 1 PLE).
+  - Parameterized Switch-MoE `active_top_k` (`1..=8`, via `OPENPHOTON_TOP_K`, default `8`) across `router_topk8_softmax`, `encode_moe8_proj`, `moe8_accum_and_hc_write`, `run_moe_experts_batch_gpu`, and `moe_batch_scatter_hc_write`, and shrank `GpuKvState::INITIAL_CAP` (`4096 → 1024`) to reduce 32 GB unified RAM pressure.
+  - Empirically swept `active_top_k ∈ {8, 6, 4, 2}` on 40-layer base `Qwen4-35B-A3B` + PHOTON H3-RecGen (`C_1=4, W=512, S=64`): `k=6` achieves **`199.1 tok/s`** (`M=256` prefill) and **`~20–22 tok/s`** decode with zero hallucination.
+- **Live End-to-End Verification Directly in `prime-agent` (`http://127.0.0.1:8090`, `OPENPHOTON_TOP_K=6`, `mode=h3-recgen, C_1=4, W=512, S=64`):**
+  - **`SWE01_divide_zero` (9 autonomous tool-calling turns, 11.1k → 13.6k tokens):**
+    - Solved autonomously (`python3 -m unittest discover -s tests -v` → `Ran 2 tests in 0.000s — OK`).
+    - **Real decode speed at 13.6k context:** **`17.5–19.7 tok/s`** (**`5.0×–5.6×` faster** than prior `3.5 tok/s` in `prime-agent`).
+    - **Real prefill speed:** **`86–111 tok/s` cold** (`2.5×–3×` faster than `39 tok/s`), **`1,900–5,872 eff tok/s` on follow-up turns** (`8/8` prefix-cache hits, `96,140` tokens saved).
+    - **Peak KV cache at 13.6k tokens:** **`158 MB`**.
+  - **`SWE02_slugify` (brand-new `prime-agent` session):**
+    - Solved autonomously (`python3 -m unittest discover -s tests -v` → `Ran 1 test in 0.000s — OK`).
+  - **Verification Gate:** `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **28 tests passed**, 0 warnings; `diag_qwen4_batched_prefill_parity` passed (`max_diff = 0.00003`, `" Paris"`).
+- **Next Planned Tasks:**
+  - Add `<function name="NAME">` XML attribute parsing alongside `<function=NAME>` in `openphoton-serve`, and persist the static system-prompt prefix cache across `--cwd` changes for instant Turn-1 prefill in new `prime-agent` sessions.
+
 ### [2026-12-05] Task 33: Block-Parallel Aligned `h2-coarse-shell` (`C_1=32, R_1=8, d_loc=384`) DeepSWE Distillation & Live `prime-agent` Speed Verification (`1,071–7,812 tok/s` Prefill, `126.8 tok/s` Decode)
 - **Summary:**
   - Aligned `distill_qwen4_to_photon` in `crates/openphoton-metal/src/photon_derived.rs` with block-parallel inference (`decode_chunk_parallel_tail`): masked chunk fine embeddings `[k_known..C_1)` during both training and evaluation so the local decoder learns to expand `(prev_coarse, seed_tok)` into `C_1` hidden states in parallel with zero train/inference mismatch.

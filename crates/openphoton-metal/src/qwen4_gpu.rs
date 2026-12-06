@@ -416,7 +416,7 @@ pub struct GpuKvState {
 }
 
 impl GpuKvState {
-    pub const INITIAL_CAP: usize = 4096;
+    pub const INITIAL_CAP: usize = 1024;
     pub const KV_STRIDE: usize = FULL_KV_HEADS * FULL_HEAD_DIM; // 512
 
     pub fn new(gpu: &MetalGpuContext) -> Result<Self, String> {

@@ -753,8 +753,9 @@ kernel void hc_write_f32(
 // ============================================================================
 kernel void router_topk8_softmax(
     device const float* logits [[buffer(0)]],    // [256]
-    device uint* top_ids [[buffer(1)]],          // [8]
-    device float* top_weights [[buffer(2)]],     // [8]
+    device uint* top_ids [[buffer(1)]],          // [active_k]
+    device float* top_weights [[buffer(2)]],     // [active_k]
+    constant uint& active_k [[buffer(3)]],       // 1..=8
     uint tid [[thread_index_in_threadgroup]]     // 0..255
 ) {
     threadgroup float vals[256];
@@ -773,7 +774,7 @@ kernel void router_topk8_softmax(
         for (uint i = 0u; i < 256u; ++i) vals[i] *= inv_s;
 
         float top_sum = 0.0f;
-        for (uint k = 0u; k < 8u; ++k) {
+        for (uint k = 0u; k < active_k; ++k) {
             uint best_i = 0u;
             float best_v = -1.0f;
             for (uint i = 0u; i < 256u; ++i) {
@@ -788,7 +789,7 @@ kernel void router_topk8_softmax(
             vals[best_i] = -2.0f;
         }
         float inv_top = 1.0f / max(top_sum, 1e-9f);
-        for (uint k = 0u; k < 8u; ++k) top_weights[k] *= inv_top;
+        for (uint k = 0u; k < active_k; ++k) top_weights[k] *= inv_top;
     }
 }
 
@@ -981,15 +982,16 @@ kernel void moe8_accum_and_hc_write(
     device float* stream4 [[buffer(0)]],          // [4 * 2048]
     device const float* sh_out [[buffer(1)]],     // [2048]
     device const float* sh_gate_1 [[buffer(2)]],  // [1]
-    device const float* exp_out [[buffer(3)]],    // [8 * 2048]
-    device const float* top_weights [[buffer(4)]],// [8]
+    device const float* exp_out [[buffer(3)]],    // [active_k * 2048]
+    device const float* top_weights [[buffer(4)]],// [active_k]
     device const float* inj [[buffer(5)]],        // [4]
+    constant uint& active_k [[buffer(6)]],        // 1..=8
     uint gid [[thread_position_in_grid]]
 ) {
     if (gid >= 2048u) return;
     float sg = 1.0f / (1.0f + exp(-sh_gate_1[0]));
     float acc = sg * sh_out[gid];
-    for (uint s = 0u; s < 8u; ++s) {
+    for (uint s = 0u; s < active_k; ++s) {
         acc = fma(top_weights[s], exp_out[s * 2048u + gid], acc);
     }
     stream4[0u * 2048u + gid] = fma(acc, inj[0], stream4[0u * 2048u + gid]);
@@ -1992,10 +1994,11 @@ kernel void moe_batch_scatter_hc_write(
     device float* stream4 [[buffer(0)]],         // [M, 4 * 2048]
     device const float* sh_out [[buffer(1)]],    // [M, 2048]
     device const float* sh_gate_1 [[buffer(2)]], // [M]
-    device const float* exp_out [[buffer(3)]],   // [M * 8, 2048]
-    device const uint* tok_slots [[buffer(4)]],  // [M, 8]
-    device const float* tok_weights [[buffer(5)]], // [M, 8]
+    device const float* exp_out [[buffer(3)]],   // [M * active_k, 2048]
+    device const uint* tok_slots [[buffer(4)]],  // [M, active_k]
+    device const float* tok_weights [[buffer(5)]], // [M, active_k]
     device const float* inj [[buffer(6)]],       // [M, 4]
+    constant uint& active_k [[buffer(7)]],       // 1..=8
     uint tid [[thread_index_in_threadgroup]],
     uint3 tgid [[threadgroup_position_in_grid]]
 ) {
@@ -2005,8 +2008,8 @@ kernel void moe_batch_scatter_hc_write(
 
     float sg = 1.0f / (1.0f + exp(-sh_gate_1[t]));
     float acc = sg * sh_out[t * 2048u + d];
-    uint tb = t * 8u;
-    for (uint k = 0u; k < 8u; ++k) {
+    uint tb = t * active_k;
+    for (uint k = 0u; k < active_k; ++k) {
         uint s_idx = tok_slots[tb + k];
         float w = tok_weights[tb + k];
         acc = fma(w, exp_out[s_idx * 2048u + d], acc);
@@ -2385,6 +2388,84 @@ kernel void loop_mixer_blend(
     for (uint u = 0u; u < 8u; ++u) {
         uint j = tid + u * 256u;
         stream4[base_ts + j] = kappa[base_s + j] * cur[u] + gamma[base_s + j] * (d[u] * d_scale);
+    }
+}
+
+// ============================================================================
+// 14. Zero-Flush Single-Token Full-Attention Q/K RMSNorm + Partial RoPE + KV Append
+//     Grid (18, 1, 1), TG (256, 1, 1):
+//       tgid.x in 0..15 -> Q head h (RMSNorm + 64-dim partial RoPE -> q_out) & gate -> gate_out
+//       tgid.x in 16..17 -> KV head (RMSNorm + 64-dim partial RoPE -> k_cache[kv_idx]) & V -> v_cache[kv_idx]
+//     Eliminates ALL 10 per-token CPU-GPU pipeline flushes in step_token_gpu!
+// ============================================================================
+struct FullAttnPrepParams {
+    uint pos;
+    uint kv_idx;
+    float eps;
+    float rope_theta;
+};
+
+kernel void full_attn_qkv_rope_append(
+    device const float* qkv [[buffer(0)]],        // [16 * 512] interleaved (Q[256], gate[256])
+    device const float* k_in [[buffer(1)]],       // [2 * 256]
+    device const float* v_in [[buffer(2)]],       // [2 * 256]
+    device const bfloat* q_norm_w [[buffer(3)]],  // [256]
+    device const bfloat* k_norm_w [[buffer(4)]],  // [256]
+    device float* q_out [[buffer(5)]],            // [16 * 256]
+    device float* gate_out [[buffer(6)]],         // [16 * 256]
+    device float* k_cache [[buffer(7)]],          // [cap, 512]
+    device float* v_cache [[buffer(8)]],          // [cap, 512]
+    constant FullAttnPrepParams& p [[buffer(9)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    uint hid = tgid.x;
+    bool is_q = (hid < 16u);
+    float val;
+    if (is_q) {
+        val = qkv[hid * 512u + tid];
+        gate_out[hid * 256u + tid] = qkv[hid * 512u + 256u + tid];
+    } else {
+        uint kvh = hid - 16u;
+        val = k_in[kvh * 256u + tid];
+        v_cache[p.kv_idx * 512u + kvh * 256u + tid] = v_in[kvh * 256u + tid];
+    }
+
+    float ss = simd_sum(val * val);
+    threadgroup float tg_ss[8];
+    uint sg = tid >> 5;
+    uint lane = tid & 31u;
+    if (lane == 0u) tg_ss[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = tg_ss[0] + tg_ss[1] + tg_ss[2] + tg_ss[3]
+              + tg_ss[4] + tg_ss[5] + tg_ss[6] + tg_ss[7];
+    float inv = rsqrt(tot * (1.0f / 256.0f) + p.eps);
+    float w = is_q ? float(q_norm_w[tid]) : float(k_norm_w[tid]);
+    float normed = val * inv * w;
+
+    // 64-dim partial RoPE (pairs (i, i + 32) for i in 0..31)
+    threadgroup float rope_tmp[64];
+    if (tid < 64u) {
+        rope_tmp[tid] = normed;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float out_v = normed;
+    if (tid < 64u) {
+        uint i = (tid < 32u) ? tid : (tid - 32u);
+        float freq = 1.0f / pow(p.rope_theta, float(2u * i) * (1.0f / 64.0f));
+        float ang = float(p.pos) * freq;
+        float sn = sin(ang);
+        float cs = cos(ang);
+        float x0 = rope_tmp[i];
+        float x1 = rope_tmp[i + 32u];
+        out_v = (tid < 32u) ? (x0 * cs - x1 * sn) : (x0 * sn + x1 * cs);
+    }
+
+    if (is_q) {
+        q_out[hid * 256u + tid] = out_v;
+    } else {
+        uint kvh = hid - 16u;
+        k_cache[p.kv_idx * 512u + kvh * 256u + tid] = out_v;
     }
 }
 

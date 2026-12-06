@@ -12,7 +12,7 @@ use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -317,6 +317,27 @@ impl FullAttnCache {
     }
 
     #[inline]
+    fn can_fast_gpu_append(&self, gkv: &GpuKvState, mode: ExecutionMode) -> bool {
+        let len = self.len();
+        if self.gpu_dirty_from != len || gkv.cap <= len {
+            return false;
+        }
+        match mode {
+            ExecutionMode::Baseline => true,
+            ExecutionMode::PhotonRecGen {
+                chunk_size,
+                local_window,
+                ..
+            }
+            | ExecutionMode::PhotonHierGen {
+                chunk_size,
+                local_window,
+                ..
+            } => self.n_sink() < SINK_TOKENS || (self.n_local() + 1) < (local_window + chunk_size),
+        }
+    }
+
+    #[inline]
     fn n_sink(&self) -> usize {
         self.sink_k.len() / Self::STRIDE
     }
@@ -535,6 +556,8 @@ pub struct Qwen4PhotonEngine {
     /// Lock-free prefix cache telemetry so `/v1/metrics` never blocks on an active prefill/decode.
     prefix_cache_hits: AtomicU64,
     prefix_cache_tokens_saved: AtomicU64,
+    /// Active Switch-MoE top-k experts per token (`1..=8`, default `8` or `OPENPHOTON_TOP_K`).
+    active_top_k: AtomicUsize,
 }
 
 struct RuntimeState {
@@ -697,6 +720,12 @@ impl Qwen4PhotonEngine {
         let scratch = GpuScratch::new(&gpu)?;
         let prefill = PrefillScratch::new(&gpu)?;
 
+        let active_top_k = std::env::var("OPENPHOTON_TOP_K")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|k| k.clamp(1, TOP_K))
+            .unwrap_or(TOP_K);
+
         Ok(Self {
             model_dir: dir,
             tokenizer,
@@ -724,7 +753,20 @@ impl Qwen4PhotonEngine {
             }),
             prefix_cache_hits: AtomicU64::new(0),
             prefix_cache_tokens_saved: AtomicU64::new(0),
+            active_top_k: AtomicUsize::new(active_top_k),
         })
+    }
+
+    /// Returns the active Switch-MoE top-k expert count (`1..=8`).
+    #[inline]
+    pub fn active_top_k(&self) -> usize {
+        self.active_top_k.load(Ordering::Relaxed).clamp(1, TOP_K)
+    }
+
+    /// Sets the active Switch-MoE top-k expert count (`1..=8`).
+    pub fn set_active_top_k(&self, k: usize) {
+        self.active_top_k
+            .store(k.clamp(1, TOP_K), Ordering::Relaxed);
     }
 
     pub fn format_chat_prompt(messages: &[(String, String)]) -> String {
@@ -1538,11 +1580,16 @@ impl Qwen4PhotonEngine {
             Ok(())
         };
 
+        // Track Full-Attention layers updated on GPU without mid-token flush so we sync 2 KB
+        // back into CPU `FullAttnCache` once after the end-of-token CommandBuffer completes.
+        let mut deferred_kv_sync: Vec<(usize, usize, usize)> = Vec::new();
+
         // Helper to run a range of layers reusing `active` CommandBuffer
         let mut run_range = |pass: usize,
                              range: std::ops::Range<usize>,
                              ple_state: &mut PleState,
                              attn_caches: &mut HashMap<(usize, usize), FullAttnCache>,
+                             deferred_kv_sync: &mut Vec<(usize, usize, usize)>,
                              active: &mut Option<(
             candle_metal_kernels::metal::CommandBuffer,
             ComputeCommandEncoder,
@@ -1678,59 +1725,123 @@ impl Qwen4PhotonEngine {
                                 1,
                             );
                         }
-                        // Sync ONCE for PHOTON hierarchical KV-cache attention (runs 100% on Metal GPU!)
-                        flush(active);
-
                         let cache = attn_caches.get_mut(&(pass, l)).unwrap();
                         let gkv = gpu_kv_states.get_mut(&(pass, l)).unwrap();
-                        let kv_len = self.prepare_single_full_attn_kv_gpu(
-                            q_norm, k_norm, pos, mode, cache, gkv, scratch,
-                        )?;
+                        if cache.can_fast_gpu_append(gkv, mode) {
+                            // ZERO-FLUSH FAST PATH: Q/K RMSNorm + partial RoPE + direct GPU KV append +
+                            // GQA Split-K FlashDecoding + o_proj + hc_write + MoE ALL in the SAME CommandBuffer!
+                            let kv_idx = cache.len();
+                            let kv_len = kv_idx + 1;
+                            deferred_kv_sync.push((pass, l, kv_idx));
+                            let (_, ref enc) = active.as_ref().unwrap();
+                            self.gpu.encode_full_attn_qkv_rope_append(
+                                enc,
+                                &scratch.qkv,
+                                &scratch.k_512,
+                                &scratch.v_512,
+                                &self.trunk.buf,
+                                q_norm,
+                                k_norm,
+                                &scratch.z,
+                                &scratch.gdn_y,
+                                &gkv.k_buf,
+                                &gkv.v_buf,
+                                pos,
+                                kv_idx,
+                                RMS_EPS,
+                                ROPE_THETA,
+                            );
+                            self.gpu.encode_full_attn_decode_gqa(
+                                enc,
+                                &scratch.z,
+                                &scratch.gdn_y,
+                                &gkv.k_buf,
+                                &gkv.v_buf,
+                                &scratch.partials,
+                                &scratch.router_256,
+                                &scratch.k_512,
+                                &scratch.x_in,
+                                kv_len,
+                                1.0 / (FULL_HEAD_DIM as f32).sqrt(),
+                            );
+                            let pbuf = Some((&scratch.partials, 0usize));
+                            self.gpu.encode_stq_spec1(
+                                enc,
+                                &scratch.x_in,
+                                0,
+                                &scratch.sc,
+                                &self.trunk_stq.buf,
+                                o_proj.trellis,
+                                &self.trunk_stq.buf,
+                                o_proj.suh,
+                                &self.trunk_stq.buf,
+                                o_proj.svh,
+                                &scratch.out_2048,
+                                0,
+                                pbuf,
+                                4096,
+                                HIDDEN,
+                                o_proj.n,
+                                1,
+                            );
+                            self.gpu.encode_hc_write(
+                                enc,
+                                &scratch.stream4,
+                                &scratch.out_2048,
+                                &scratch.hc_inj,
+                            );
+                            self.encode_moe_block_gpu(enc, l, layer, scratch);
+                        } else {
+                            // Slow path (compression boundary or GPU buffer resize): flush & sync once
+                            flush(active);
+                            let kv_len = self.prepare_single_full_attn_kv_gpu(
+                                q_norm, k_norm, pos, mode, cache, gkv, scratch,
+                            )?;
 
-                        // Open new CB for GPU GQA Split-K FlashDecoding + o_proj + hc_write + full GPU MoE block!
-                        let cmd = self.gpu.new_command_buffer()?;
-                        let enc = cmd.compute_command_encoder_no_fence();
-                        self.gpu.encode_full_attn_decode_gqa(
-                            &enc,
-                            &scratch.z,
-                            &scratch.gdn_y,
-                            &gkv.k_buf,
-                            &gkv.v_buf,
-                            &scratch.partials,
-                            &scratch.router_256,
-                            &scratch.k_512,
-                            &scratch.x_in,
-                            kv_len,
-                            1.0 / (FULL_HEAD_DIM as f32).sqrt(),
-                        );
-                        let pbuf = Some((&scratch.partials, 0usize));
-                        self.gpu.encode_stq_spec1(
-                            &enc,
-                            &scratch.x_in,
-                            0,
-                            &scratch.sc,
-                            &self.trunk_stq.buf,
-                            o_proj.trellis,
-                            &self.trunk_stq.buf,
-                            o_proj.suh,
-                            &self.trunk_stq.buf,
-                            o_proj.svh,
-                            &scratch.out_2048,
-                            0,
-                            pbuf,
-                            4096,
-                            HIDDEN,
-                            o_proj.n,
-                            1,
-                        );
-                        self.gpu.encode_hc_write(
-                            &enc,
-                            &scratch.stream4,
-                            &scratch.out_2048,
-                            &scratch.hc_inj,
-                        );
-                        self.encode_moe_block_gpu(&enc, l, layer, scratch);
-                        *active = Some((cmd, enc));
+                            let cmd = self.gpu.new_command_buffer()?;
+                            let enc = cmd.compute_command_encoder_no_fence();
+                            self.gpu.encode_full_attn_decode_gqa(
+                                &enc,
+                                &scratch.z,
+                                &scratch.gdn_y,
+                                &gkv.k_buf,
+                                &gkv.v_buf,
+                                &scratch.partials,
+                                &scratch.router_256,
+                                &scratch.k_512,
+                                &scratch.x_in,
+                                kv_len,
+                                1.0 / (FULL_HEAD_DIM as f32).sqrt(),
+                            );
+                            let pbuf = Some((&scratch.partials, 0usize));
+                            self.gpu.encode_stq_spec1(
+                                &enc,
+                                &scratch.x_in,
+                                0,
+                                &scratch.sc,
+                                &self.trunk_stq.buf,
+                                o_proj.trellis,
+                                &self.trunk_stq.buf,
+                                o_proj.suh,
+                                &self.trunk_stq.buf,
+                                o_proj.svh,
+                                &scratch.out_2048,
+                                0,
+                                pbuf,
+                                4096,
+                                HIDDEN,
+                                o_proj.n,
+                                1,
+                            );
+                            self.gpu.encode_hc_write(
+                                &enc,
+                                &scratch.stream4,
+                                &scratch.out_2048,
+                                &scratch.hc_inj,
+                            );
+                            self.encode_moe_block_gpu(&enc, l, layer, scratch);
+                            *active = Some((cmd, enc));
+                        }
                     }
                 }
             }
@@ -1743,6 +1854,7 @@ impl Qwen4PhotonEngine {
             0..core_start.min(NUM_LAYERS),
             ple_state,
             attn_caches,
+            &mut deferred_kv_sync,
             &mut active,
         )?;
 
@@ -1776,6 +1888,7 @@ impl Qwen4PhotonEngine {
                     core_start..core_end,
                     ple_state,
                     attn_caches,
+                    &mut deferred_kv_sync,
                     &mut active,
                 )?;
                 if pass + 1 < num_passes {
@@ -1791,10 +1904,32 @@ impl Qwen4PhotonEngine {
         }
 
         // Coda layers: core_end..NUM_LAYERS
-        run_range(0, core_end..NUM_LAYERS, ple_state, attn_caches, &mut active)?;
+        run_range(
+            0,
+            core_end..NUM_LAYERS,
+            ple_state,
+            attn_caches,
+            &mut deferred_kv_sync,
+            &mut active,
+        )?;
+
+        let sync_deferred =
+            |deferred: &[(usize, usize, usize)],
+             attn_caches: &mut HashMap<(usize, usize), FullAttnCache>,
+             gpu_kv_states: &HashMap<(usize, usize), GpuKvState>| {
+                for &(pass, l, kv_idx) in deferred {
+                    let gkv = gpu_kv_states.get(&(pass, l)).unwrap();
+                    let cache = attn_caches.get_mut(&(pass, l)).unwrap();
+                    let k_vec = MetalGpuContext::read_f32_at(&gkv.k_buf, kv_idx * 512, 512);
+                    let v_vec = MetalGpuContext::read_f32_at(&gkv.v_buf, kv_idx * 512, 512);
+                    cache.append(&k_vec, &v_vec, mode);
+                    cache.gpu_dirty_from = cache.len();
+                }
+            };
 
         if !compute_logits {
             flush(&mut active);
+            sync_deferred(&deferred_kv_sync, attn_caches, gpu_kv_states);
             return Ok(None);
         }
 
@@ -1824,6 +1959,7 @@ impl Qwen4PhotonEngine {
             );
         }
         flush(&mut active);
+        sync_deferred(&deferred_kv_sync, attn_caches, gpu_kv_states);
 
         Ok(Some(MetalGpuContext::read_f32(&scratch.logits, VOCAB_SIZE)))
     }
@@ -2049,11 +2185,13 @@ impl Qwen4PhotonEngine {
             1,
             1.0,
         );
+        let ak = self.active_top_k();
         self.gpu.encode_router_topk8(
             enc,
             &scratch.router_256,
             &scratch.top_ids,
             &scratch.top_weights,
+            ak,
         );
 
         // Shared expert gate + projections
@@ -2138,7 +2276,7 @@ impl Qwen4PhotonEngine {
             1,
         );
 
-        // ALL 8 active Switch-MoE experts truly in parallel in 4 dispatches (zero CPU sync!)
+        // Active Switch-MoE experts truly in parallel in 4 dispatches (zero CPU sync!)
         let exp_raw = &self.expert_shards[layer_idx].buf;
         let exp_tbl = &self.expert_tables[layer_idx];
         self.gpu.encode_moe8_proj(
@@ -2154,6 +2292,7 @@ impl Qwen4PhotonEngine {
             EXPERT_INTER,
             0,
             8,
+            ak,
         );
         self.gpu.encode_moe8_proj(
             enc,
@@ -2168,6 +2307,7 @@ impl Qwen4PhotonEngine {
             EXPERT_INTER,
             1,
             8,
+            ak,
         );
         self.gpu.encode_swiglu(
             enc,
@@ -2177,7 +2317,7 @@ impl Qwen4PhotonEngine {
             0,
             &scratch.exp_mid,
             0,
-            8 * EXPERT_INTER,
+            ak * EXPERT_INTER,
         );
         self.gpu.encode_moe8_proj(
             enc,
@@ -2192,6 +2332,7 @@ impl Qwen4PhotonEngine {
             HIDDEN,
             2,
             4,
+            ak,
         );
         self.gpu.encode_moe8_accum_hc_write(
             enc,
@@ -2201,6 +2342,7 @@ impl Qwen4PhotonEngine {
             &scratch.exp_out,
             &scratch.top_weights,
             &scratch.hc_inj,
+            ak,
         );
     }
 
@@ -3465,7 +3607,8 @@ impl Qwen4PhotonEngine {
         let router_all = MetalGpuContext::read_f32(&pf.router_256, m * NUM_EXPERTS);
         let x_all = MetalGpuContext::read_f32(&pf.x_in, m * HIDDEN);
 
-        // Route all M tokens (top-8 softmax, matching router_topk8_softmax) & bucket by expert_id
+        let ak = self.active_top_k();
+        // Route all M tokens (top-ak softmax, matching router_topk8_softmax) & bucket by expert_id
         let mut buckets: Vec<Vec<(usize, f32)>> = vec![Vec::new(); NUM_EXPERTS];
         for t in 0..m {
             let logits = &router_all[t * NUM_EXPERTS..(t + 1) * NUM_EXPERTS];
@@ -3481,24 +3624,24 @@ impl Qwen4PhotonEngine {
             let mut top: [(usize, f32); TOP_K] = [(0, f32::NEG_INFINITY); TOP_K];
             for (i, &p) in probs.iter().enumerate() {
                 let w = p * inv_sum;
-                if w > top[TOP_K - 1].1 {
-                    top[TOP_K - 1] = (i, w);
-                    let mut j = TOP_K - 1;
+                if w > top[ak - 1].1 {
+                    top[ak - 1] = (i, w);
+                    let mut j = ak - 1;
                     while j > 0 && top[j].1 > top[j - 1].1 {
                         top.swap(j, j - 1);
                         j -= 1;
                     }
                 }
             }
-            let top_sum: f32 = top.iter().map(|&(_, w)| w).sum();
+            let top_sum: f32 = top[..ak].iter().map(|&(_, w)| w).sum();
             let inv_top = 1.0 / top_sum.max(1e-12);
-            for &(eid, w) in &top {
+            for &(eid, w) in &top[..ak] {
                 buckets[eid].push((t, w * inv_top));
             }
         }
 
         // Pack expert inputs contiguously by expert_id + build GPU ActiveExpert, slot_expert & scatter tables
-        let total_slots = m * TOP_K;
+        let total_slots = m * ak;
         let mut exp_x_host = vec![0.0f32; total_slots * HIDDEN];
         let mut active: Vec<ActiveExpert> = Vec::with_capacity(NUM_EXPERTS);
         let mut slot_expert: Vec<u32> = Vec::with_capacity(total_slots);
@@ -3517,8 +3660,8 @@ impl Qwen4PhotonEngine {
                     .copy_from_slice(&x_all[t * HIDDEN..(t + 1) * HIDDEN]);
                 slot_expert.push(eid as u32);
                 let k_idx = tok_fill[t];
-                tok_slots_host[t * TOP_K + k_idx] = slot as u32;
-                tok_weights_host[t * TOP_K + k_idx] = w;
+                tok_slots_host[t * ak + k_idx] = slot as u32;
+                tok_weights_host[t * ak + k_idx] = w;
                 tok_fill[t] = k_idx + 1;
                 slot += 1;
             }
@@ -3614,6 +3757,7 @@ impl Qwen4PhotonEngine {
             &pf.tok_weights,
             &pf.hc_inj,
             m,
+            ak,
         );
         enc.end_encoding();
         cmd.commit();
@@ -4180,5 +4324,97 @@ mod diag_tests {
             12000.0 / (256.0 / (ms256 / 1000.0)),
         );
         drop(rt);
+    }
+
+    #[test]
+    #[ignore]
+    fn diag_h1_unet_quality_and_speed() {
+        let dir = PathBuf::from("/Users/mio/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw");
+        if !dir.exists() {
+            return;
+        }
+        let eng = Qwen4PhotonEngine::load(&dir, None).expect("load base Qwen4-35B");
+        let prompts = [
+            "What is the capital of France? Reply in one short sentence.",
+            "Fix the bug in pkg/calc.py so divide(a, b) returns None when b == 0:\n```python\ndef divide(a, b):\n    return a / b\n```",
+            "Available tools: python_repl. To call a tool output <tool_call><function=python_repl><parameter=code>...</parameter></function></tool_call>. Use python_repl to compute 17 * 23.",
+        ];
+        let mode = ExecutionMode::PhotonRecGen {
+            chunk_size: 4,
+            local_window: 512,
+            global_interval: 1,
+        };
+
+        for k in [8usize, 6, 4, 2] {
+            eng.set_active_top_k(k);
+            println!("\n=== 40L Qwen4-35B + PHOTON RecGen | active_top_k={k} ===");
+            for (pi, p_txt) in prompts.iter().enumerate() {
+                let chat = Qwen4PhotonEngine::format_chat_prompt(&[(
+                    "user".to_string(),
+                    (*p_txt).to_string(),
+                )]);
+                let t0 = Instant::now();
+                let res = eng
+                    .generate_stream(
+                        &chat,
+                        48,
+                        mode,
+                        &SamplingParams {
+                            temperature: 0.0,
+                            ..Default::default()
+                        },
+                        |_| true,
+                    )
+                    .expect("gen");
+                let tot_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                println!(
+                    "  P{pi} | tot={tot_ms:.0}ms | gen={} tok ({:.1} tok/s) | out={:?}",
+                    res.completion_tokens,
+                    res.completion_tokens as f64 / (tot_ms / 1000.0).max(1e-6),
+                    res.text
+                );
+            }
+            // Benchmark M=256 prefill at this top_k!
+            let mut rt = eng.runtime.lock().unwrap();
+            let RuntimeState {
+                ref scratch,
+                ref prefill,
+                ref gdn_states,
+                ref mut gpu_kv_states,
+                ..
+            } = *rt;
+            let ids256: Vec<u32> = (100u32..356u32).collect();
+            for gs in gdn_states.values() {
+                MetalGpuContext::zero_bytes(&gs.conv_buf, 4 * GDN_CONV_DIM * 4);
+                MetalGpuContext::zero_bytes(&gs.state_s, 32 * 128 * 128 * 4);
+            }
+            let mut attn = HashMap::new();
+            for l in 0..NUM_LAYERS {
+                if is_full_attn(l) {
+                    attn.insert((0usize, l), FullAttnCache::new());
+                }
+            }
+            let mut ple = PleState::new(eng.eos_token_id);
+            let t256 = Instant::now();
+            eng.prefill_chunk_gpu(
+                &ids256,
+                0,
+                false,
+                mode,
+                scratch,
+                prefill,
+                &mut ple,
+                gdn_states,
+                gpu_kv_states,
+                &mut attn,
+            )
+            .expect("256 prefill");
+            let ms256 = t256.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "  PREFILL M=256 (k={k}): {ms256:.1}ms ({:.1} tok/s -> 12.8k in {:.1}s)",
+                256.0 / (ms256 / 1000.0),
+                12800.0 / (256.0 / (ms256 / 1000.0)),
+            );
+        }
     }
 }
