@@ -9,7 +9,8 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -44,9 +45,10 @@ pub struct LoopManifest {
 }
 
 /// On-disk BF16 n-gram embedding table for Layer 1 PLE (`ngram-00000..00010.safetensors`).
-/// Reads only 16 × 128 BF16 = 4 KB per token via `File::seek` with zero RAM overhead.
+/// Keeps shard file descriptors open and reads 16 × 128 BF16 = 4 KB per token via lock-free `pread`
+/// (`FileExt::read_exact_at`) with zero RAM overhead and zero per-token `open()`/`close()` syscalls.
 struct PleNgramStore {
-    files: Vec<PathBuf>,
+    open_files: Vec<File>,
     shards: Vec<(usize, u64)>,
     rows_per_shard: u64,
     dim: usize,
@@ -55,10 +57,10 @@ struct PleNgramStore {
     offsets: [i64; 16],
     key_proj: Mlx8Off,
     value_proj: Mlx8Off,
-    norm_key: usize,
-    norm_query: usize,
-    norm_conv: usize,
-    conv_w: usize,
+    norm_key_w: Vec<f32>,
+    norm_query_w: Vec<f32>,
+    norm_conv_w: Vec<f32>,
+    conv_w: Vec<f32>,
 }
 
 impl PleNgramStore {
@@ -90,7 +92,7 @@ impl PleNgramStore {
             return Ok(None);
         }
         let num_shards = shard_files.len();
-        let mut files: Vec<PathBuf> = Vec::new();
+        let mut open_files: Vec<File> = Vec::new();
         let mut file_map: HashMap<String, usize> = HashMap::new();
         let mut headers: Vec<(u64, serde_json::Value)> = Vec::new();
         let mut shards = vec![(0usize, 0u64); num_shards];
@@ -113,8 +115,8 @@ impl PleNgramStore {
                 f.read_exact(&mut hbuf).map_err(|e| e.to_string())?;
                 let hdr: serde_json::Value =
                     serde_json::from_slice(&hbuf).map_err(|e| e.to_string())?;
-                let i = files.len();
-                files.push(p);
+                let i = open_files.len();
+                open_files.push(f);
                 file_map.insert(fname.clone(), i);
                 headers.push((8 + hlen, hdr));
                 i
@@ -146,8 +148,13 @@ impl PleNgramStore {
         let mut offsets = [0i64; 16];
         offsets.copy_from_slice(&off_v);
 
+        let norm_key_off = trunk.offset(&format!("{p}.norm_key.weight"))?;
+        let norm_query_off = trunk.offset(&format!("{p}.norm_query.weight"))?;
+        let norm_conv_off = trunk.offset(&format!("{p}.norm_conv.weight"))?;
+        let conv_w_off = trunk.offset(&format!("{p}.conv1d.weight"))?;
+
         Ok(Some(Self {
-            files,
+            open_files,
             shards,
             rows_per_shard,
             dim,
@@ -156,14 +163,15 @@ impl PleNgramStore {
             offsets,
             key_proj: resolve_mlx8(trunk, &format!("{p}.key_proj"))?,
             value_proj: resolve_mlx8(trunk, &format!("{p}.value_proj"))?,
-            norm_key: trunk.offset(&format!("{p}.norm_key.weight"))?,
-            norm_query: trunk.offset(&format!("{p}.norm_query.weight"))?,
-            norm_conv: trunk.offset(&format!("{p}.norm_conv.weight"))?,
-            conv_w: trunk.offset(&format!("{p}.conv1d.weight"))?,
+            norm_key_w: trunk.read_bf16_vec(norm_key_off, HC_DIM),
+            norm_query_w: trunk.read_bf16_vec(norm_query_off, HC_DIM),
+            norm_conv_w: trunk.read_bf16_vec(norm_conv_off, HC_DIM),
+            conv_w: trunk.read_bf16_vec(conv_w_off, HC_DIM * 4),
         }))
     }
 
-    fn gather_token(&self, tok: u32, eos: u32, state: &mut PleState) -> Result<Vec<f32>, String> {
+    #[inline]
+    fn next_row_ids(&self, tok: u32, eos: u32, state: &mut PleState) -> [i64; 16] {
         let mut mixed = (tok as i64).wrapping_mul(self.multipliers[0]);
         let t1 = if state.seg_pos >= 1 {
             state.prev[1]
@@ -190,24 +198,51 @@ impl PleNgramStore {
         } else {
             state.seg_pos += 1;
         }
+        row_ids
+    }
 
+    fn read_rows_into(&self, row_ids: &[i64; 16], dst_all: &mut [f32]) -> Result<(), String> {
         let row_bytes = self.dim * 2;
-        let mut out = vec![0.0f32; 16 * self.dim];
         let mut raw = vec![0u8; row_bytes];
         for (h, &rid) in row_ids.iter().enumerate() {
             let row = rid as u64;
             let sid = (row / self.rows_per_shard) as usize;
             let local = row % self.rows_per_shard;
             let (fidx, base) = self.shards[sid];
-            let mut f = File::open(&self.files[fidx]).map_err(|e| e.to_string())?;
-            f.seek(SeekFrom::Start(base + local * row_bytes as u64))
+            self.open_files[fidx]
+                .read_exact_at(&mut raw, base + local * row_bytes as u64)
                 .map_err(|e| e.to_string())?;
-            f.read_exact(&mut raw).map_err(|e| e.to_string())?;
-            let dst = &mut out[h * self.dim..(h + 1) * self.dim];
+            let dst = &mut dst_all[h * self.dim..(h + 1) * self.dim];
             for (d, chunk) in raw.as_chunks::<2>().0.iter().enumerate() {
                 dst[d] = bf16::from_bits(u16::from_le_bytes(*chunk)).to_f32();
             }
         }
+        Ok(())
+    }
+
+    fn gather_token(&self, tok: u32, eos: u32, state: &mut PleState) -> Result<Vec<f32>, String> {
+        let row_ids = self.next_row_ids(tok, eos, state);
+        let mut out = vec![0.0f32; 16 * self.dim];
+        self.read_rows_into(&row_ids, &mut out)?;
+        Ok(out)
+    }
+
+    fn gather_batch(
+        &self,
+        token_ids: &[u32],
+        eos: u32,
+        state: &mut PleState,
+    ) -> Result<Vec<f32>, String> {
+        let m = token_ids.len();
+        let mut all_row_ids = Vec::with_capacity(m);
+        for &tok in token_ids {
+            all_row_ids.push(self.next_row_ids(tok, eos, state));
+        }
+        let stride = 16 * self.dim;
+        let mut out = vec![0.0f32; m * stride];
+        out.par_chunks_mut(stride)
+            .zip(all_row_ids.par_iter())
+            .try_for_each(|(dst, rids)| self.read_rows_into(rids, dst))?;
         Ok(out)
     }
 }
@@ -1471,48 +1506,74 @@ impl Qwen4PhotonEngine {
             None => (NUM_LAYERS, NUM_LAYERS, 1),
         };
 
-        // Helper to flush a range of layers with minimal CommandBuffers (chaining consecutive GDN layers!)
+        // Persistent active CommandBuffer across pre-core, looped passes, coda, and final lm_head!
+        // Only Layer-1 PLE and Full-Attention KV sync flush the encoder; loop_entry, loop_mixer,
+        // anchor/prev_exit copies, and all consecutive GDN layers stay 100% GPU-resident.
+        let mut active: Option<(
+            candle_metal_kernels::metal::CommandBuffer,
+            ComputeCommandEncoder,
+        )> = None;
+
+        let flush = |active: &mut Option<(
+            candle_metal_kernels::metal::CommandBuffer,
+            ComputeCommandEncoder,
+        )>| {
+            if let Some((cmd, enc)) = active.take() {
+                enc.end_encoding();
+                cmd.commit();
+                cmd.wait_until_completed();
+            }
+        };
+
+        let ensure_active = |active: &mut Option<(
+            candle_metal_kernels::metal::CommandBuffer,
+            ComputeCommandEncoder,
+        )>|
+         -> Result<(), String> {
+            if active.is_none() {
+                let cmd = self.gpu.new_command_buffer()?;
+                let enc = cmd.compute_command_encoder_no_fence();
+                *active = Some((cmd, enc));
+            }
+            Ok(())
+        };
+
+        // Helper to run a range of layers reusing `active` CommandBuffer
         let mut run_range = |pass: usize,
                              range: std::ops::Range<usize>,
                              ple_state: &mut PleState,
                              attn_caches: &mut HashMap<(usize, usize), FullAttnCache>,
-                             prev_exit: Option<&[f32]>|
+                             active: &mut Option<(
+            candle_metal_kernels::metal::CommandBuffer,
+            ComputeCommandEncoder,
+        )>|
          -> Result<(), String> {
-            let mut active: Option<(
-                candle_metal_kernels::metal::CommandBuffer,
-                ComputeCommandEncoder,
-            )> = None;
-
-            let flush = |active: &mut Option<(
-                candle_metal_kernels::metal::CommandBuffer,
-                ComputeCommandEncoder,
-            )>| {
-                if let Some((cmd, enc)) = active.take() {
-                    enc.end_encoding();
-                    cmd.commit();
-                    cmd.wait_until_completed();
-                }
-            };
-
             for l in range {
-                // Pre-layer CPU hooks (Layer 1 PLE or pass>0 loop mixer)
+                // Pre-layer hooks: Layer 1 PLE (CPU gather + GPU proj) or pass>0 GPU loop mixer (zero flush!)
                 if pass == 0 && l == 1 {
                     if let Some(ref ple) = self.ple_store {
-                        flush(&mut active);
+                        flush(active);
                         let mut s4 = MetalGpuContext::read_f32(&scratch.stream4, HC_DIM);
                         self.run_ple_step_gpu(ple, token_id as u32, ple_state, scratch, &mut s4)?;
                         MetalGpuContext::write_f32(&scratch.stream4, &s4);
                     }
                 }
                 if pass > 0 {
-                    if let (Some(ref ls), Some(ref lm), Some(pe)) =
-                        (&self.loop_shard, &self.loop_manifest, prev_exit)
-                    {
+                    if let (Some(_), Some(ref lm)) = (&self.loop_shard, &self.loop_manifest) {
                         if lm.mixer_layers.contains(&l) {
-                            flush(&mut active);
-                            let mut s4 = MetalGpuContext::read_f32(&scratch.stream4, HC_DIM);
-                            apply_loop_mixer(&mut s4, pe, l, pass, ls)?;
-                            MetalGpuContext::write_f32(&scratch.stream4, &s4);
+                            ensure_active(active)?;
+                            let (_, ref enc) = active.as_ref().unwrap();
+                            self.encode_loop_mixer_gpu(
+                                enc,
+                                l,
+                                pass,
+                                &scratch.stream4,
+                                &scratch.loop_prev_exit,
+                                &scratch.hc_normed,
+                                &scratch.hc_down,
+                                &scratch.qkv,
+                                1,
+                            )?;
                         }
                     }
                 }
@@ -1530,11 +1591,7 @@ impl Qwen4PhotonEngine {
                         norm_w,
                         out_proj,
                     } => {
-                        if active.is_none() {
-                            let cmd = self.gpu.new_command_buffer()?;
-                            let enc = cmd.compute_command_encoder_no_fence();
-                            active = Some((cmd, enc));
-                        }
+                        ensure_active(active)?;
                         let (_, ref enc) = active.as_ref().unwrap();
                         let gs = gdn_states.get(&(pass, l)).unwrap();
                         self.encode_hc_read_gpu(enc, layer.hc_attn, scratch);
@@ -1558,11 +1615,7 @@ impl Qwen4PhotonEngine {
                         k_norm,
                         o_proj,
                     } => {
-                        if active.is_none() {
-                            let cmd = self.gpu.new_command_buffer()?;
-                            let enc = cmd.compute_command_encoder_no_fence();
-                            active = Some((cmd, enc));
-                        }
+                        ensure_active(active)?;
                         {
                             let (_, ref enc) = active.as_ref().unwrap();
                             let pbuf = Some((&scratch.partials, 0usize));
@@ -1626,7 +1679,7 @@ impl Qwen4PhotonEngine {
                             );
                         }
                         // Sync ONCE for PHOTON hierarchical KV-cache attention (runs 100% on Metal GPU!)
-                        flush(&mut active);
+                        flush(active);
 
                         let cache = attn_caches.get_mut(&(pass, l)).unwrap();
                         let gkv = gpu_kv_states.get_mut(&(pass, l)).unwrap();
@@ -1677,11 +1730,10 @@ impl Qwen4PhotonEngine {
                             &scratch.hc_inj,
                         );
                         self.encode_moe_block_gpu(&enc, l, layer, scratch);
-                        active = Some((cmd, enc));
+                        *active = Some((cmd, enc));
                     }
                 }
             }
-            flush(&mut active);
             Ok(())
         };
 
@@ -1691,64 +1743,87 @@ impl Qwen4PhotonEngine {
             0..core_start.min(NUM_LAYERS),
             ple_state,
             attn_caches,
-            None,
+            &mut active,
         )?;
 
-        // Looped core: core_start..core_end (3 passes for default_t3)
+        // Looped core: core_start..core_end (3 passes for default_t3) — 100% GPU-resident!
         if core_start < core_end {
-            let anchor = MetalGpuContext::read_f32(&scratch.stream4, HC_DIM);
-            let mut prev_exit = vec![0.0f32; HC_DIM];
+            ensure_active(&mut active)?;
+            self.gpu.encode_copy_f32(
+                &active.as_ref().unwrap().1,
+                &scratch.stream4,
+                &scratch.loop_anchor,
+                HC_DIM,
+            );
             for pass in 0..num_passes {
-                if pass > 0 {
-                    if let Some(ref ls) = self.loop_shard {
-                        let next_s4 = apply_loop_entry(&prev_exit, &anchor, pass, ls)?;
-                        MetalGpuContext::write_f32(&scratch.stream4, &next_s4);
-                    }
+                if pass > 0 && self.loop_shard.is_some() {
+                    ensure_active(&mut active)?;
+                    self.encode_loop_entry_gpu(
+                        &active.as_ref().unwrap().1,
+                        pass,
+                        &scratch.loop_prev_exit,
+                        &scratch.loop_anchor,
+                        &scratch.hc_normed,
+                        &scratch.exp_sc,
+                        &scratch.hc_down,
+                        &scratch.qkv,
+                        &scratch.stream4,
+                        1,
+                    )?;
                 }
                 run_range(
                     pass,
                     core_start..core_end,
                     ple_state,
                     attn_caches,
-                    if pass > 0 { Some(&prev_exit) } else { None },
+                    &mut active,
                 )?;
-                prev_exit = MetalGpuContext::read_f32(&scratch.stream4, HC_DIM);
+                if pass + 1 < num_passes {
+                    ensure_active(&mut active)?;
+                    self.gpu.encode_copy_f32(
+                        &active.as_ref().unwrap().1,
+                        &scratch.stream4,
+                        &scratch.loop_prev_exit,
+                        HC_DIM,
+                    );
+                }
             }
         }
 
         // Coda layers: core_end..NUM_LAYERS
-        run_range(0, core_end..NUM_LAYERS, ple_state, attn_caches, None)?;
+        run_range(0, core_end..NUM_LAYERS, ple_state, attn_caches, &mut active)?;
 
         if !compute_logits {
+            flush(&mut active);
             return Ok(None);
         }
 
-        // Final hyper-connection collapse + Metal GPU STQ lm_head [2048 -> 248320] in ONE CommandBuffer!
-        let cmd = self.gpu.new_command_buffer()?;
-        let enc = cmd.compute_command_encoder_no_fence();
-        self.encode_hc_read_gpu(&enc, self.final_hc, scratch);
-        self.gpu.encode_stq_spec1(
-            &enc,
-            &scratch.x_in,
-            0,
-            &scratch.sc,
-            &self.trunk_stq.buf,
-            self.lm_head.trellis,
-            &self.trunk_stq.buf,
-            self.lm_head.suh,
-            &self.trunk_stq.buf,
-            self.lm_head.svh,
-            &scratch.logits,
-            0,
-            None,
-            HIDDEN,
-            VOCAB_SIZE,
-            self.lm_head.n,
-            1,
-        );
-        enc.end_encoding();
-        cmd.commit();
-        cmd.wait_until_completed();
+        // Chain final hyper-connection collapse + Metal GPU STQ lm_head [2048 -> 248320] into active encoder!
+        ensure_active(&mut active)?;
+        {
+            let (_, ref enc) = active.as_ref().unwrap();
+            self.encode_hc_read_gpu(enc, self.final_hc, scratch);
+            self.gpu.encode_stq_spec1(
+                enc,
+                &scratch.x_in,
+                0,
+                &scratch.sc,
+                &self.trunk_stq.buf,
+                self.lm_head.trellis,
+                &self.trunk_stq.buf,
+                self.lm_head.suh,
+                &self.trunk_stq.buf,
+                self.lm_head.svh,
+                &scratch.logits,
+                0,
+                None,
+                HIDDEN,
+                VOCAB_SIZE,
+                self.lm_head.n,
+                1,
+            );
+        }
+        flush(&mut active);
 
         Ok(Some(MetalGpuContext::read_f32(&scratch.logits, VOCAB_SIZE)))
     }
@@ -2178,37 +2253,39 @@ impl Qwen4PhotonEngine {
         let mut run_range = |pass: usize,
                              range: std::ops::Range<usize>,
                              ple_state: &mut PleState,
-                             attn_caches: &mut HashMap<(usize, usize), FullAttnCache>,
-                             prev_exit: Option<&[f32]>|
+                             attn_caches: &mut HashMap<(usize, usize), FullAttnCache>|
          -> Result<(), String> {
             for l in range {
-                // Pre-layer hooks: Layer 1 PLE (pass 0) or pass > 0 loop mixer
+                // Pre-layer hooks: Layer 1 PLE (pass 0) or pass > 0 GPU loop mixer
                 if pass == 0 && l == 1 {
                     if let Some(ref ple) = self.ple_store {
                         let tp = Instant::now();
                         let mut s4_all = MetalGpuContext::read_f32(&pf.stream4, m * HC_DIM);
-                        for (t, &tok) in token_ids.iter().enumerate() {
-                            self.run_ple_step_gpu(
-                                ple,
-                                tok,
-                                ple_state,
-                                scratch,
-                                &mut s4_all[t * HC_DIM..(t + 1) * HC_DIM],
-                            )?;
-                        }
+                        self.run_ple_batch_gpu(ple, token_ids, ple_state, pf, &mut s4_all)?;
                         MetalGpuContext::write_f32(&pf.stream4, &s4_all);
                         t_ple += tp.elapsed().as_secs_f64() * 1000.0;
                     }
                 }
                 if pass > 0 {
-                    if let (Some(ref ls), Some(ref lm), Some(pe)) =
-                        (&self.loop_shard, &self.loop_manifest, prev_exit)
-                    {
+                    if let (Some(_), Some(ref lm)) = (&self.loop_shard, &self.loop_manifest) {
                         if lm.mixer_layers.contains(&l) {
                             let tp = Instant::now();
-                            let mut s4_all = MetalGpuContext::read_f32(&pf.stream4, m * HC_DIM);
-                            apply_loop_mixer_batch(&mut s4_all, pe, m, l, pass, ls)?;
-                            MetalGpuContext::write_f32(&pf.stream4, &s4_all);
+                            let cmd = self.gpu.new_command_buffer()?;
+                            let enc = cmd.compute_command_encoder_no_fence();
+                            self.encode_loop_mixer_gpu(
+                                &enc,
+                                l,
+                                pass,
+                                &pf.stream4,
+                                &pf.loop_prev_exit,
+                                &pf.hc_normed,
+                                &pf.hc_down,
+                                &pf.qkv,
+                                m,
+                            )?;
+                            enc.end_encoding();
+                            cmd.commit();
+                            cmd.wait_until_completed();
                             t_loop_mix += tp.elapsed().as_secs_f64() * 1000.0;
                         }
                     }
@@ -2376,38 +2453,54 @@ impl Qwen4PhotonEngine {
             Ok(())
         };
 
-        run_range(
-            0,
-            0..core_start.min(NUM_LAYERS),
-            ple_state,
-            attn_caches,
-            None,
-        )?;
+        run_range(0, 0..core_start.min(NUM_LAYERS), ple_state, attn_caches)?;
 
         if core_start < core_end {
-            let anchor = MetalGpuContext::read_f32(&pf.stream4, m * HC_DIM);
-            let mut prev_exit = vec![0.0f32; m * HC_DIM];
+            {
+                let cmd = self.gpu.new_command_buffer()?;
+                let enc = cmd.compute_command_encoder_no_fence();
+                self.gpu
+                    .encode_copy_f32(&enc, &pf.stream4, &pf.loop_anchor, m * HC_DIM);
+                enc.end_encoding();
+                cmd.commit();
+                cmd.wait_until_completed();
+            }
             for pass in 0..num_passes {
-                if pass > 0 {
-                    if let Some(ref ls) = self.loop_shard {
-                        let tp = Instant::now();
-                        let next_all = apply_loop_entry_batch(&prev_exit, &anchor, m, pass, ls)?;
-                        MetalGpuContext::write_f32(&pf.stream4, &next_all);
-                        t_loop_ent += tp.elapsed().as_secs_f64() * 1000.0;
-                    }
+                if pass > 0 && self.loop_shard.is_some() {
+                    let tp = Instant::now();
+                    let cmd = self.gpu.new_command_buffer()?;
+                    let enc = cmd.compute_command_encoder_no_fence();
+                    self.encode_loop_entry_gpu(
+                        &enc,
+                        pass,
+                        &pf.loop_prev_exit,
+                        &pf.loop_anchor,
+                        &pf.hc_normed,
+                        &pf.exp_x,
+                        &pf.hc_down,
+                        &pf.qkv,
+                        &pf.stream4,
+                        m,
+                    )?;
+                    enc.end_encoding();
+                    cmd.commit();
+                    cmd.wait_until_completed();
+                    t_loop_ent += tp.elapsed().as_secs_f64() * 1000.0;
                 }
-                run_range(
-                    pass,
-                    core_start..core_end,
-                    ple_state,
-                    attn_caches,
-                    if pass > 0 { Some(&prev_exit) } else { None },
-                )?;
-                prev_exit = MetalGpuContext::read_f32(&pf.stream4, m * HC_DIM);
+                run_range(pass, core_start..core_end, ple_state, attn_caches)?;
+                if pass + 1 < num_passes {
+                    let cmd = self.gpu.new_command_buffer()?;
+                    let enc = cmd.compute_command_encoder_no_fence();
+                    self.gpu
+                        .encode_copy_f32(&enc, &pf.stream4, &pf.loop_prev_exit, m * HC_DIM);
+                    enc.end_encoding();
+                    cmd.commit();
+                    cmd.wait_until_completed();
+                }
             }
         }
 
-        run_range(0, core_end..NUM_LAYERS, ple_state, attn_caches, None)?;
+        run_range(0, core_end..NUM_LAYERS, ple_state, attn_caches)?;
 
         if prof {
             eprintln!(
@@ -2490,7 +2583,7 @@ impl Qwen4PhotonEngine {
                                    range: std::ops::Range<usize>,
                                    ple_state: &mut PleState,
                                    attn_caches: &mut HashMap<(usize, usize), FullAttnCache>,
-                                   prev_exit: Option<&[f32]>|
+                                   _prev_exit: Option<&[f32]>|
              -> Result<(), String> {
                 let mut active: Option<(
                     candle_metal_kernels::metal::CommandBuffer,
@@ -2517,14 +2610,25 @@ impl Qwen4PhotonEngine {
                         }
                     }
                     if pass > 0 {
-                        if let (Some(ref ls), Some(ref lm), Some(pe)) =
-                            (&self.loop_shard, &self.loop_manifest, prev_exit)
-                        {
+                        if let (Some(_), Some(ref lm)) = (&self.loop_shard, &self.loop_manifest) {
                             if lm.mixer_layers.contains(&l) {
-                                flush(&mut active);
-                                let mut s4 = MetalGpuContext::read_f32(&scratch.stream4, HC_DIM);
-                                apply_loop_mixer(&mut s4, pe, l, pass, ls)?;
-                                MetalGpuContext::write_f32(&scratch.stream4, &s4);
+                                if active.is_none() {
+                                    let cmd = self.gpu.new_command_buffer()?;
+                                    let enc = cmd.compute_command_encoder_no_fence();
+                                    active = Some((cmd, enc));
+                                }
+                                let (_, ref enc) = active.as_ref().unwrap();
+                                self.encode_loop_mixer_gpu(
+                                    enc,
+                                    l,
+                                    pass,
+                                    &scratch.stream4,
+                                    &scratch.loop_prev_exit,
+                                    &scratch.hc_normed,
+                                    &scratch.hc_down,
+                                    &scratch.qkv,
+                                    1,
+                                )?;
                             }
                         }
                     }
@@ -2703,23 +2807,49 @@ impl Qwen4PhotonEngine {
                 None,
             )?;
             if core_start < core_end {
-                let anchor = MetalGpuContext::read_f32(&scratch.stream4, HC_DIM);
-                let mut prev_exit = vec![0.0f32; HC_DIM];
+                {
+                    let cmd = self.gpu.new_command_buffer()?;
+                    let enc = cmd.compute_command_encoder_no_fence();
+                    self.gpu
+                        .encode_copy_f32(&enc, &scratch.stream4, &scratch.loop_anchor, HC_DIM);
+                    enc.end_encoding();
+                    cmd.commit();
+                    cmd.wait_until_completed();
+                }
                 for pass in 0..num_passes {
-                    if pass > 0 {
-                        if let Some(ref ls) = self.loop_shard {
-                            let next_s4 = apply_loop_entry(&prev_exit, &anchor, pass, ls)?;
-                            MetalGpuContext::write_f32(&scratch.stream4, &next_s4);
-                        }
+                    if pass > 0 && self.loop_shard.is_some() {
+                        let cmd = self.gpu.new_command_buffer()?;
+                        let enc = cmd.compute_command_encoder_no_fence();
+                        self.encode_loop_entry_gpu(
+                            &enc,
+                            pass,
+                            &scratch.loop_prev_exit,
+                            &scratch.loop_anchor,
+                            &scratch.hc_normed,
+                            &scratch.exp_sc,
+                            &scratch.hc_down,
+                            &scratch.qkv,
+                            &scratch.stream4,
+                            1,
+                        )?;
+                        enc.end_encoding();
+                        cmd.commit();
+                        cmd.wait_until_completed();
                     }
-                    run_range_1(
-                        pass,
-                        core_start..core_end,
-                        ple_state,
-                        attn_caches,
-                        if pass > 0 { Some(&prev_exit) } else { None },
-                    )?;
-                    prev_exit = MetalGpuContext::read_f32(&scratch.stream4, HC_DIM);
+                    run_range_1(pass, core_start..core_end, ple_state, attn_caches, None)?;
+                    if pass + 1 < num_passes {
+                        let cmd = self.gpu.new_command_buffer()?;
+                        let enc = cmd.compute_command_encoder_no_fence();
+                        self.gpu.encode_copy_f32(
+                            &enc,
+                            &scratch.stream4,
+                            &scratch.loop_prev_exit,
+                            HC_DIM,
+                        );
+                        enc.end_encoding();
+                        cmd.commit();
+                        cmd.wait_until_completed();
+                    }
                 }
             }
             run_range_1(0, core_end..NUM_LAYERS, ple_state, attn_caches, None)?;
@@ -2748,32 +2878,35 @@ impl Qwen4PhotonEngine {
                                range: std::ops::Range<usize>,
                                ple_state: &mut PleState,
                                attn_caches: &mut HashMap<(usize, usize), FullAttnCache>,
-                               prev_exit: Option<&[f32]>|
+                               _prev_exit: Option<&[f32]>|
          -> Result<(), String> {
             for l in range {
                 if pass == 0 && l == 1 {
                     if let (Some(ref ple), Some(ptoks)) = (&self.ple_store, ple_tokens) {
                         let mut s4_all = MetalGpuContext::read_f32(&pf.stream4, m * HC_DIM);
-                        for (t, &tok) in ptoks.iter().enumerate() {
-                            self.run_ple_step_gpu(
-                                ple,
-                                tok,
-                                ple_state,
-                                scratch,
-                                &mut s4_all[t * HC_DIM..(t + 1) * HC_DIM],
-                            )?;
-                        }
+                        self.run_ple_batch_gpu(ple, ptoks, ple_state, pf, &mut s4_all)?;
                         MetalGpuContext::write_f32(&pf.stream4, &s4_all);
                     }
                 }
                 if pass > 0 {
-                    if let (Some(ref ls), Some(ref lm), Some(pe)) =
-                        (&self.loop_shard, &self.loop_manifest, prev_exit)
-                    {
+                    if let (Some(_), Some(ref lm)) = (&self.loop_shard, &self.loop_manifest) {
                         if lm.mixer_layers.contains(&l) {
-                            let mut s4_all = MetalGpuContext::read_f32(&pf.stream4, m * HC_DIM);
-                            apply_loop_mixer_batch(&mut s4_all, pe, m, l, pass, ls)?;
-                            MetalGpuContext::write_f32(&pf.stream4, &s4_all);
+                            let cmd = self.gpu.new_command_buffer()?;
+                            let enc = cmd.compute_command_encoder_no_fence();
+                            self.encode_loop_mixer_gpu(
+                                &enc,
+                                l,
+                                pass,
+                                &pf.stream4,
+                                &pf.loop_prev_exit,
+                                &pf.hc_normed,
+                                &pf.hc_down,
+                                &pf.qkv,
+                                m,
+                            )?;
+                            enc.end_encoding();
+                            cmd.commit();
+                            cmd.wait_until_completed();
                         }
                     }
                 }
@@ -2938,23 +3071,45 @@ impl Qwen4PhotonEngine {
             None,
         )?;
         if core_start < core_end {
-            let anchor = MetalGpuContext::read_f32(&pf.stream4, m * HC_DIM);
-            let mut prev_exit = vec![0.0f32; m * HC_DIM];
+            {
+                let cmd = self.gpu.new_command_buffer()?;
+                let enc = cmd.compute_command_encoder_no_fence();
+                self.gpu
+                    .encode_copy_f32(&enc, &pf.stream4, &pf.loop_anchor, m * HC_DIM);
+                enc.end_encoding();
+                cmd.commit();
+                cmd.wait_until_completed();
+            }
             for pass in 0..num_passes {
-                if pass > 0 {
-                    if let Some(ref ls) = self.loop_shard {
-                        let next_all = apply_loop_entry_batch(&prev_exit, &anchor, m, pass, ls)?;
-                        MetalGpuContext::write_f32(&pf.stream4, &next_all);
-                    }
+                if pass > 0 && self.loop_shard.is_some() {
+                    let cmd = self.gpu.new_command_buffer()?;
+                    let enc = cmd.compute_command_encoder_no_fence();
+                    self.encode_loop_entry_gpu(
+                        &enc,
+                        pass,
+                        &pf.loop_prev_exit,
+                        &pf.loop_anchor,
+                        &pf.hc_normed,
+                        &pf.exp_x,
+                        &pf.hc_down,
+                        &pf.qkv,
+                        &pf.stream4,
+                        m,
+                    )?;
+                    enc.end_encoding();
+                    cmd.commit();
+                    cmd.wait_until_completed();
                 }
-                run_range_b(
-                    pass,
-                    core_start..core_end,
-                    ple_state,
-                    attn_caches,
-                    if pass > 0 { Some(&prev_exit) } else { None },
-                )?;
-                prev_exit = MetalGpuContext::read_f32(&pf.stream4, m * HC_DIM);
+                run_range_b(pass, core_start..core_end, ple_state, attn_caches, None)?;
+                if pass + 1 < num_passes {
+                    let cmd = self.gpu.new_command_buffer()?;
+                    let enc = cmd.compute_command_encoder_no_fence();
+                    self.gpu
+                        .encode_copy_f32(&enc, &pf.stream4, &pf.loop_prev_exit, m * HC_DIM);
+                    enc.end_encoding();
+                    cmd.commit();
+                    cmd.wait_until_completed();
+                }
             }
         }
         run_range_b(0, core_end..NUM_LAYERS, ple_state, attn_caches, None)?;
@@ -3086,6 +3241,7 @@ impl Qwen4PhotonEngine {
         self.gpu.encode_gdn_seq(
             enc,
             &pf.qkv,
+            &pf.y_raw,
             &pf.z,
             &pf.a,
             &pf.b,
@@ -3519,13 +3675,9 @@ impl Qwen4PhotonEngine {
 
         let key_raw = MetalGpuContext::read_f32(&scratch.hc_up, HC_DIM);
         let value = MetalGpuContext::read_f32(&scratch.out_2048, HIDDEN);
-        let norm_key_w = self.trunk.read_bf16_vec(ple.norm_key, HC_DIM);
-        let norm_query_w = self.trunk.read_bf16_vec(ple.norm_query, HC_DIM);
-        let norm_conv_w = self.trunk.read_bf16_vec(ple.norm_conv, HC_DIM);
-        let conv_w = self.trunk.read_bf16_vec(ple.conv_w, HC_DIM * 4);
 
-        let key4 = hc_group_norm(&key_raw, &norm_key_w);
-        let query4 = hc_group_norm(stream4, &norm_query_w);
+        let key4 = hc_group_norm(&key_raw, &ple.norm_key_w);
+        let query4 = hc_group_norm(stream4, &ple.norm_query_w);
 
         let inv_sqrt_h = 1.0 / (HIDDEN as f32).sqrt();
         let mut gv = vec![0.0f32; HC_DIM];
@@ -3543,13 +3695,13 @@ impl Qwen4PhotonEngine {
             }
         }
 
-        let gvn = hc_group_norm(&gv, &norm_conv_w);
+        let gvn = hc_group_norm(&gv, &ple.norm_conv_w);
         let mut conv_act = vec![0.0f32; HC_DIM];
         for ch in 0..HC_DIM {
-            let acc = state.conv_buf[0][ch] * conv_w[ch * 4]
-                + state.conv_buf[3][ch] * conv_w[ch * 4 + 1]
-                + state.conv_buf[6][ch] * conv_w[ch * 4 + 2]
-                + gvn[ch] * conv_w[ch * 4 + 3];
+            let acc = state.conv_buf[0][ch] * ple.conv_w[ch * 4]
+                + state.conv_buf[3][ch] * ple.conv_w[ch * 4 + 1]
+                + state.conv_buf[6][ch] * ple.conv_w[ch * 4 + 2]
+                + gvn[ch] * ple.conv_w[ch * 4 + 3];
             conv_act[ch] = acc / (1.0 + (-acc).exp());
         }
         state.conv_buf.rotate_left(1);
@@ -3558,6 +3710,186 @@ impl Qwen4PhotonEngine {
         for i in 0..HC_DIM {
             stream4[i] += gv[i] + conv_act[i];
         }
+        Ok(())
+    }
+
+    /// Batched Layer-1 PLE across `m` tokens in ONE Metal GPU CommandBuffer + Rayon-parallel
+    /// `pread` & group-norm (eliminates `m` GPU syncs and `16 * m` `open()`/`close()` syscalls).
+    fn run_ple_batch_gpu(
+        &self,
+        ple: &PleNgramStore,
+        token_ids: &[u32],
+        state: &mut PleState,
+        pf: &PrefillScratch,
+        s4_all: &mut [f32],
+    ) -> Result<(), String> {
+        let m = token_ids.len();
+        let embs_all = ple.gather_batch(token_ids, self.eos_token_id, state)?;
+        MetalGpuContext::write_f32(&pf.x_in, &embs_all);
+
+        let cmd = self.gpu.new_command_buffer()?;
+        let enc = cmd.compute_command_encoder_no_fence();
+        // Reuse `pf.qkv` (`[M, GDN_CONV_DIM=8192]`) for `key_raw [M, HC_DIM=8192]` and
+        // `pf.out_2048` (`[M, 2048]`) for `value [M, 2048]`.
+        self.gpu.encode_mlx_8bit(
+            &enc,
+            &pf.x_in,
+            0,
+            &self.trunk.buf,
+            ple.key_proj.weight,
+            &self.trunk.buf,
+            ple.key_proj.scales,
+            &self.trunk.buf,
+            ple.key_proj.biases,
+            &pf.qkv,
+            0,
+            HIDDEN,
+            HC_DIM,
+            m,
+            1.0,
+        );
+        self.gpu.encode_mlx_8bit(
+            &enc,
+            &pf.x_in,
+            0,
+            &self.trunk.buf,
+            ple.value_proj.weight,
+            &self.trunk.buf,
+            ple.value_proj.scales,
+            &self.trunk.buf,
+            ple.value_proj.biases,
+            &pf.out_2048,
+            0,
+            HIDDEN,
+            HIDDEN,
+            m,
+            1.0,
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+
+        let key_all = MetalGpuContext::read_f32(&pf.qkv, m * HC_DIM);
+        let val_all = MetalGpuContext::read_f32(&pf.out_2048, m * HIDDEN);
+
+        let inv_sqrt_h = 1.0 / (HIDDEN as f32).sqrt();
+        let mut gv_all = vec![0.0f32; m * HC_DIM];
+        let mut gvn_all = vec![0.0f32; m * HC_DIM];
+        gv_all
+            .par_chunks_mut(HC_DIM)
+            .zip(gvn_all.par_chunks_mut(HC_DIM))
+            .enumerate()
+            .for_each(|(t, (gv, gvn))| {
+                let key4 = hc_group_norm(&key_all[t * HC_DIM..(t + 1) * HC_DIM], &ple.norm_key_w);
+                let query4 =
+                    hc_group_norm(&s4_all[t * HC_DIM..(t + 1) * HC_DIM], &ple.norm_query_w);
+                let value = &val_all[t * HIDDEN..(t + 1) * HIDDEN];
+                for s in 0..HC_COUNT {
+                    let off = s * HIDDEN;
+                    let mut dot = 0.0f32;
+                    for j in 0..HIDDEN {
+                        dot += key4[off + j] * query4[off + j];
+                    }
+                    let gs = dot * inv_sqrt_h;
+                    let signed_sqrt = gs.abs().max(1e-6).sqrt() * gs.signum();
+                    let g_sig = 1.0 / (1.0 + (-signed_sqrt).exp());
+                    for j in 0..HIDDEN {
+                        gv[off + j] = g_sig * value[j];
+                    }
+                }
+                let normed = hc_group_norm(gv, &ple.norm_conv_w);
+                gvn.copy_from_slice(&normed);
+            });
+
+        // Sequential 4-tap dilated conv1d across t = 0..m
+        for t in 0..m {
+            let gv = &gv_all[t * HC_DIM..(t + 1) * HC_DIM];
+            let gvn = &gvn_all[t * HC_DIM..(t + 1) * HC_DIM];
+            let s4 = &mut s4_all[t * HC_DIM..(t + 1) * HC_DIM];
+            let c0 = &state.conv_buf[0];
+            let c3 = &state.conv_buf[3];
+            let c6 = &state.conv_buf[6];
+            for ch in 0..HC_DIM {
+                let acc = c0[ch] * ple.conv_w[ch * 4]
+                    + c3[ch] * ple.conv_w[ch * 4 + 1]
+                    + c6[ch] * ple.conv_w[ch * 4 + 2]
+                    + gvn[ch] * ple.conv_w[ch * 4 + 3];
+                let conv_act = acc / (1.0 + (-acc).exp());
+                s4[ch] += gv[ch] + conv_act;
+            }
+            state.conv_buf.rotate_left(1);
+            state.conv_buf[8].copy_from_slice(gvn);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_loop_entry_gpu(
+        &self,
+        enc: &ComputeCommandEncoder,
+        pass: usize,
+        prev_s_buf: &Buffer,
+        anchor_buf: &Buffer,
+        ns_buf: &Buffer,
+        cat_buf: &Buffer,
+        mid_buf: &Buffer,
+        delta_buf: &Buffer,
+        out_buf: &Buffer,
+        m: usize,
+    ) -> Result<(), String> {
+        let ls = self.loop_shard.as_ref().ok_or("missing loop_shard")?;
+        self.gpu.encode_loop_entry(
+            enc,
+            prev_s_buf,
+            anchor_buf,
+            &ls.buf,
+            ls.offset("workspace_entry.norm_s.weight")?,
+            ls.offset("workspace_entry.norm_a.weight")?,
+            ls.offset("workspace_entry.entry_a_t")?,
+            ls.offset("workspace_entry.entry_b_t")?,
+            ls.offset(&format!("pass.{pass}.workspace_entry.gs_tanh"))?,
+            ls.offset(&format!("pass.{pass}.workspace_entry.gm"))?,
+            ns_buf,
+            cat_buf,
+            mid_buf,
+            delta_buf,
+            out_buf,
+            m,
+            RMS_EPS,
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_loop_mixer_gpu(
+        &self,
+        enc: &ComputeCommandEncoder,
+        layer_idx: usize,
+        pass: usize,
+        stream4_buf: &Buffer,
+        prev_exit_buf: &Buffer,
+        normed_buf: &Buffer,
+        mid_buf: &Buffer,
+        delta_buf: &Buffer,
+        m: usize,
+    ) -> Result<(), String> {
+        let ls = self.loop_shard.as_ref().ok_or("missing loop_shard")?;
+        self.gpu.encode_loop_mixer(
+            enc,
+            stream4_buf,
+            prev_exit_buf,
+            &ls.buf,
+            ls.offset(&format!("mixer.{layer_idx}.norm.weight"))?,
+            ls.offset(&format!("mixer.{layer_idx}.mix_a_t"))?,
+            ls.offset(&format!("mixer.{layer_idx}.mix_b_t"))?,
+            ls.offset(&format!("pass.{pass}.mixer.{layer_idx}.one_plus_dkappa"))?,
+            ls.offset(&format!("pass.{pass}.mixer.{layer_idx}.gamma"))?,
+            normed_buf,
+            mid_buf,
+            delta_buf,
+            m,
+            RMS_EPS,
+        );
         Ok(())
     }
 }
@@ -3583,305 +3915,6 @@ fn hc_group_norm(x: &[f32], w: &[f32]) -> Vec<f32> {
         out[off..off + HIDDEN].copy_from_slice(&ns);
     }
     out
-}
-
-fn rms_norm_one_plus(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
-    let ms: f32 = x.iter().map(|&v| v * v).sum::<f32>() / (x.len() as f32);
-    let inv = 1.0 / (ms + eps).sqrt();
-    x.iter()
-        .zip(w.iter())
-        .map(|(&xv, &wv)| xv * inv * (1.0 + wv))
-        .collect()
-}
-
-fn rms_val(x: &[f32], eps: f32) -> f32 {
-    (x.iter().map(|&v| v * v).sum::<f32>() / (x.len() as f32) + eps).sqrt()
-}
-
-fn apply_loop_entry(
-    prev_s: &[f32],
-    anchor: &[f32],
-    pass: usize,
-    ls: &GpuShard,
-) -> Result<Vec<f32>, String> {
-    let norm_s_w = ls.read_f32_vec(ls.offset("workspace_entry.norm_s.weight")?, HC_DIM);
-    let norm_a_w = ls.read_f32_vec(ls.offset("workspace_entry.norm_a.weight")?, HC_DIM);
-    let mut ns = vec![0.0f32; HC_DIM];
-    let mut na = vec![0.0f32; HC_DIM];
-    let mut cat = Vec::with_capacity(2 * HC_DIM);
-    for s in 0..HC_COUNT {
-        let off = s * HIDDEN;
-        let ns_s = rms_norm_one_plus(
-            &prev_s[off..off + HIDDEN],
-            &norm_s_w[off..off + HIDDEN],
-            RMS_EPS,
-        );
-        let na_s = rms_norm_one_plus(
-            &anchor[off..off + HIDDEN],
-            &norm_a_w[off..off + HIDDEN],
-            RMS_EPS,
-        );
-        ns[off..off + HIDDEN].copy_from_slice(&ns_s);
-        na[off..off + HIDDEN].copy_from_slice(&na_s);
-        cat.extend_from_slice(&ns_s);
-        cat.extend_from_slice(&na_s);
-    }
-
-    let rank = 128;
-    let a_t = ls.read_bf16_vec(ls.offset("workspace_entry.entry_a_t")?, 2 * HC_DIM * rank);
-    let b_t = ls.read_bf16_vec(ls.offset("workspace_entry.entry_b_t")?, rank * HC_DIM);
-    let mut mid = vec![0.0f32; rank];
-    for i in 0..(2 * HC_DIM) {
-        let cv = cat[i];
-        let row = &a_t[i * rank..(i + 1) * rank];
-        for r in 0..rank {
-            mid[r] += cv * row[r];
-        }
-    }
-    let mut delta = vec![0.0f32; HC_DIM];
-    for r in 0..rank {
-        let mv = mid[r];
-        let row = &b_t[r * HC_DIM..(r + 1) * HC_DIM];
-        for j in 0..HC_DIM {
-            delta[j] += mv * row[j];
-        }
-    }
-    let gs = ls.read_f32_vec(
-        ls.offset(&format!("pass.{pass}.workspace_entry.gs_tanh"))?,
-        HC_DIM,
-    );
-    let gm = ls.read_f32_vec(
-        ls.offset(&format!("pass.{pass}.workspace_entry.gm"))?,
-        HC_DIM,
-    );
-    let mut out = vec![0.0f32; HC_DIM];
-    for s in 0..HC_COUNT {
-        let off = s * HIDDEN;
-        let rms_a = rms_val(&anchor[off..off + HIDDEN], RMS_EPS);
-        let rms_ns = rms_val(&ns[off..off + HIDDEN], RMS_EPS);
-        let rms_d = rms_val(&delta[off..off + HIDDEN], RMS_EPS);
-        let s_scale = rms_a / rms_ns;
-        let d_scale = rms_a / rms_d;
-        for j in off..off + HIDDEN {
-            out[j] = anchor[j] + gs[j] * (ns[j] * s_scale) + gm[j] * (delta[j] * d_scale);
-        }
-    }
-    Ok(out)
-}
-
-fn apply_loop_mixer(
-    stream4: &mut [f32],
-    prev_exit: &[f32],
-    layer_idx: usize,
-    pass: usize,
-    ls: &GpuShard,
-) -> Result<(), String> {
-    let norm_w = ls.read_f32_vec(
-        ls.offset(&format!("mixer.{layer_idx}.norm.weight"))?,
-        HC_DIM,
-    );
-    let mut normed = vec![0.0f32; HC_DIM];
-    for s in 0..HC_COUNT {
-        let off = s * HIDDEN;
-        let ns = rms_norm_one_plus(
-            &prev_exit[off..off + HIDDEN],
-            &norm_w[off..off + HIDDEN],
-            RMS_EPS,
-        );
-        normed[off..off + HIDDEN].copy_from_slice(&ns);
-    }
-    let rank = 128;
-    let a_t = ls.read_bf16_vec(
-        ls.offset(&format!("mixer.{layer_idx}.mix_a_t"))?,
-        HC_DIM * rank,
-    );
-    let b_t = ls.read_bf16_vec(
-        ls.offset(&format!("mixer.{layer_idx}.mix_b_t"))?,
-        rank * HC_DIM,
-    );
-    let mut mid = vec![0.0f32; rank];
-    for i in 0..HC_DIM {
-        let nv = normed[i];
-        let row = &a_t[i * rank..(i + 1) * rank];
-        for r in 0..rank {
-            mid[r] += nv * row[r];
-        }
-    }
-    let mut delta = vec![0.0f32; HC_DIM];
-    for r in 0..rank {
-        let mv = mid[r];
-        let row = &b_t[r * HC_DIM..(r + 1) * HC_DIM];
-        for j in 0..HC_DIM {
-            delta[j] += mv * row[j];
-        }
-    }
-    let kappa = ls.read_f32_vec(
-        ls.offset(&format!("pass.{pass}.mixer.{layer_idx}.one_plus_dkappa"))?,
-        HC_DIM,
-    );
-    let gamma = ls.read_f32_vec(
-        ls.offset(&format!("pass.{pass}.mixer.{layer_idx}.gamma"))?,
-        HC_DIM,
-    );
-    for s in 0..HC_COUNT {
-        let off = s * HIDDEN;
-        let rms_cur = rms_val(&stream4[off..off + HIDDEN], RMS_EPS);
-        let rms_d = rms_val(&delta[off..off + HIDDEN], RMS_EPS);
-        let d_scale = rms_cur / rms_d;
-        for j in off..off + HIDDEN {
-            stream4[j] = kappa[j] * stream4[j] + gamma[j] * (delta[j] * d_scale);
-        }
-    }
-    Ok(())
-}
-
-/// Batched loop entry across `M` tokens (reads BF16 weights ONCE per chunk instead of M times!).
-fn apply_loop_entry_batch(
-    prev_all: &[f32],
-    anchor_all: &[f32],
-    m: usize,
-    pass: usize,
-    ls: &GpuShard,
-) -> Result<Vec<f32>, String> {
-    let norm_s_w = ls.read_f32_vec(ls.offset("workspace_entry.norm_s.weight")?, HC_DIM);
-    let norm_a_w = ls.read_f32_vec(ls.offset("workspace_entry.norm_a.weight")?, HC_DIM);
-    let rank = 128;
-    let a_t = ls.read_bf16_vec(ls.offset("workspace_entry.entry_a_t")?, 2 * HC_DIM * rank);
-    let b_t = ls.read_bf16_vec(ls.offset("workspace_entry.entry_b_t")?, rank * HC_DIM);
-    let gs = ls.read_f32_vec(
-        ls.offset(&format!("pass.{pass}.workspace_entry.gs_tanh"))?,
-        HC_DIM,
-    );
-    let gm = ls.read_f32_vec(
-        ls.offset(&format!("pass.{pass}.workspace_entry.gm"))?,
-        HC_DIM,
-    );
-
-    let mut out_all = vec![0.0f32; m * HC_DIM];
-    out_all
-        .par_chunks_mut(HC_DIM)
-        .enumerate()
-        .for_each(|(t, out)| {
-            let prev_s = &prev_all[t * HC_DIM..(t + 1) * HC_DIM];
-            let anchor = &anchor_all[t * HC_DIM..(t + 1) * HC_DIM];
-            let mut ns = vec![0.0f32; HC_DIM];
-            let mut cat = Vec::with_capacity(2 * HC_DIM);
-            for s in 0..HC_COUNT {
-                let off = s * HIDDEN;
-                let ns_s = rms_norm_one_plus(
-                    &prev_s[off..off + HIDDEN],
-                    &norm_s_w[off..off + HIDDEN],
-                    RMS_EPS,
-                );
-                let na_s = rms_norm_one_plus(
-                    &anchor[off..off + HIDDEN],
-                    &norm_a_w[off..off + HIDDEN],
-                    RMS_EPS,
-                );
-                ns[off..off + HIDDEN].copy_from_slice(&ns_s);
-                cat.extend_from_slice(&ns_s);
-                cat.extend_from_slice(&na_s);
-            }
-            let mut mid = [0.0f32; 128];
-            for (i, &cv) in cat.iter().enumerate() {
-                let row = &a_t[i * rank..(i + 1) * rank];
-                for r in 0..rank {
-                    mid[r] += cv * row[r];
-                }
-            }
-            let mut delta = vec![0.0f32; HC_DIM];
-            for (r, &mv) in mid.iter().enumerate() {
-                let row = &b_t[r * HC_DIM..(r + 1) * HC_DIM];
-                for j in 0..HC_DIM {
-                    delta[j] += mv * row[j];
-                }
-            }
-            for s in 0..HC_COUNT {
-                let off = s * HIDDEN;
-                let rms_a = rms_val(&anchor[off..off + HIDDEN], RMS_EPS);
-                let rms_ns = rms_val(&ns[off..off + HIDDEN], RMS_EPS);
-                let rms_d = rms_val(&delta[off..off + HIDDEN], RMS_EPS);
-                let s_scale = rms_a / rms_ns;
-                let d_scale = rms_a / rms_d;
-                for j in off..off + HIDDEN {
-                    out[j] = anchor[j] + gs[j] * (ns[j] * s_scale) + gm[j] * (delta[j] * d_scale);
-                }
-            }
-        });
-    Ok(out_all)
-}
-
-/// Batched loop mixer across `M` tokens (reads BF16 weights ONCE and runs Rayon-parallel across M!).
-fn apply_loop_mixer_batch(
-    stream4_all: &mut [f32],
-    prev_exit_all: &[f32],
-    _m: usize,
-    layer_idx: usize,
-    pass: usize,
-    ls: &GpuShard,
-) -> Result<(), String> {
-    let norm_w = ls.read_f32_vec(
-        ls.offset(&format!("mixer.{layer_idx}.norm.weight"))?,
-        HC_DIM,
-    );
-    let rank = 128;
-    let a_t = ls.read_bf16_vec(
-        ls.offset(&format!("mixer.{layer_idx}.mix_a_t"))?,
-        HC_DIM * rank,
-    );
-    let b_t = ls.read_bf16_vec(
-        ls.offset(&format!("mixer.{layer_idx}.mix_b_t"))?,
-        rank * HC_DIM,
-    );
-    let kappa = ls.read_f32_vec(
-        ls.offset(&format!("pass.{pass}.mixer.{layer_idx}.one_plus_dkappa"))?,
-        HC_DIM,
-    );
-    let gamma = ls.read_f32_vec(
-        ls.offset(&format!("pass.{pass}.mixer.{layer_idx}.gamma"))?,
-        HC_DIM,
-    );
-
-    stream4_all
-        .par_chunks_mut(HC_DIM)
-        .enumerate()
-        .for_each(|(t, stream4)| {
-            let prev_exit = &prev_exit_all[t * HC_DIM..(t + 1) * HC_DIM];
-            let mut normed = vec![0.0f32; HC_DIM];
-            for s in 0..HC_COUNT {
-                let off = s * HIDDEN;
-                let ns = rms_norm_one_plus(
-                    &prev_exit[off..off + HIDDEN],
-                    &norm_w[off..off + HIDDEN],
-                    RMS_EPS,
-                );
-                normed[off..off + HIDDEN].copy_from_slice(&ns);
-            }
-            let mut mid = [0.0f32; 128];
-            for (i, &nv) in normed.iter().enumerate() {
-                let row = &a_t[i * rank..(i + 1) * rank];
-                for r in 0..rank {
-                    mid[r] += nv * row[r];
-                }
-            }
-            let mut delta = vec![0.0f32; HC_DIM];
-            for (r, &mv) in mid.iter().enumerate() {
-                let row = &b_t[r * HC_DIM..(r + 1) * HC_DIM];
-                for j in 0..HC_DIM {
-                    delta[j] += mv * row[j];
-                }
-            }
-            for s in 0..HC_COUNT {
-                let off = s * HIDDEN;
-                let rms_cur = rms_val(&stream4[off..off + HIDDEN], RMS_EPS);
-                let rms_d = rms_val(&delta[off..off + HIDDEN], RMS_EPS);
-                let d_scale = rms_cur / rms_d;
-                for j in off..off + HIDDEN {
-                    stream4[j] = kappa[j] * stream4[j] + gamma[j] * (delta[j] * d_scale);
-                }
-            }
-        });
-    Ok(())
 }
 
 fn apply_partial_rope(head: &mut [f32], pos: usize) {

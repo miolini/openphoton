@@ -614,7 +614,7 @@ fn cmd_serve(
                     4
                 };
                 println!(
-                    "Loaded DERIVED OpenPhoton model from '{photon_shell}' (mode=h3-recgen, C_1={h3_c}, W=512, S=16 — full 35B quality parity + ~{h3_c}x global KV compression!)"
+                    "Loaded DERIVED OpenPhoton model from '{photon_shell}' (mode=h3-recgen, C_1={h3_c}, W=512, S=64 — full 35B quality parity + ~{h3_c}x global KV compression!)"
                 );
             } else {
                 println!(

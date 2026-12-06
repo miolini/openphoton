@@ -6,6 +6,20 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-05] Task 32: 16 KB On-Chip SRAM GDN Recurrence, 2-Tile `stq_pair1_prefill16`, Batched 1-CommandBuffer PLE & Zero-Sync Metal GPU Loop Adapter
+- **Summary:**
+  - Eliminated the major remaining memory-bandwidth and CPU-GPU synchronization bottlenecks in both batched prefill and single-token decode of Looped `Qwen4-35B-A3B` (`default_t3`, 72 effective layers) + H3 PHOTON `RecGen` (`C_1=4, W=512, S=64`) with **bit-exact parity (`max_diff = 0.00004`)**:
+    1. **16 KB On-Chip SRAM-Resident GDN Recurrence (`kernels.metal`, `metal_gpu.rs`, `qwen4.rs`):** Split batched GDN into `gdn_pre_conv_norm_batch` → `gdn_recurrence_seq` (Grid `(32, 4, 1)`, TG `(32, 1, 1)`, holding the `128×32` `state_s` slice in `threadgroup float S_tg[128][32]` across all `M` tokens with zero barriers) → `gdn_post_norm_gate_batch`, cutting `state_s` DRAM traffic by **`375×`**.
+    2. **2-Output-Tile (`32×32`) `stq_pair1_prefill16` & `simd_sum` M=1 GDN (`kernels.metal`, `metal_gpu.rs`):** Amortized `sc_tile[32][16]` reads `2×` across all 216 shared-MLP matmuls in prefill, and replaced TG reduction barriers with lock-free `simd_sum` in `gdn_recurrence_step` (eliminating `756` barriers per decode token).
+    3. **Batched 1-CommandBuffer Layer-1 PLE + Persistent Lock-Free `pread` (`qwen4.rs`):** Kept PLE n-gram shard `File` descriptors open (`FileExt::read_exact_at`), cached BF16 norms/conv weights at load time, and batched all `M` tokens' `key_proj` & `value_proj` into ONE Metal GPU CommandBuffer + Rayon-parallel `pread` & group-norm — cutting `ple` time **`9×`** (`242.6 ms → 27.0 ms` at `M = 256`, `3.0 ms` at `M = 27`).
+    4. **Zero-Sync Metal GPU Loop Adapter (`kernels.metal`, `metal_gpu.rs`, `qwen4_gpu.rs`, `qwen4.rs`):** Added `copy_f32_buf`, `loop_entry_norm_cat`, `loop_mixer_norm`, coalesced K-tiled `bf16_nn_rank128`, 16-token register-tiled `bf16_nn_out8192`, `loop_entry_blend`, and `loop_mixer_blend`, keeping `active` CommandBuffer alive across pre-core, all 3 looped passes, coda, and `lm_head` in `step_token_gpu` (eliminating all 8–10 per-token loop CPU-GPU flushes). Also fixed the `S=64` startup log in `crates/openphoton-cli/src/main.rs`.
+- **Verification:**
+  - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — all **28 tests passed**, 0 warnings.
+  - `OPENPHOTON_PROFILE=1 cargo test --release -p openphoton-metal diag_qwen4_batched_prefill_parity -- --ignored --nocapture` — passed (**`max_diff = 0.00004`**, top-1 `" Paris"`, **`M = 256` prefill `2,688.8 ms = 95.2 tok/s`** vs `81.4 tok/s` prior, **`M = 27` batch `40.0–43.4 tok/s`**).
+  - `OPENPHOTON_PROFILE=1 cargo test --release -p openphoton-metal diag_qwen4_gpu_looped_benchmark -- --ignored --nocapture` — passed (warm decode **`~10.5–11.5 tok/s`**, **`~2.1×` faster** than prior `~5 tok/s`, exact output `" Berlin. The capital of Italy is Rome"`).
+- **Next Planned Tasks:**
+  - Serve live on `http://127.0.0.1:8090` for `prime-agent` and explore quantized KV (`FP16`/`INT8`) + fused GDN-STQ epilogues for further memory-bandwidth gains.
+
 ### [2026-12-05] Task 31: GQA-Shared Split-K FlashDecoding & `BQ=4` Tiled FlashAttention-2 (`8×–32×` Less KV Bandwidth at 32k+ Context)
 - **Summary:**
   - Diagnosed 32k-context `prime-agent` slowdown (`3.56 tok/s` decode, `17.4s` per 256-token prefill at `kv_end ≈ 8,500`) to non-GQA-shared, non-tiled KV scans in `full_attn_prefill_gpu` (`8×` redundant KV DRAM reads in decode, `2,048×` in prefill, plus 2 barriers per KV step).

@@ -172,6 +172,14 @@ struct FullAttnDecodeParams {
 }
 
 /// Persistent Metal GPU device, command queue, and compiled compute pipelines.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LoopParams {
+    m: u32,
+    k: u32,
+    eps: f32,
+}
+
 pub struct MetalGpuContext {
     pub device: Device,
     queue: CommandQueue,
@@ -199,7 +207,9 @@ pub struct MetalGpuContext {
     pub pipe_hc_norm_batch: ComputePipeline,
     pub pipe_hc_mix_batch: ComputePipeline,
     pub pipe_hc_write_batch: ComputePipeline,
+    pub pipe_gdn_pre_conv: ComputePipeline,
     pub pipe_gdn_seq: ComputePipeline,
+    pub pipe_gdn_post_norm: ComputePipeline,
     pub pipe_gdn_shift_batch: ComputePipeline,
     pub pipe_moe_batch_prerot: ComputePipeline,
     pub pipe_moe_batch_p16: ComputePipeline,
@@ -211,6 +221,13 @@ pub struct MetalGpuContext {
     pub pipe_moe_batch_scatter: ComputePipeline,
     pub pipe_argmax_s1: ComputePipeline,
     pub pipe_argmax_s2: ComputePipeline,
+    pub pipe_copy_f32: ComputePipeline,
+    pub pipe_loop_entry_norm: ComputePipeline,
+    pub pipe_loop_mixer_norm: ComputePipeline,
+    pub pipe_bf16_nn_r128: ComputePipeline,
+    pub pipe_bf16_nn_out8192: ComputePipeline,
+    pub pipe_loop_entry_blend: ComputePipeline,
+    pub pipe_loop_mixer_blend: ComputePipeline,
 }
 
 impl MetalGpuContext {
@@ -258,7 +275,9 @@ impl MetalGpuContext {
             pipe_hc_norm_batch: load_pipe("hc_group_norm_batch")?,
             pipe_hc_mix_batch: load_pipe("hc_mix_and_inj_batch")?,
             pipe_hc_write_batch: load_pipe("hc_write_batch")?,
+            pipe_gdn_pre_conv: load_pipe("gdn_pre_conv_norm_batch")?,
             pipe_gdn_seq: load_pipe("gdn_recurrence_seq")?,
+            pipe_gdn_post_norm: load_pipe("gdn_post_norm_gate_batch")?,
             pipe_gdn_shift_batch: load_pipe("gdn_shift_conv_batch")?,
             pipe_moe_batch_prerot: load_pipe("moe_batch_prerot")?,
             pipe_moe_batch_p16: load_pipe("moe_batch_pair1_p16")?,
@@ -270,6 +289,13 @@ impl MetalGpuContext {
             pipe_moe_batch_scatter: load_pipe("moe_batch_scatter_hc_write")?,
             pipe_argmax_s1: load_pipe("argmax_stage1")?,
             pipe_argmax_s2: load_pipe("argmax_stage2")?,
+            pipe_copy_f32: load_pipe("copy_f32_buf")?,
+            pipe_loop_entry_norm: load_pipe("loop_entry_norm_cat")?,
+            pipe_loop_mixer_norm: load_pipe("loop_mixer_norm")?,
+            pipe_bf16_nn_r128: load_pipe("bf16_nn_rank128")?,
+            pipe_bf16_nn_out8192: load_pipe("bf16_nn_out8192")?,
+            pipe_loop_entry_blend: load_pipe("loop_entry_blend")?,
+            pipe_loop_mixer_blend: load_pipe("loop_mixer_blend")?,
             device,
             queue,
         })
@@ -1369,7 +1395,7 @@ impl MetalGpuContext {
         enc.set_bytes(3, &pp);
         enc.dispatch_thread_groups(
             MTLSize {
-                width: out_dim / 16,
+                width: out_dim / 32,
                 height: m.div_ceil(32),
                 depth: 1,
             },
@@ -1553,6 +1579,7 @@ impl MetalGpuContext {
         &self,
         enc: &ComputeCommandEncoder,
         qkv_all_buf: &Buffer,
+        qkv_norm_buf: &Buffer,
         z_all_buf: &Buffer,
         a_all_buf: &Buffer,
         b_all_buf: &Buffer,
@@ -1571,23 +1598,59 @@ impl MetalGpuContext {
             rms_eps,
             m: m as u32,
         };
-        enc.set_compute_pipeline_state(&self.pipe_gdn_seq);
+        // Stage 1: Parallel conv1d + SiLU + L2 norm across all M tokens -> qkv_norm_buf [M, 8192]
+        enc.set_compute_pipeline_state(&self.pipe_gdn_pre_conv);
         enc.set_input_buffer(0, Some(qkv_all_buf), 0);
-        enc.set_input_buffer(1, Some(z_all_buf), 0);
-        enc.set_input_buffer(2, Some(a_all_buf), 0);
-        enc.set_input_buffer(3, Some(b_all_buf), 0);
-        enc.set_input_buffer(4, Some(trunk_buf), conv_w_off);
-        enc.set_input_buffer(5, Some(trunk_buf), a_log_off);
-        enc.set_input_buffer(6, Some(trunk_buf), dt_bias_off);
-        enc.set_input_buffer(7, Some(trunk_buf), norm_w_off);
-        enc.set_input_buffer(8, Some(conv_buf), 0);
-        enc.set_output_buffer(9, Some(state_s_buf), 0);
-        enc.set_output_buffer(10, Some(y_all_buf), 0);
-        enc.set_bytes(11, &gp);
+        enc.set_input_buffer(1, Some(trunk_buf), conv_w_off);
+        enc.set_input_buffer(2, Some(conv_buf), 0);
+        enc.set_output_buffer(3, Some(qkv_norm_buf), 0);
+        enc.set_bytes(4, &gp);
         enc.dispatch_thread_groups(
             MTLSize {
                 width: 32,
+                height: m,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
                 height: 1,
+                depth: 1,
+            },
+        );
+
+        // Stage 2: 16 KB on-chip SRAM-resident recurrence (Grid 32x4=128 TGs, TG=32 -> ZERO barriers!)
+        enc.set_compute_pipeline_state(&self.pipe_gdn_seq);
+        enc.set_input_buffer(0, Some(qkv_norm_buf), 0);
+        enc.set_input_buffer(1, Some(a_all_buf), 0);
+        enc.set_input_buffer(2, Some(b_all_buf), 0);
+        enc.set_input_buffer(3, Some(trunk_buf), a_log_off);
+        enc.set_input_buffer(4, Some(trunk_buf), dt_bias_off);
+        enc.set_output_buffer(5, Some(state_s_buf), 0);
+        enc.set_output_buffer(6, Some(y_all_buf), 0);
+        enc.set_bytes(7, &gp);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 32,
+                height: 4,
+                depth: 1,
+            },
+            MTLSize {
+                width: 32,
+                height: 1,
+                depth: 1,
+            },
+        );
+
+        // Stage 3: Parallel RMSNorm + norm_w + sigmoid(z) across all M tokens in-place on y_all_buf!
+        enc.set_compute_pipeline_state(&self.pipe_gdn_post_norm);
+        enc.set_output_buffer(0, Some(y_all_buf), 0);
+        enc.set_input_buffer(1, Some(z_all_buf), 0);
+        enc.set_input_buffer(2, Some(trunk_buf), norm_w_off);
+        enc.set_bytes(3, &gp);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 32,
+                height: m,
                 depth: 1,
             },
             MTLSize {
@@ -1840,6 +1903,237 @@ impl MetalGpuContext {
         enc.dispatch_thread_groups(
             MTLSize {
                 width: 2048 / 256,
+                height: m,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    /// Encodes a GPU-side copy of `n` `f32` elements from `src` to `dst` inside the active encoder.
+    pub fn encode_copy_f32(
+        &self,
+        enc: &ComputeCommandEncoder,
+        src: &Buffer,
+        dst: &Buffer,
+        n: usize,
+    ) {
+        let nu = n as u32;
+        enc.set_compute_pipeline_state(&self.pipe_copy_f32);
+        enc.set_input_buffer(0, Some(src), 0);
+        enc.set_output_buffer(1, Some(dst), 0);
+        enc.set_bytes(2, &nu);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: n.div_ceil(256),
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    /// Encodes GPU `loop_entry` (norm_cat -> bf16_nn_rank128 -> fused apply) directly into `out_buf`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_loop_entry(
+        &self,
+        enc: &ComputeCommandEncoder,
+        prev_s_buf: &Buffer,
+        anchor_buf: &Buffer,
+        ls_buf: &Buffer,
+        norm_s_off: usize,
+        norm_a_off: usize,
+        a_t_off: usize,
+        b_t_off: usize,
+        gs_off: usize,
+        gm_off: usize,
+        ns_buf: &Buffer,
+        cat_buf: &Buffer,
+        mid_buf: &Buffer,
+        delta_buf: &Buffer,
+        out_buf: &Buffer,
+        m: usize,
+        eps: f32,
+    ) {
+        let lp = LoopParams {
+            m: m as u32,
+            k: 16384,
+            eps,
+        };
+        enc.set_compute_pipeline_state(&self.pipe_loop_entry_norm);
+        enc.set_input_buffer(0, Some(prev_s_buf), 0);
+        enc.set_input_buffer(1, Some(anchor_buf), 0);
+        enc.set_input_buffer(2, Some(ls_buf), norm_s_off);
+        enc.set_input_buffer(3, Some(ls_buf), norm_a_off);
+        enc.set_output_buffer(4, Some(ns_buf), 0);
+        enc.set_output_buffer(5, Some(cat_buf), 0);
+        enc.set_bytes(6, &lp);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 4,
+                height: m,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+
+        enc.set_compute_pipeline_state(&self.pipe_bf16_nn_r128);
+        enc.set_input_buffer(0, Some(cat_buf), 0);
+        enc.set_input_buffer(1, Some(ls_buf), a_t_off);
+        enc.set_output_buffer(2, Some(mid_buf), 0);
+        enc.set_bytes(3, &lp);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 4,
+                height: m.div_ceil(16),
+                depth: 1,
+            },
+            MTLSize {
+                width: 32,
+                height: 4,
+                depth: 1,
+            },
+        );
+
+        enc.set_compute_pipeline_state(&self.pipe_bf16_nn_out8192);
+        enc.set_input_buffer(0, Some(mid_buf), 0);
+        enc.set_input_buffer(1, Some(ls_buf), b_t_off);
+        enc.set_output_buffer(2, Some(delta_buf), 0);
+        enc.set_bytes(3, &lp);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 8192 / 32,
+                height: m.div_ceil(16),
+                depth: 1,
+            },
+            MTLSize {
+                width: 32,
+                height: 4,
+                depth: 1,
+            },
+        );
+
+        enc.set_compute_pipeline_state(&self.pipe_loop_entry_blend);
+        enc.set_input_buffer(0, Some(anchor_buf), 0);
+        enc.set_input_buffer(1, Some(ns_buf), 0);
+        enc.set_input_buffer(2, Some(delta_buf), 0);
+        enc.set_input_buffer(3, Some(ls_buf), gs_off);
+        enc.set_input_buffer(4, Some(ls_buf), gm_off);
+        enc.set_output_buffer(5, Some(out_buf), 0);
+        enc.set_bytes(6, &lp);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 4,
+                height: m,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    /// Encodes GPU `loop_mixer` (norm -> bf16_nn_rank128 -> bf16_nn_out8192 -> in-place blend).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_loop_mixer(
+        &self,
+        enc: &ComputeCommandEncoder,
+        stream4_buf: &Buffer,
+        prev_exit_buf: &Buffer,
+        ls_buf: &Buffer,
+        norm_off: usize,
+        a_t_off: usize,
+        b_t_off: usize,
+        kappa_off: usize,
+        gamma_off: usize,
+        normed_buf: &Buffer,
+        mid_buf: &Buffer,
+        delta_buf: &Buffer,
+        m: usize,
+        eps: f32,
+    ) {
+        let lp = LoopParams {
+            m: m as u32,
+            k: 8192,
+            eps,
+        };
+        enc.set_compute_pipeline_state(&self.pipe_loop_mixer_norm);
+        enc.set_input_buffer(0, Some(prev_exit_buf), 0);
+        enc.set_input_buffer(1, Some(ls_buf), norm_off);
+        enc.set_output_buffer(2, Some(normed_buf), 0);
+        enc.set_bytes(3, &lp);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 4,
+                height: m,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+
+        enc.set_compute_pipeline_state(&self.pipe_bf16_nn_r128);
+        enc.set_input_buffer(0, Some(normed_buf), 0);
+        enc.set_input_buffer(1, Some(ls_buf), a_t_off);
+        enc.set_output_buffer(2, Some(mid_buf), 0);
+        enc.set_bytes(3, &lp);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 4,
+                height: m.div_ceil(16),
+                depth: 1,
+            },
+            MTLSize {
+                width: 32,
+                height: 4,
+                depth: 1,
+            },
+        );
+
+        enc.set_compute_pipeline_state(&self.pipe_bf16_nn_out8192);
+        enc.set_input_buffer(0, Some(mid_buf), 0);
+        enc.set_input_buffer(1, Some(ls_buf), b_t_off);
+        enc.set_output_buffer(2, Some(delta_buf), 0);
+        enc.set_bytes(3, &lp);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 8192 / 32,
+                height: m.div_ceil(16),
+                depth: 1,
+            },
+            MTLSize {
+                width: 32,
+                height: 4,
+                depth: 1,
+            },
+        );
+
+        enc.set_compute_pipeline_state(&self.pipe_loop_mixer_blend);
+        enc.set_output_buffer(0, Some(stream4_buf), 0);
+        enc.set_input_buffer(1, Some(delta_buf), 0);
+        enc.set_input_buffer(2, Some(ls_buf), kappa_off);
+        enc.set_input_buffer(3, Some(ls_buf), gamma_off);
+        enc.set_bytes(4, &lp);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 4,
                 height: m,
                 depth: 1,
             },
@@ -2253,6 +2547,7 @@ mod tests {
 
         // Benchmark gdn_seq (M=128)
         let qkv = gpu.alloc_shared(m * 8192 * 4).unwrap();
+        let qkv_norm = gpu.alloc_shared(m * 8192 * 4).unwrap();
         let z = gpu.alloc_shared(m * 4096 * 4).unwrap();
         let a = gpu.alloc_shared(m * 32 * 4).unwrap();
         let b = gpu.alloc_shared(m * 32 * 4).unwrap();
@@ -2264,7 +2559,7 @@ mod tests {
             let cmd = gpu.new_command_buffer().unwrap();
             let enc = cmd.compute_command_encoder_no_fence();
             gpu.encode_gdn_seq(
-                &enc, &qkv, &z, &a, &b, &cw, 0, 0, 0, 0, &conv, &state, &y, m, 1e-6,
+                &enc, &qkv, &qkv_norm, &z, &a, &b, &cw, 0, 0, 0, 0, &conv, &state, &y, m, 1e-6,
             );
             enc.end_encoding();
             cmd.commit();

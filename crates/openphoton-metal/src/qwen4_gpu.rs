@@ -493,6 +493,8 @@ pub struct GpuScratch {
     pub partials: Buffer,  // [16 * 8192]
     pub exp_partials: Buffer, // [8 * 16 * 2048]
     pub logits: Buffer,    // [248320]
+    pub loop_anchor: Buffer, // [8192]
+    pub loop_prev_exit: Buffer, // [8192]
 }
 
 impl GpuScratch {
@@ -530,6 +532,8 @@ impl GpuScratch {
             partials: gpu.alloc_shared(16 * GDN_CONV_DIM * 4)?,
             exp_partials: gpu.alloc_shared(TOP_K * 16 * HIDDEN * 4)?,
             logits: gpu.alloc_shared(VOCAB_SIZE * 4)?,
+            loop_anchor: gpu.alloc_shared(HC_DIM * 4)?,
+            loop_prev_exit: gpu.alloc_shared(HC_DIM * 4)?,
         })
     }
 }
@@ -584,6 +588,8 @@ pub struct PrefillScratch {
     pub lm_part_vals: Buffer,
     pub lm_part_idxs: Buffer,
     pub lm_out_idxs: Buffer,
+    pub loop_anchor: Buffer,    // [M, 8192]
+    pub loop_prev_exit: Buffer, // [M, 8192]
 }
 
 pub const MAX_LM_BATCH: usize = 64;
@@ -631,6 +637,8 @@ impl PrefillScratch {
             lm_part_vals: gpu.alloc_shared(MAX_LM_BATCH * 256 * 4)?,
             lm_part_idxs: gpu.alloc_shared(MAX_LM_BATCH * 256 * 4)?,
             lm_out_idxs: gpu.alloc_shared(MAX_LM_BATCH * 4)?,
+            loop_anchor: gpu.alloc_shared(m * HC_DIM * 4)?,
+            loop_prev_exit: gpu.alloc_shared(m * HC_DIM * 4)?,
         })
     }
 }
