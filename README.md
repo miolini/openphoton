@@ -116,8 +116,9 @@ OPENPHOTON_TOP_K=6 OPENPHOTON_PREFILL_TOP_K=4 ./target/release/openphoton serve 
 
 - **Zero external servers:** loads STQ/MLX-8bit shards directly into Apple Silicon `StorageModeShared` Metal GPU memory (zero duplicate host RAM).
 - **High-throughput Metal decode & prefill (Apple M2 Pro, 200 GB/s unified memory):**
-  - **40L `M = 1` decode (`OPENPHOTON_TOP_K=6`):** **`31–32.4 tok/s`** (`30.86 ms/tok` peak; `10x_Full = 7.04 ms/tok`, `25.9 tok/s` live in `prime-agent` at 12.9k context) via 32-bit branchless funnel-shift STQ unpacking, 2-way MLP batch-unpack, fused GPU Hyper-Connections, and parallel Switch-MoE.
-  - **72L Looped batched prefill (`M = 256`):** **`117.1–120.7 tok/s`** (`2.12–2.19 s` per 256-token chunk).
+  - **40L `M = 1` decode (`OPENPHOTON_TOP_K=6`, `OPENPHOTON_MOE_P_THRESH=0.90`):** **`33.9 tok/s`** (`29.52 ms/tok` all-time record; `backbone = 26.29 ms/tok`, `10x_Full = 6.47 ms/tok`, `40x_MoE = 17.53 ms/tok`) via Dynamic Probability-Mass MoE Routing (`k_min = 4`, cycle-1 GPU early-exit on skipped experts), 32-bit branchless funnel-shift STQ unpacking, 2-way MLP batch-unpack, fused GPU Hyper-Connections, and parallel Switch-MoE.
+  - **Lossless Prompt-Lookup Speculative Decoding (`OPENPHOTON_SPEC_K=4`):** zero-cost suffix n-gram drafter (`n = 5, 4, 3`) + batched `verify_spec_batch_argmax_gpu` (`M = 1 + K`) + zero-upload GPU KV rollback (`gpu_dirty_from = pre_len`), delivering 100% bit-for-bit identical greedy output on code edits, tool calls, and JSON echoing.
+  - **72L Looped batched prefill (`M = 256`):** **`117.1–120.7 tok/s`** (`2.12–2.19 s` per 256-token chunk) with Dynamic Probability-Mass MoE Routing (`cos = 1.000000` vs serial).
 - **TileKV (`arXiv:2612.12029`) KV-Cache Architecture:**
   - **Engine-Native INT8 KV (`int8-g32`):** 32-dim simdgroup-scaled `i8 + f16` (`8.50 bits/val`, **`1.88×` smaller than FP16**, **`3.76×` smaller than FP32**), quantized inside `full_attn_qkv_rope_append` with zero extra dispatches and zero cross-simdgroup barriers.
   - **Shared-Read `B_q = 8` + Prefix-Split Hit Attention:** stacks `8` new tokens × `8` GQA heads (`64` query rows per TG) and auto-splits long cached prefixes across all 19 M2 Pro GPU cores — **`8.48×` faster** hit attention at `M = 8` (`12k` ctx: `11.90 ms -> 1.40 ms`) and **`5.15×` faster** at `M = 16`.

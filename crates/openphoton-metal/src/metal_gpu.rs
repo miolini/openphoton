@@ -2127,7 +2127,8 @@ impl MetalGpuContext {
         );
     }
 
-    /// Encodes GPU softmax + top-k (`1..=8`) selection over router logits `[256]`.
+    /// Encodes GPU softmax + top-k (`1..=8`) selection over router logits `[256]` with
+    /// Dynamic Probability-Mass MoE Gating (`OPENPHOTON_MOE_P_THRESH`, default `0.90`, `k_min = 4`).
     pub fn encode_router_topk8(
         &self,
         enc: &ComputeCommandEncoder,
@@ -2136,12 +2137,31 @@ impl MetalGpuContext {
         top_weights_buf: &Buffer,
         active_k: usize,
     ) {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct RouterTopkParams {
+            active_k: u32,
+            k_min: u32,
+            p_thresh: f32,
+        }
+        static P_THRESH: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        let p_thresh = *P_THRESH.get_or_init(|| {
+            std::env::var("OPENPHOTON_MOE_P_THRESH")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(0.90)
+        });
         let ak = active_k.clamp(1, 8) as u32;
+        let rp = RouterTopkParams {
+            active_k: ak,
+            k_min: 4.min(ak),
+            p_thresh,
+        };
         enc.set_compute_pipeline_state(&self.pipe_router_topk8);
         enc.set_input_buffer(0, Some(logits_buf), 0);
         enc.set_output_buffer(1, Some(top_ids_buf), 0);
         enc.set_output_buffer(2, Some(top_weights_buf), 0);
-        enc.set_bytes(3, &ak);
+        enc.set_bytes(3, &rp);
         enc.dispatch_thread_groups(
             MTLSize {
                 width: 1,

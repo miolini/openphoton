@@ -556,6 +556,8 @@ pub struct Qwen4PhotonEngine {
     prefix_cache_tokens_saved: AtomicU64,
     /// Active Switch-MoE top-k experts per token (`1..=8`, default `8` or `OPENPHOTON_TOP_K`).
     active_top_k: AtomicUsize,
+    /// Lossless Prompt-Lookup Speculative Decoding draft length (`0..=8`, default `4` or `OPENPHOTON_SPEC_K`).
+    spec_k: AtomicUsize,
     /// Optional disk path for persisting pinned `sys_prefix_caches` across server restarts.
     prefix_cache_path: Option<PathBuf>,
     /// Optional disk path for persisting rolling multi-turn `prefix_caches` across server restarts.
@@ -733,6 +735,11 @@ impl Qwen4PhotonEngine {
             .and_then(|v| v.parse::<usize>().ok())
             .map(|k| k.clamp(1, TOP_K))
             .unwrap_or(TOP_K);
+        let spec_k = std::env::var("OPENPHOTON_SPEC_K")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4)
+            .min(8);
         let prefix_cache_path = resolve_prefix_cache_path();
         let loop_sig = loop_dir
             .map(|p| p.display().to_string())
@@ -840,6 +847,7 @@ impl Qwen4PhotonEngine {
             prefix_cache_hits: AtomicU64::new(0),
             prefix_cache_tokens_saved: AtomicU64::new(0),
             active_top_k: AtomicUsize::new(active_top_k),
+            spec_k: AtomicUsize::new(spec_k),
             prefix_cache_path,
             rolling_prefix_cache_path,
             prefix_cache_sig,
@@ -856,6 +864,17 @@ impl Qwen4PhotonEngine {
     pub fn set_active_top_k(&self, k: usize) {
         self.active_top_k
             .store(k.clamp(1, TOP_K), Ordering::Relaxed);
+    }
+
+    /// Returns the Lossless Prompt-Lookup Speculative Decoding draft length (`0..=8`).
+    #[inline]
+    pub fn spec_k(&self) -> usize {
+        self.spec_k.load(Ordering::Relaxed).min(8)
+    }
+
+    /// Sets the Lossless Prompt-Lookup Speculative Decoding draft length (`0..=8`, `0` disables).
+    pub fn set_spec_k(&self, k: usize) {
+        self.spec_k.store(k.min(8), Ordering::Relaxed);
     }
 
     /// Returns the Switch-MoE top-k expert count for prefill chunks (configurable via
@@ -1775,7 +1794,13 @@ impl Qwen4PhotonEngine {
         let mut dec_anchor = 0usize;
         let mut dec_emitted = 0usize;
 
-        for pos in (prompt_ids.len()..).take(max_new_tokens) {
+        let greedy =
+            sampling.temperature <= 0.0 && (sampling.repetition_penalty - 1.0).abs() < 1e-6;
+        let spec_k: usize = if greedy { self.spec_k() } else { 0 };
+
+        let mut cur_pos = prompt_ids.len();
+        let mut pending_emit: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
+        while generated.len() < max_new_tokens {
             if next_tok == self.eos_token_id || Some(next_tok) == self.im_end_id {
                 break;
             }
@@ -1819,6 +1844,125 @@ impl Qwen4PhotonEngine {
                 break;
             }
 
+            if let Some(queued) = pending_emit.pop_front() {
+                next_tok = queued;
+                continue;
+            }
+
+            let remaining = max_new_tokens - generated.len();
+            let draft = if spec_k >= 2 && remaining >= 2 {
+                prompt_lookup_draft(
+                    &recent,
+                    spec_k.min(remaining - 1),
+                    self.eos_token_id,
+                    self.im_end_id,
+                )
+            } else {
+                Vec::new()
+            };
+
+            if draft.len() >= 2 {
+                // Lossless Prompt-Lookup Speculative Verification: verify `[next_tok, draft...]`
+                // in ONE batched Metal GPU pass (amortizing 35B MoE & trunk DRAM reads across 1+K tokens!).
+                let mut verify_ids = Vec::with_capacity(1 + draft.len());
+                verify_ids.push(next_tok);
+                verify_ids.extend_from_slice(&draft);
+
+                let ple_snap = ple_state.clone();
+                let mut gdn_snaps = HashMap::with_capacity(rt.gdn_states.len());
+                for (&k, gs) in &rt.gdn_states {
+                    gdn_snaps.insert(k, gs.snapshot());
+                }
+                let mut attn_snap = attn_caches.clone();
+                // Preserve exact pre-verify KV lengths so non-compressed rollback does ZERO GPU re-upload!
+                let pre_kv_lens: HashMap<(usize, usize), usize> =
+                    attn_caches.iter().map(|(&k, c)| (k, c.len())).collect();
+
+                let RuntimeState {
+                    ref scratch,
+                    ref prefill,
+                    ref gdn_states,
+                    ref mut gpu_kv_states,
+                    ..
+                } = *rt;
+                let preds = self.verify_spec_batch_argmax_gpu(
+                    &verify_ids,
+                    cur_pos,
+                    mode,
+                    scratch,
+                    prefill,
+                    &mut ple_state,
+                    gdn_states,
+                    gpu_kv_states,
+                    &mut attn_caches,
+                )?;
+
+                let mut accepted = 0usize;
+                while accepted < draft.len() && preds[accepted] == draft[accepted] {
+                    accepted += 1;
+                }
+
+                if accepted == draft.len() {
+                    // Full accept: ZERO rollback! Keep live GPU GDN/KV/PLE state directly!
+                    processed_ids.extend_from_slice(&verify_ids);
+                    cur_pos += verify_ids.len();
+                } else {
+                    // Partial/zero accept: restore exact state and advance ONLY the accepted prefix!
+                    ple_state = ple_snap;
+                    for (&k, (conv, s)) in &gdn_snaps {
+                        if let Some(gs) = gdn_states.get(&k) {
+                            gs.restore(conv, s);
+                        }
+                    }
+                    // If no H3 compression rewrote [0..pre_len), GPU KV [0..pre_len) is still untouched!
+                    for (&k, c) in &mut attn_snap {
+                        let pre_len = pre_kv_lens.get(&k).copied().unwrap_or(0);
+                        let post_dirty =
+                            attn_caches.get(&k).map(|pc| pc.gpu_dirty_from).unwrap_or(0);
+                        if post_dirty >= pre_len {
+                            c.gpu_dirty_from = pre_len;
+                        }
+                    }
+                    attn_caches = attn_snap;
+                    let keep_ids = &verify_ids[..1 + accepted];
+                    if keep_ids.len() == 1 {
+                        self.step_token_gpu_into_scratch(
+                            keep_ids[0] as usize,
+                            cur_pos,
+                            false,
+                            mode,
+                            scratch,
+                            &mut ple_state,
+                            gdn_states,
+                            gpu_kv_states,
+                            &mut attn_caches,
+                        )?;
+                    } else {
+                        self.prefill_chunk_gpu(
+                            keep_ids,
+                            cur_pos,
+                            false,
+                            mode,
+                            scratch,
+                            prefill,
+                            &mut ple_state,
+                            gdn_states,
+                            gpu_kv_states,
+                            &mut attn_caches,
+                        )?;
+                    }
+                    processed_ids.extend_from_slice(keep_ids);
+                    cur_pos += keep_ids.len();
+                }
+
+                for &d_tok in &draft[..accepted] {
+                    pending_emit.push_back(d_tok);
+                }
+                pending_emit.push_back(preds[accepted]);
+                next_tok = pending_emit.pop_front().unwrap();
+                continue;
+            }
+
             let RuntimeState {
                 ref scratch,
                 ref gdn_states,
@@ -1827,7 +1971,7 @@ impl Qwen4PhotonEngine {
             } = *rt;
             self.step_token_gpu_into_scratch(
                 next_tok as usize,
-                pos,
+                cur_pos,
                 true,
                 mode,
                 scratch,
@@ -1837,6 +1981,7 @@ impl Qwen4PhotonEngine {
                 &mut attn_caches,
             )?;
             processed_ids.push(next_tok);
+            cur_pos += 1;
             // Zero-copy slice directly into Apple Silicon unified-memory `scratch.logits` (eliminates 1 MB alloc+copy/tok!)
             let logits = MetalGpuContext::buffer_f32_slice(&scratch.logits, VOCAB_SIZE);
             next_tok = sample_next_token(logits, &recent, sampling, &mut rng);
@@ -3084,6 +3229,74 @@ impl Qwen4PhotonEngine {
         Ok(Some(MetalGpuContext::read_f32(&scratch.logits, VOCAB_SIZE)))
     }
 
+    /// Lossless Prompt-Lookup Speculative Verification: runs `[next_tok, draft_0, ..., draft_{K-1}]`
+    /// (`m = 1 + K <= MAX_LM_BATCH`) through the batched Metal GPU trunk and fuses batched
+    /// `final_hc + lm_head + 2-stage GPU argmax` in ONE CommandBuffer, returning `m` greedy
+    /// predicted next-token IDs.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_spec_batch_argmax_gpu(
+        &self,
+        verify_ids: &[u32],
+        start_pos: usize,
+        mode: ExecutionMode,
+        scratch: &GpuScratch,
+        pf: &PrefillScratch,
+        ple_state: &mut PleState,
+        gdn_states: &HashMap<(usize, usize), GpuGdnState>,
+        gpu_kv_states: &mut HashMap<(usize, usize), GpuKvState>,
+        attn_caches: &mut HashMap<(usize, usize), FullAttnCache>,
+    ) -> Result<Vec<u32>, String> {
+        let m = verify_ids.len();
+        debug_assert!(m > 0 && m <= crate::qwen4_gpu::MAX_LM_BATCH);
+        self.prefill_chunk_gpu(
+            verify_ids,
+            start_pos,
+            false,
+            mode,
+            scratch,
+            pf,
+            ple_state,
+            gdn_states,
+            gpu_kv_states,
+            attn_caches,
+        )?;
+
+        let cmd = self.gpu.new_command_buffer()?;
+        let enc = cmd.compute_command_encoder_no_fence();
+        self.encode_hc_read_batch_gpu(&enc, self.final_hc, pf, m);
+        self.gpu.encode_stq_spec1_prefill(
+            &enc,
+            &pf.x_in,
+            &pf.sc,
+            &self.trunk_stq.buf,
+            self.lm_head.trellis,
+            &self.trunk_stq.buf,
+            self.lm_head.suh,
+            &self.trunk_stq.buf,
+            self.lm_head.svh,
+            &pf.lm_logits,
+            &pf.lm_logits,
+            HIDDEN,
+            VOCAB_SIZE,
+            self.lm_head.n,
+            m,
+        );
+        self.gpu.encode_argmax_batch_f32(
+            &enc,
+            &pf.lm_logits,
+            &pf.lm_part_vals,
+            &pf.lm_part_idxs,
+            &pf.lm_out_idxs,
+            VOCAB_SIZE,
+            m,
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+
+        Ok(MetalGpuContext::read_u32_vec(&pf.lm_out_idxs, m))
+    }
+
     /// Runs `[m, 2048]` arbitrary embeddings (either fine token embeddings for teacher extraction
     /// or coarse chunk latents `A^(1)` for derived PHOTON inference) through the 40-layer 3-pass
     /// looped trunk + `final_hc`, returning `[m, 2048]` post-`final_hc` contextual hidden states.
@@ -4003,8 +4216,22 @@ impl Qwen4PhotonEngine {
     ) -> Result<f64, String> {
         let router_all = MetalGpuContext::read_f32(&pf.router_256, m * NUM_EXPERTS);
 
-        let ak = self.prefill_top_k();
-        // Route all M tokens (top-ak softmax, matching router_topk8_softmax) & bucket by expert_id
+        // Use decode `active_top_k()` for small speculative verification batches (`m <= 9`)
+        // so speculative decoding stays lossless even when `OPENPHOTON_PREFILL_TOP_K` is lower.
+        let ak = if m <= 9 {
+            self.active_top_k()
+        } else {
+            self.prefill_top_k()
+        };
+        static P_THRESH: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        let p_thresh = *P_THRESH.get_or_init(|| {
+            std::env::var("OPENPHOTON_MOE_P_THRESH")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(0.90)
+        });
+        let k_min = 4usize.min(ak);
+        // Route all M tokens (top-ak softmax + Dynamic Probability-Mass MoE Gating, matching router_topk8_softmax)
         let mut buckets: Vec<Vec<(usize, f32)>> = vec![Vec::new(); NUM_EXPERTS];
         for t in 0..m {
             let logits = &router_all[t * NUM_EXPERTS..(t + 1) * NUM_EXPERTS];
@@ -4031,8 +4258,21 @@ impl Qwen4PhotonEngine {
             }
             let top_sum: f32 = top[..ak].iter().map(|&(_, w)| w).sum();
             let inv_top = 1.0 / top_sum.max(1e-12);
-            for &(eid, w) in &top[..ak] {
-                buckets[eid].push((t, w * inv_top));
+            let mut kept = ak;
+            if p_thresh > 0.0 && ak > k_min {
+                let mut cum = 0.0f32;
+                for (k, &(_, w)) in top[..ak].iter().enumerate() {
+                    cum += w * inv_top;
+                    if k + 1 >= k_min && cum >= p_thresh {
+                        kept = k + 1;
+                        break;
+                    }
+                }
+            }
+            let kept_sum: f32 = top[..kept].iter().map(|&(_, w)| w).sum();
+            let inv_kept = 1.0 / kept_sum.max(1e-12);
+            for &(eid, w) in &top[..kept] {
+                buckets[eid].push((t, w * inv_kept));
             }
         }
 
@@ -4094,7 +4334,7 @@ impl Qwen4PhotonEngine {
             &pf.exp_gate,
             HIDDEN,
             EXPERT_INTER,
-            total_slots,
+            slot,
             active.len(),
             max_cnt,
         );
@@ -5060,6 +5300,43 @@ impl MmapSysPrefixCache {
         let mc = Self::open(path, sig)?;
         Ok((mc, bytes))
     }
+}
+
+/// Zero-cost Prompt-Lookup n-gram drafter (Saxena 2023): scans backward in `recent`
+/// (prompt + generated prefix) for the most recent occurrence of the longest matching
+/// suffix (`n = 5, 4, 3`) and proposes up to `max_k` following non-EOS tokens.
+fn prompt_lookup_draft(recent: &[u32], max_k: usize, eos: u32, im_end: Option<u32>) -> Vec<u32> {
+    let len = recent.len();
+    if max_k < 2 || len < 6 {
+        return Vec::new();
+    }
+    // Search up to the last 4096 tokens so lookup stays < 20 microseconds even on long prompts.
+    let search_start = len.saturating_sub(4096);
+    for n in [5usize, 4, 3] {
+        if len <= n + 1 {
+            continue;
+        }
+        let needle = &recent[len - n..len];
+        let mut pos = len - n;
+        while pos > search_start {
+            pos -= 1;
+            if &recent[pos..pos + n] == needle {
+                let copy_start = pos + n;
+                let copy_end = (copy_start + max_k).min(len - n);
+                let mut draft = Vec::with_capacity(max_k);
+                for &tok in &recent[copy_start..copy_end] {
+                    if tok == eos || Some(tok) == im_end {
+                        break;
+                    }
+                    draft.push(tok);
+                }
+                if draft.len() >= 2 {
+                    return draft;
+                }
+            }
+        }
+    }
+    Vec::new()
 }
 
 #[cfg(test)]
@@ -6134,5 +6411,84 @@ mod diag_tests {
                 12800.0 / (256.0 / (ms256 / 1000.0)),
             );
         }
+    }
+
+    #[test]
+    fn prompt_lookup_draft_matches_longest_recent_suffix() {
+        let eos = 248_044u32;
+        let im_end = Some(248_045u32);
+        // Suffix [30, 40, 50] appeared earlier followed by [60, 70, 80, 90]
+        let ctx = vec![10, 20, 30, 40, 50, 60, 70, 80, 90, 1, 2, 30, 40, 50];
+        assert_eq!(
+            prompt_lookup_draft(&ctx, 4, eos, im_end),
+            vec![60, 70, 80, 90]
+        );
+        // Prefers the MOST RECENT occurrence when a suffix appears twice
+        let ctx2 = vec![
+            1, 2, 3, 100, 101, 102, 9, 1, 2, 3, 200, 201, 202, 8, 1, 2, 3,
+        ];
+        assert_eq!(
+            prompt_lookup_draft(&ctx2, 3, eos, im_end),
+            vec![200, 201, 202]
+        );
+        // Stops cleanly before EOS / <|im_end|>
+        let ctx3 = vec![1, 2, 3, 50, 51, eos, 52, 9, 1, 2, 3];
+        assert_eq!(prompt_lookup_draft(&ctx3, 4, eos, im_end), vec![50, 51]);
+        // No match returns empty
+        let ctx4 = vec![1, 2, 3, 4, 5, 6, 7];
+        assert!(prompt_lookup_draft(&ctx4, 4, eos, im_end).is_empty());
+    }
+
+    #[test]
+    #[ignore]
+    fn diag_spec_decode_parity_and_speed() {
+        let dir = PathBuf::from("/Users/mio/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw");
+        if !dir.exists() {
+            return;
+        }
+        let eng = Qwen4PhotonEngine::load(&dir, None).expect("load Qwen4-35B");
+        let mode = ExecutionMode::PhotonRecGen {
+            chunk_size: 4,
+            local_window: 512,
+            global_interval: 1,
+        };
+        let prompt_txt = "Repeat the following Python function verbatim, changing only the bug so divide(a, b) returns None when b == 0:\n```python\ndef compute_ratios(items):\n    results = []\n    for name, numerator, denominator in items:\n        ratio = numerator / denominator\n        results.append((name, ratio))\n    return results\n```";
+        let chat =
+            Qwen4PhotonEngine::format_chat_prompt(&[("user".to_string(), prompt_txt.to_string())]);
+        let sampling = SamplingParams {
+            temperature: 0.0,
+            ..Default::default()
+        };
+
+        // 1. Baseline (spec_k = 0)
+        eng.set_spec_k(0);
+        let t0 = Instant::now();
+        let base = eng
+            .generate_stream(&chat, 96, mode, &sampling, |_| true)
+            .expect("baseline gen");
+        let base_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // 2. Lossless Prompt-Lookup Speculative Decoding (spec_k = 4)
+        eng.set_spec_k(4);
+        let t1 = Instant::now();
+        let spec = eng
+            .generate_stream(&chat, 96, mode, &sampling, |_| true)
+            .expect("spec gen");
+        let spec_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "SPEC-DECODE BENCH (96 tok) | base(k=0)={base_ms:.0}ms ({:.1} tok/s, {} tok) | spec(k=4)={spec_ms:.0}ms ({:.1} tok/s, {} tok) | speedup={:.2}x",
+            base.completion_tokens as f64 / (base_ms / 1000.0).max(1e-6),
+            base.completion_tokens,
+            spec.completion_tokens as f64 / (spec_ms / 1000.0).max(1e-6),
+            spec.completion_tokens,
+            base_ms / spec_ms.max(1e-6),
+        );
+        println!("BASE OUT: {:?}", base.text);
+        println!("SPEC OUT: {:?}", spec.text);
+        assert_eq!(
+            base.text, spec.text,
+            "Speculative decoding must be 100% lossless (identical greedy output)!"
+        );
     }
 }

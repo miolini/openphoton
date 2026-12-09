@@ -2005,14 +2005,23 @@ kernel void hc_write_f32(
 // 9. GPU Router Softmax Top-8 + Indirect Parallel 8-Expert Switch-MoE!
 //    Eliminates ALL CPU router syncs and runs all 8 experts truly in parallel!
 // ============================================================================
-// Parallel 256-thread softmax + top-k selection (all 256 threads compute exp + simd_max/simd_sum!)
+struct RouterTopkParams {
+    uint active_k;
+    uint k_min;
+    float p_thresh;
+};
+
+// Parallel 256-thread softmax + top-k selection with Dynamic Probability-Mass MoE Gating!
+// When p_thresh > 0.0 and active_k > k_min, trailing experts once cumulative top-k mass >= p_thresh
+// are marked 0xFFFFFFFFu so downstream MoE matmul TGs exit on cycle 1 with ZERO DRAM reads!
 kernel void router_topk8_softmax(
     device const float* logits [[buffer(0)]],    // [256]
     device uint* top_ids [[buffer(1)]],          // [active_k]
     device float* top_weights [[buffer(2)]],     // [active_k]
-    constant uint& active_k [[buffer(3)]],       // 1..=8
+    constant RouterTopkParams& rp [[buffer(3)]],
     uint tid [[thread_index_in_threadgroup]]     // 0..255
 ) {
+    uint active_k = rp.active_k;
     uint sg = tid >> 5;
     uint lane = tid & 31u;
     float v = logits[tid];
@@ -2066,8 +2075,28 @@ kernel void router_topk8_softmax(
 
     if (tid == 0u) {
         float inv_top = 1.0f / max(top_sum, 1e-9f);
-        for (uint k = 0u; k < active_k; ++k) {
-            top_weights[k] = tg_top_w[k] * inv_top;
+        uint kept = active_k;
+        if (rp.p_thresh > 0.0f && active_k > rp.k_min) {
+            float cum = 0.0f;
+            for (uint k = 0u; k < active_k; ++k) {
+                cum += tg_top_w[k] * inv_top;
+                if (k + 1u >= rp.k_min && cum >= rp.p_thresh) {
+                    kept = k + 1u;
+                    break;
+                }
+            }
+        }
+        float kept_sum = 0.0f;
+        for (uint k = 0u; k < kept; ++k) {
+            kept_sum += tg_top_w[k];
+        }
+        float inv_kept = 1.0f / max(kept_sum, 1e-9f);
+        for (uint k = 0u; k < kept; ++k) {
+            top_weights[k] = tg_top_w[k] * inv_kept;
+        }
+        for (uint k = kept; k < active_k; ++k) {
+            top_ids[k] = 0xFFFFFFFFu;
+            top_weights[k] = 0.0f;
         }
     }
 }
@@ -2148,6 +2177,7 @@ kernel void moe8_pair1_matmul(
     uint ks = tgid.y;
     uint slot = tgid.z;
     uint eid = top_ids[slot];
+    if (eid == 0xFFFFFFFFu) return;
     ExpertMeta em = table[eid];
 
     ulong tr_off = (p.proj_kind == 0u) ? em.gate_tr_off : ((p.proj_kind == 1u) ? em.up_tr_off : em.down_tr_off);
@@ -2263,6 +2293,7 @@ kernel void moe8_down_matmul_ks(
     uint ks = tgid.y;
     uint slot = tgid.z;
     uint eid = top_ids[slot];
+    if (eid == 0xFFFFFFFFu) return;
     ExpertMeta em = table[eid];
 
     device const ushort* trellis = (device const ushort*)(exp_raw + em.down_tr_off);
@@ -2380,6 +2411,7 @@ kernel void moe8_gate_up_prerot(
     uint slot = tgid.y;
     uint ak = p.proj_kind;
     uint eid = top_ids[slot];
+    if (eid == 0xFFFFFFFFu) return;
     ExpertMeta em = table[eid];
     device const half* g_suh = (device const half*)(exp_raw + em.gate_suh_off);
     device const half* u_suh = (device const half*)(exp_raw + em.up_suh_off);
@@ -2413,6 +2445,7 @@ kernel void moe8_gate_up_matmul(
     bool is_up = (slice >= ak);
     uint slot = is_up ? (slice - ak) : slice;
     uint eid = top_ids[slot];
+    if (eid == 0xFFFFFFFFu) return;
     ExpertMeta em = table[eid];
 
     ulong tr_off = is_up ? em.up_tr_off : em.gate_tr_off;
@@ -2502,6 +2535,7 @@ kernel void moe8_finish_gate_up_swiglu_prerot(
     uint slot = tgid.y;
     uint ak = p.proj_kind;
     uint eid = top_ids[slot];
+    if (eid == 0xFFFFFFFFu) return;
     ExpertMeta em = table[eid];
     device const half* gate_svh = (device const half*)(exp_raw + em.gate_svh_off);
     device const half* up_svh = (device const half*)(exp_raw + em.up_svh_off);
@@ -2629,7 +2663,8 @@ kernel void moe8_finish_down_accum_hc_write(
     threadgroup float tg_w[8];
     threadgroup float tg_sg;
     if (tid < ak) {
-        tg_svh_off[tid] = table[top_ids[tid]].down_svh_off;
+        uint id = top_ids[tid];
+        tg_svh_off[tid] = (id == 0xFFFFFFFFu) ? 0ul : table[id].down_svh_off;
         tg_w[tid] = top_weights[tid];
     }
     if (tid == 0u) {
@@ -2654,6 +2689,7 @@ kernel void moe8_finish_down_accum_hc_write(
     float acc = tg_sg * sh_val;
 
     for (uint slot = 0u; slot < ak; ++slot) {
+        if (tg_w[slot] == 0.0f) continue;
         device const half* svh = (device const half*)(exp_raw + tg_svh_off[slot]);
         float exp_sv = float(svh[col]);
         uint base_ks = slot * p.ksplit;

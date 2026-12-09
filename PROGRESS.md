@@ -6,6 +6,24 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-09] Task 78: Dynamic Probability-Mass MoE Routing (**`33.9 tok/s`** / `29.52 ms/tok` All-Time Record) & Lossless Prompt-Lookup Speculative Decoding (`OPENPHOTON_SPEC_K=4`)
+- **Summary (`kernels.metal`, `metal_gpu.rs`, `qwen4.rs`):**
+  - **Dynamic Probability-Mass MoE Routing (`OPENPHOTON_MOE_P_THRESH`, default `0.90`, `k_min = 4`):**
+    - Updated `router_topk8_softmax` (`RouterTopkParams { active_k, k_min, p_thresh }`) to compute cumulative normalized probability mass across top-`k` experts, renormalize weights over the kept experts (`kept >= k_min`), and mark skipped trailing slots with sentinel `0xFFFFFFFFu`.
+    - Added cycle-1 uniform TG early-exit (`if (eid == 0xFFFFFFFFu) return;`) across `moe8_gate_up_prerot`, `moe8_gate_up_matmul`, `moe8_finish_gate_up_swiglu_prerot`, and `moe8_down_matmul_ks`, plus `if (tg_w[slot] == 0.0f) continue;` in `moe8_finish_down_accum_hc_write` — eliminating DRAM weight reads for low-mass tail experts.
+    - Mirrored the exact probability-mass gating in batched prefill (`run_moe_experts_batch_gpu`), passing `actual_slots` (instead of `m * ak`) to `encode_moe_batch_fused_mlp` and automatically using decode `active_top_k()` for small speculative verification batches (`m <= 9`).
+  - **Prefill `simdgroup_half8x8` Experiment (Benchmarked & Reverted per Rule 5):**
+    - Tested `simdgroup_half8x8` in `stq_spec1_prefill16`, `stq_pair1_prefill16`, and `moe_batch_pair1_p16`; measured zero prefill speedup (`889.7 ms` vs `882.0 ms`, confirming STQ prefill is unpacking/DRAM-bound rather than FP32 matrix ALU-bound) and 72L parity degradation (`cos: 0.9983 -> 0.9931`). Reverted cleanly back to `simdgroup_float8x8`.
+  - **Lossless Prompt-Lookup Speculative Decoding (`OPENPHOTON_SPEC_K`, default `4`, `set_spec_k`):**
+    - Implemented zero-cost suffix n-gram drafter (`prompt_lookup_draft`, `n = 5, 4, 3`, bounded 4096-token backward window, EOS/`<|im_end|>` safe) + batched `verify_spec_batch_argmax_gpu` (`M = 1 + K`, fused `final_hc + lm_head + encode_argmax_batch_f32` in one CommandBuffer) + zero-upload GPU KV rollback (`gpu_dirty_from = pre_len` when no H3 compression rewrote earlier slots) in `generate_stream_with_progress`.
+- **Benchmarks & Parity (Apple M2 Pro, `Qwen4-35B-A3B`, `OPENPHOTON_TOP_K=6`):**
+  - **40L `M = 1` Decode (`diag_decode_profile_40l`, zero-contention):**
+    - `OPENPHOTON_MOE_P_THRESH=0.0`: `31.35 ms/tok (31.9 tok/s)`.
+    - `OPENPHOTON_MOE_P_THRESH=0.90`: **`29.52 ms/tok (33.9 tok/s)`** — **NEW ALL-TIME RECORD** (`backbone = 26.29 ms/tok`, `30x_GDN = 16.39 ms`, `10x_Full = 6.47 ms`, `40x_MoE = 17.53 ms`, `-1.83 ms/tok` / `+6.2%`).
+  - **72L Looped Prefill Parity (`diag_qwen4_batched_prefill_parity`, `P_THRESH=0.90`):** exact `argmax_s = argmax_b = 11751 (" Paris")`, **`max_diff = 0.00589`, `mean_diff = 0.00078`, `cos = 1.000000`**.
+  - **Speculative Decoding Parity (`diag_spec_decode_parity_and_speed`, 96-token Python edit):** **100% bit-for-bit identical output** (`spec_k = 0` vs `spec_k = 4`, `test ... ok`). (Host GPU/RAM was concurrently occupied by an unrelated workload during the parity run; clean warm speculative `tok/s` speedup will be re-measured when host GPU/RAM is idle.)
+- **Verification:** `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `36/36` workspace tests PASS (including `prompt_lookup_draft_matches_longest_recent_suffix`); `README.md` updated; committed & pushed to `origin/main`; release CLI rebuilt and `openphoton serve` restarted on port `8090`.
+
 ### [2026-12-09] Task 77: Update `AGENTS.md` Rules (Always Update `README.md`/Docs/`PROGRESS.md`, Commit & Push) & Sync `README.md` to `v0.2.0`
 - **Summary:**
   - Updated Rules 2 & 3 in `AGENTS.md` to require updating `README.md`, docs, and `PROGRESS.md` after every task, followed by an atomic commit and `git push`.
