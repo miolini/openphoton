@@ -2,11 +2,12 @@
   <img src="assets/openphoton-banner.jpg" alt="OpenPhoton — Pure-Rust PHOTON Architecture & Transformer-to-PHOTON Conversion" width="100%" />
 </p>
 
-# OpenPhoton
+# OpenPhoton (`v0.2.0`)
 
-**OpenPhoton** is an open-source, **pure-Rust** end-to-end reimplementation of **PHOTON** (*Parallel Hierarchical Operation for Top-down Networks*) and **Transformer-to-PHOTON model conversion**.
+**OpenPhoton** is an open-source, **pure-Rust** end-to-end reimplementation of **PHOTON** (*Parallel Hierarchical Operation for Top-down Networks*), **Transformer-to-PHOTON model conversion**, and **TileKV** on-device KV-cache acceleration for Apple Silicon Metal GPUs.
 
-- **Paper:** *PHOTON: Hierarchical Autoregressive Modeling for Lightspeed and Memory-Efficient Language Generation* ([arXiv:2512.20687](https://arxiv.org/abs/2512.20687), ACL 2026)
+- **PHOTON Paper:** *PHOTON: Hierarchical Autoregressive Modeling for Lightspeed and Memory-Efficient Language Generation* ([arXiv:2512.20687](https://arxiv.org/abs/2512.20687), ACL 2026)
+- **TileKV Paper:** *Rearchitecting the KV Cache for On-CPU LLM Serving* ([arXiv:2612.12029](https://arxiv.org/abs/2612.12029), Yonsei University) — Engine-Native INT8 KV, Shared-Read Hit Attention, and Prefix-Split parallelism adapted for Apple Silicon unified memory.
 - **Conversion Motivation:** Fujitsu Kozuchi PHOTON announcement (December 4, 2026) demonstrating ~10× long-context inference acceleration via open-weight Transformer-to-PHOTON conversion.
 
 ---
@@ -101,21 +102,29 @@ Run live via `prime-agent --provider openphoton --model <id>` against `openphoto
 - `crates/openphoton-convert` — Pretrained Transformer-to-PHOTON conversion (H1–H4) and two-stage KL + hidden + $`\mathcal{L}_{\text{rec}}`$ distillation.
 - `crates/openphoton-metal` — Apple Silicon Metal GPU engine (`candle-metal-kernels` + `objc2-metal` + `safetensors` + `tokenizers`) running both HuggingFace Llama models (`SmolLM2-135M-Instruct`) and native pure-Rust **Looped `Qwen4-35B-A3B` (`STQ spec1-w15` + `pair1-w16-v1` + `MLX-8bit` + 51B Layer-1 PLE n-grams + 4-stream Hyper-Connections + 30 GDN + 10 Full-Attention with PHOTON KV compression + parallel 8-expert Switch-MoE + 3-pass `loop_adapter_mlx`)** with zero external servers.
 - `crates/openphoton-serve` — Pure-Rust OpenAI-compatible HTTP/1.1 + live token-by-token SSE inference server (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/metrics`) with OpenAI sampling, Qwen4 tool-calling, multi-turn prefix state caching, live TPM telemetry, and `prime-agent` provider config generation.
-- `crates/openphoton-cli` — Unified CLI (`demo`, `train`, `generate`, `convert`, `verify-recgen`, `bench`, `serve`, `prime-config`, `agent-bench`).
+- `crates/openphoton-cli` — Unified CLI (`demo`, `train`, `generate`, `convert`, `convert-qwen4`, `verify-recgen`, `bench`, `serve`, `prime-config`, `agent-bench`).
 
-### Native Metal GPU Production Serving (`Looped Qwen4-35B-A3B` + PHOTON)
+### Native Metal GPU Production Serving (`Qwen4-35B-A3B` + PHOTON + TileKV, Apple M2 Pro)
 
 ```bash
 cargo build --release -p openphoton-cli
-./target/release/openphoton serve \
+OPENPHOTON_TOP_K=6 OPENPHOTON_PREFILL_TOP_K=4 ./target/release/openphoton serve \
   --port 8090 \
   --qwen4-dir ~/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw \
-  --loop-dir ~/work/salami/qwen4-35b-loop/sushi/default_t3
+  --photon-shell models/qwen4-35b-looped-photon
 ```
 
-- **Zero external servers:** loads all 15.5 GB of STQ/MLX-8bit shards directly into Apple Silicon `StorageModeShared` Metal GPU memory in ~4.4s (zero duplicate host RAM).
-- **31× GPU speedup over CPU** on Apple M2 Pro: ~91 ms/token (`~11 tok/s` warm steady-state across 72 layer visits for 3-pass Looped 35B MoE) via zero-barrier, register-only, K-split Metal STQ shaders, fused GPU Hyper-Connections, GPU router top-8 softmax, and truly parallel 8-expert Switch-MoE.
-- **Production `prime-agent` integration:** live token-by-token SSE streaming, OpenAI sampling (`temperature`, `top_p`, `top_k`, `repetition_penalty`, `stop`), Qwen4 `<tool_call>` parsing, `<think></think>` direct/reasoning template parity, and multi-turn prefix KV+GDN+PLE state caching.
+- **Zero external servers:** loads STQ/MLX-8bit shards directly into Apple Silicon `StorageModeShared` Metal GPU memory (zero duplicate host RAM).
+- **High-throughput Metal decode & prefill (Apple M2 Pro, 200 GB/s unified memory):**
+  - **40L `M = 1` decode (`OPENPHOTON_TOP_K=6`):** **`31–32.4 tok/s`** (`30.86 ms/tok` peak; `10x_Full = 7.04 ms/tok`, `25.9 tok/s` live in `prime-agent` at 12.9k context) via 32-bit branchless funnel-shift STQ unpacking, 2-way MLP batch-unpack, fused GPU Hyper-Connections, and parallel Switch-MoE.
+  - **72L Looped batched prefill (`M = 256`):** **`117.1–120.7 tok/s`** (`2.12–2.19 s` per 256-token chunk).
+- **TileKV (`arXiv:2612.12029`) KV-Cache Architecture:**
+  - **Engine-Native INT8 KV (`int8-g32`):** 32-dim simdgroup-scaled `i8 + f16` (`8.50 bits/val`, **`1.88×` smaller than FP16**, **`3.76×` smaller than FP32**), quantized inside `full_attn_qkv_rope_append` with zero extra dispatches and zero cross-simdgroup barriers.
+  - **Shared-Read `B_q = 8` + Prefix-Split Hit Attention:** stacks `8` new tokens × `8` GQA heads (`64` query rows per TG) and auto-splits long cached prefixes across all 19 M2 Pro GPU cores — **`8.48×` faster** hit attention at `M = 8` (`12k` ctx: `11.90 ms -> 1.40 ms`) and **`5.15×` faster** at `M = 16`.
+  - **Persistent `F_NOCACHE` `OPHTPFX4` Disk Prefix Cache:** zero-heap-RAM memory-mapped `sys_prefix_cache.bin` and `rolling_prefix_cache.bin` with dynamic-line hoisting, cutting warm fresh-session `prime-agent` prefill from `125.9 s -> 1.2 s`.
+- **Pure-Rust Metal GPU `h2-coarse-ar` Distillation (`openphoton convert-qwen4`):**
+  - Distills `Qwen4-35B-A3B` on `prime-agent` trace corpora using `candle-core` + `candle-nn` Metal GPU autograd, persistent `OPHTTC02` Top-16 teacher logit caches, Top-16 KL + 512-negative sampled-vocab CE + hidden/recursive consistency losses, empirical RMS scale matching, and `LocalChunkCache` AR decode.
+- **Production `prime-agent` integration:** live token-by-token SSE streaming, OpenAI sampling (`temperature`, `top_p`, `top_k`, `repetition_penalty`, `stop`), Qwen4 `<tool_call>` parsing, `<think></think>` reasoning effort routing, and `/v1/metrics` TileKV + prefix-cache telemetry.
 
 ---
 

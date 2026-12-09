@@ -14,14 +14,16 @@ Every component—tensor/compute backend, tokenizer/data pipeline, model archite
    - All source code, tests, benchmarks, scripts, and tooling must be written in Rust (`Cargo` workspace).
    - Do **not** introduce Python, PyTorch, C++, or shell-script glue for core functionality.
    - Prefer safe, idiomatic Rust. Any `unsafe` code (e.g., SIMD or FFI to GPU drivers if ever needed) must be isolated, documented with `// SAFETY:` invariants, and covered by unit tests.
-2. **Update `PROGRESS.md` After Every Task:**
-   - Immediately after finishing each task, append/update `PROGRESS.md` with:
-     - Date & task title
-     - What was implemented / changed
-     - Verification commands run and their results
-     - Next planned task(s)
-3. **Commit After Every Task:**
-   - Create a clean, atomic git commit after completing each task (including the `PROGRESS.md` update).
+2. **Update `README.md`, Docs, and `PROGRESS.md` After Every Task:**
+   - Immediately after finishing each task:
+     - Update `README.md` (and any affected documentation) whenever features, CLI flags, architecture, benchmarks, or version numbers change.
+     - Append/update `PROGRESS.md` with:
+       - Date & task title
+       - What was implemented / changed
+       - Verification commands run and their results
+       - Next planned task(s)
+3. **Commit and Push After Every Task:**
+   - Create a clean, atomic git commit after completing each task (including `README.md`, docs, and `PROGRESS.md` updates), then `git push` to the remote (`origin/main`).
    - Use conventional commit prefixes: `docs:`, `feat:`, `fix:`, `test:`, `perf:`, `refactor:`, `chore:`.
 4. **Verification Gate (for all code tasks):**
    - Before committing Rust code, run:

@@ -6,6 +6,12 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-09] Task 77: Update `AGENTS.md` Rules (Always Update `README.md`/Docs/`PROGRESS.md`, Commit & Push) & Sync `README.md` to `v0.2.0`
+- **Summary:**
+  - Updated Rules 2 & 3 in `AGENTS.md` to require updating `README.md`, docs, and `PROGRESS.md` after every task, followed by an atomic commit and `git push`.
+  - Updated `README.md` to `v0.2.0` covering TileKV (`arXiv:2612.12029`) INT8 KV (`int8-g32`), Shared-Read `B_q = 8` + Prefix-Split Hit Attention (`8.48×` faster at `M=8, 12k ctx`), `OPHTPFX4` `F_NOCACHE` disk prefix caches, `31–32.4 tok/s` M2 Pro decode, `117–120.7 tok/s` 72L prefill, and pure-Rust Metal GPU `convert-qwen4` KL+CE distillation.
+- **Verification:** Docs-only update; committed and pushed cleanly to `origin/main`.
+
 ### [2026-12-09] Task 76: Add `VERSION` File & Bump Workspace Version to `0.2.0`
 - **Summary:** Added root `VERSION` file (`0.2.0`) and bumped `[workspace.package].version` in `Cargo.toml` (`0.1.0 -> 0.2.0`, inherited by all 7 workspace crates) + updated `Cargo.lock`.
 - **Verification:** `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `35/35` workspace tests PASS; committed and pushed to `origin/main`.
