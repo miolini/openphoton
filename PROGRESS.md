@@ -6,6 +6,10 @@ All tasks are tracked chronologically. Every completed task is logged here and c
 
 ## Completed Tasks
 
+### [2026-12-09] Task 76: Add `VERSION` File & Bump Workspace Version to `0.2.0`
+- **Summary:** Added root `VERSION` file (`0.2.0`) and bumped `[workspace.package].version` in `Cargo.toml` (`0.1.0 -> 0.2.0`, inherited by all 7 workspace crates) + updated `Cargo.lock`.
+- **Verification:** `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `35/35` workspace tests PASS; committed and pushed to `origin/main`.
+
 ### [2026-12-09] Task 75: TileKV (`arXiv:2612.12029`) Engine-Native INT8 KV Cache, Shared-Read `B_q = 8` + Prefix-Split Hit Attention & `OPHTTC02` Top-16 KL+CE Derivation Upgrade
 - **TileKV (`arXiv:2612.12029`) Implementation (`kernels.metal`, `metal_gpu.rs`, `qwen4_gpu.rs`, `qwen4.rs`, `openphoton-serve/src/server.rs`):**
   - **Engine-Native INT8 KV Cache (§3.3):** Replaced FP16 GPU KV (`GpuKvState`) and FP16 disk prefix caches (`OPHTPFX3`) with 32-dim simdgroup-scaled symmetric INT8 (`i8` + 1 `f16` scale per 32-dim group = `8.50 bits/val`, **`1.88×` smaller than FP16**, **`3.76×` smaller than FP32**). Fused quantization directly into `full_attn_qkv_rope_append` (0 extra dispatches, 0 cross-simdgroup barriers) and updated `full_attn_decode_gqa_splitk`, `full_attn_prefill_gpu`, and `OPHTPFX4` (`sys_prefix_cache.bin` & `rolling_prefix_cache.bin`).
