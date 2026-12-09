@@ -383,13 +383,14 @@ fn handle_connection(
         }
         ("GET", "/v1/metrics") => {
             let mut json = metrics.lock().unwrap().to_json();
+            let tilekv_json = "\"tilekv\":{\"format\":\"int8-g32\",\"bits_per_value\":8.5,\"kv_compression_vs_fp16\":1.88,\"kv_compression_vs_fp32\":3.76,\"shared_read_rows_per_pass\":64,\"splitk_hit_attention\":true,\"disk_cache_format\":\"OPHTPFX4-int8-g32\"}";
             if let InferenceBackend::Qwen4Native { engine } = backend {
                 if let Ok(eng) = engine.try_lock() {
                     let (hits, saved) = eng.prefix_cache_stats();
                     if json.ends_with('}') {
                         json.pop();
                         json.push_str(&format!(
-                            ",\"prefix_cache\":{{\"hits\":{hits},\"tokens_saved\":{saved}}}}}"
+                            ",\"prefix_cache\":{{\"hits\":{hits},\"tokens_saved\":{saved}}},{tilekv_json}}}"
                         ));
                     }
                 }
@@ -399,7 +400,7 @@ fn handle_connection(
                     if json.ends_with('}') {
                         json.pop();
                         json.push_str(&format!(
-                            ",\"derived_photon\":true,\"chunk_size\":{},\"prefix_cache\":{{\"hits\":{hits},\"tokens_saved\":{saved}}}}}",
+                            ",\"derived_photon\":true,\"chunk_size\":{},\"prefix_cache\":{{\"hits\":{hits},\"tokens_saved\":{saved}}},{tilekv_json}}}",
                             eng.shell.cfg.chunk_size
                         ));
                     }

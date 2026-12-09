@@ -526,28 +526,42 @@ impl GpuGdnState {
     }
 }
 
-/// Persistent growable Metal GPU KV cache buffers for one `(pass, layer)` Full-Attention block.
-/// Eliminates per-chunk 432 MB Metal buffer allocations and CPU pointer-chasing decode attention!
+/// Persistent growable Metal GPU TileKV Engine-Native INT8 KV cache buffers for one `(pass, layer)`
+/// Full-Attention block (`arXiv:2612.12029` §3.3 + 32-dim simdgroup scaling for Qwen4 outliers).
+/// Stores symmetric INT8 values (`[cap, 512]` `i8`) + 1 `f16` scale per 32-dim group (`[cap, 16]` `f16`,
+/// `8.50 bits/val`), cutting GPU KV cache memory & DRAM bandwidth by 1.88x vs FP16 (3.76x vs FP32)!
 pub struct GpuKvState {
-    pub k_buf: Buffer, // [cap, 512] f16 (2x less KV bandwidth & 2x less KV RAM!)
-    pub v_buf: Buffer, // [cap, 512] f16
+    pub k_buf: Buffer,   // [cap, 512] i8 (TileKV INT8 K)
+    pub v_buf: Buffer,   // [cap, 512] i8 (TileKV INT8 V)
+    pub k_scale: Buffer, // [cap, 16] f16 (8 groups of 32 dims per KV head)
+    pub v_scale: Buffer, // [cap, 16] f16 (8 groups of 32 dims per KV head)
     pub cap: usize,
 }
 
 impl GpuKvState {
     pub const INITIAL_CAP: usize = 1024;
     pub const KV_STRIDE: usize = FULL_KV_HEADS * FULL_HEAD_DIM; // 512
+    pub const SCALE_STRIDE: usize = FULL_KV_HEADS * (FULL_HEAD_DIM / 32); // 16 f16 scales = 32 bytes/tok
 
     pub fn new(gpu: &MetalGpuContext) -> Result<Self, String> {
         let cap = Self::INITIAL_CAP;
-        let bytes = cap * Self::KV_STRIDE * 2;
-        let k_buf = gpu.alloc_shared(bytes)?;
-        let v_buf = gpu.alloc_shared(bytes)?;
-        Ok(Self { k_buf, v_buf, cap })
+        let kv_bytes = cap * Self::KV_STRIDE; // 1 byte per i8 element!
+        let sc_bytes = cap * Self::SCALE_STRIDE * 2; // 2 bytes per f16 scale
+        let k_buf = gpu.alloc_shared(kv_bytes)?;
+        let v_buf = gpu.alloc_shared(kv_bytes)?;
+        let k_scale = gpu.alloc_shared(sc_bytes)?;
+        let v_scale = gpu.alloc_shared(sc_bytes)?;
+        Ok(Self {
+            k_buf,
+            v_buf,
+            k_scale,
+            v_scale,
+            cap,
+        })
     }
 
-    /// Ensures `k_buf` and `v_buf` hold at least `needed` KV entries, preserving `[0..preserve_len]`
-    /// if a resize is needed.
+    /// Ensures `k_buf`/`v_buf` and scale buffers hold at least `needed` KV entries, preserving
+    /// `[0..preserve_len]` if a resize is needed.
     pub fn ensure_capacity(
         &mut self,
         gpu: &MetalGpuContext,
@@ -561,16 +575,23 @@ impl GpuKvState {
         while new_cap < needed {
             new_cap *= 2;
         }
-        let bytes = new_cap * Self::KV_STRIDE * 2;
-        let new_k = gpu.alloc_shared(bytes)?;
-        let new_v = gpu.alloc_shared(bytes)?;
+        let kv_bytes = new_cap * Self::KV_STRIDE;
+        let sc_bytes = new_cap * Self::SCALE_STRIDE * 2;
+        let new_k = gpu.alloc_shared(kv_bytes)?;
+        let new_v = gpu.alloc_shared(kv_bytes)?;
+        let new_ks = gpu.alloc_shared(sc_bytes)?;
+        let new_vs = gpu.alloc_shared(sc_bytes)?;
         if preserve_len > 0 {
-            let copy_bytes = preserve_len.min(self.cap) * Self::KV_STRIDE * 2;
-            MetalGpuContext::copy_bytes(&new_k, &self.k_buf, copy_bytes);
-            MetalGpuContext::copy_bytes(&new_v, &self.v_buf, copy_bytes);
+            let keep = preserve_len.min(self.cap);
+            MetalGpuContext::copy_bytes(&new_k, &self.k_buf, keep * Self::KV_STRIDE);
+            MetalGpuContext::copy_bytes(&new_v, &self.v_buf, keep * Self::KV_STRIDE);
+            MetalGpuContext::copy_bytes(&new_ks, &self.k_scale, keep * Self::SCALE_STRIDE * 2);
+            MetalGpuContext::copy_bytes(&new_vs, &self.v_scale, keep * Self::SCALE_STRIDE * 2);
         }
         self.k_buf = new_k;
         self.v_buf = new_v;
+        self.k_scale = new_ks;
+        self.v_scale = new_vs;
         self.cap = new_cap;
         Ok(())
     }
@@ -716,6 +737,10 @@ pub struct PrefillScratch {
     pub lm_out_idxs: Buffer,
     pub loop_anchor: Buffer,    // [M, 8192]
     pub loop_prev_exit: Buffer, // [M, 8192]
+    /// TileKV §3.2 Split-K Hit Attention scratch (`<= 2 MB` total: `num_splits * M <= 128`).
+    pub attn_part_out: Buffer, // [128, 4096] f32 = 2 MB
+    pub attn_part_m: Buffer,    // [128, 16] f32 = 8 KB
+    pub attn_part_l: Buffer,    // [128, 16] f32 = 8 KB
 }
 
 pub const MAX_LM_BATCH: usize = 64;
@@ -769,6 +794,9 @@ impl PrefillScratch {
             lm_out_idxs: gpu.alloc_shared(MAX_LM_BATCH * 4)?,
             loop_anchor: gpu.alloc_shared(loop_bytes)?,
             loop_prev_exit: gpu.alloc_shared(loop_bytes)?,
+            attn_part_out: gpu.alloc_shared(128 * 4096 * 4)?,
+            attn_part_m: gpu.alloc_shared(128 * 16 * 4)?,
+            attn_part_l: gpu.alloc_shared(128 * 16 * 4)?,
         })
     }
 }

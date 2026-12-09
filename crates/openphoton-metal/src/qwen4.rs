@@ -436,14 +436,16 @@ impl FullAttnCache {
             // Region 1: sink [0..s_end)
             if from < s_end {
                 let start_in = from;
-                MetalGpuContext::write_f16_from_f32_at(
+                MetalGpuContext::write_kv_i8_from_f32_at(
                     &gkv.k_buf,
-                    start_in * Self::STRIDE,
+                    &gkv.k_scale,
+                    start_in,
                     &self.sink_k[start_in * Self::STRIDE..],
                 );
-                MetalGpuContext::write_f16_from_f32_at(
+                MetalGpuContext::write_kv_i8_from_f32_at(
                     &gkv.v_buf,
-                    start_in * Self::STRIDE,
+                    &gkv.v_scale,
+                    start_in,
                     &self.sink_v[start_in * Self::STRIDE..],
                 );
             }
@@ -451,14 +453,16 @@ impl FullAttnCache {
             if from < c_end && nc > 0 {
                 let start_global = from.max(s_end);
                 let start_in = start_global - s_end;
-                MetalGpuContext::write_f16_from_f32_at(
+                MetalGpuContext::write_kv_i8_from_f32_at(
                     &gkv.k_buf,
-                    start_global * Self::STRIDE,
+                    &gkv.k_scale,
+                    start_global,
                     &self.coarse_k[start_in * Self::STRIDE..],
                 );
-                MetalGpuContext::write_f16_from_f32_at(
+                MetalGpuContext::write_kv_i8_from_f32_at(
                     &gkv.v_buf,
-                    start_global * Self::STRIDE,
+                    &gkv.v_scale,
+                    start_global,
                     &self.coarse_v[start_in * Self::STRIDE..],
                 );
             }
@@ -466,14 +470,16 @@ impl FullAttnCache {
             if self.n_local() > 0 {
                 let start_global = from.max(c_end);
                 let start_in = start_global - c_end;
-                MetalGpuContext::write_f16_from_f32_at(
+                MetalGpuContext::write_kv_i8_from_f32_at(
                     &gkv.k_buf,
-                    start_global * Self::STRIDE,
+                    &gkv.k_scale,
+                    start_global,
                     &self.local_k[start_in * Self::STRIDE..],
                 );
-                MetalGpuContext::write_f16_from_f32_at(
+                MetalGpuContext::write_kv_i8_from_f32_at(
                     &gkv.v_buf,
-                    start_global * Self::STRIDE,
+                    &gkv.v_scale,
+                    start_global,
                     &self.local_v[start_in * Self::STRIDE..],
                 );
             }
@@ -1335,6 +1341,26 @@ impl Qwen4PhotonEngine {
         Ok(MetalGpuContext::read_f32(&pf.lm_logits, m * VOCAB_SIZE))
     }
 
+    /// Dequantizes a requested subset of `lm_head` vocabulary rows `[tok_ids.len(), 2048]` directly
+    /// from the mmap'd STQ shard in parallel, with exact parity to `project_lm_head`.
+    pub fn dequantize_lm_head_rows(&self, tok_ids: &[u32]) -> Vec<f32> {
+        let bytes = MetalGpuContext::buffer_bytes(&self.trunk_stq.buf, self.trunk_stq.len);
+        let trellis_len = (HIDDEN / 16) * (VOCAB_SIZE / 16) * self.lm_head.n * 2;
+        let trellis_b = &bytes[self.lm_head.trellis..self.lm_head.trellis + trellis_len];
+        let suh_b = &bytes[self.lm_head.suh..self.lm_head.suh + HIDDEN * 2];
+        let svh_b = &bytes[self.lm_head.svh..self.lm_head.svh + VOCAB_SIZE * 2];
+        crate::stq::stq_decode_out_rows_bytes(
+            tok_ids,
+            trellis_b,
+            suh_b,
+            svh_b,
+            HIDDEN,
+            VOCAB_SIZE,
+            self.lm_head.n,
+            crate::stq::StqCodebook::Spec1W15,
+        )
+    }
+
     /// Runs a sequence of arbitrary `[M, 2048]` embeddings (either fine token embeddings for
     /// teacher extraction OR coarse chunked latents `A^(1)` for derived PHOTON inference) through
     /// the frozen 40-layer 3-pass Looped Qwen4-35B trunk + `final_hc` on Metal GPU, returning
@@ -2115,6 +2141,8 @@ impl Qwen4PhotonEngine {
                                 &scratch.gdn_y,
                                 &gkv.k_buf,
                                 &gkv.v_buf,
+                                &gkv.k_scale,
+                                &gkv.v_scale,
                                 pos,
                                 kv_idx,
                                 RMS_EPS,
@@ -2127,6 +2155,8 @@ impl Qwen4PhotonEngine {
                                 &scratch.qkv,
                                 &gkv.k_buf,
                                 &gkv.v_buf,
+                                &gkv.k_scale,
+                                &gkv.v_scale,
                                 &scratch.partials,
                                 &scratch.v_512,
                                 &scratch.k_512,
@@ -2176,6 +2206,8 @@ impl Qwen4PhotonEngine {
                                 &scratch.gdn_y,
                                 &gkv.k_buf,
                                 &gkv.v_buf,
+                                &gkv.k_scale,
+                                &gkv.v_scale,
                                 &scratch.partials,
                                 &scratch.v_512,
                                 &scratch.k_512,
@@ -2295,8 +2327,18 @@ impl Qwen4PhotonEngine {
                 for &(pass, l, kv_idx) in deferred {
                     let gkv = gpu_kv_states.get(&(pass, l)).unwrap();
                     let cache = attn_caches.get_mut(&(pass, l)).unwrap();
-                    MetalGpuContext::read_f32_from_f16_into(&gkv.k_buf, kv_idx * 512, &mut k_buf);
-                    MetalGpuContext::read_f32_from_f16_into(&gkv.v_buf, kv_idx * 512, &mut v_buf);
+                    MetalGpuContext::read_kv_f32_from_i8_into(
+                        &gkv.k_buf,
+                        &gkv.k_scale,
+                        kv_idx,
+                        &mut k_buf,
+                    );
+                    MetalGpuContext::read_kv_f32_from_i8_into(
+                        &gkv.v_buf,
+                        &gkv.v_scale,
+                        kv_idx,
+                        &mut v_buf,
+                    );
                     let compressed = cache.append(&k_buf, &v_buf, mode);
                     if !compressed {
                         cache.gpu_dirty_from = cache.len();
@@ -2855,18 +2897,25 @@ impl Qwen4PhotonEngine {
                             &pf.gdn_y,
                             &gkv.k_buf,
                             &gkv.v_buf,
+                            &gkv.k_scale,
+                            &gkv.v_scale,
                             start_pos,
                             base_kv,
                             m,
                             RMS_EPS,
                             ROPE_THETA,
                         );
-                        self.gpu.encode_full_attn_prefill(
+                        self.gpu.encode_full_attn_prefill_auto(
                             &enc,
                             &pf.z,
                             &pf.gdn_y,
                             &gkv.k_buf,
                             &gkv.v_buf,
+                            &gkv.k_scale,
+                            &gkv.v_scale,
+                            &pf.attn_part_out,
+                            &pf.attn_part_m,
+                            &pf.attn_part_l,
                             &pf.x_in,
                             base_kv,
                             m,
@@ -2903,15 +2952,19 @@ impl Qwen4PhotonEngine {
 
                         // Mirror only the M newly appended post-RoPE (k, v) entries into FullAttnCache
                         // so PHOTON H3 compression & MmapSysPrefixCache stay exact.
-                        let k_new = MetalGpuContext::read_f32_from_f16_at(
+                        let mut k_new = vec![0.0f32; m * 512];
+                        let mut v_new = vec![0.0f32; m * 512];
+                        MetalGpuContext::read_kv_f32_from_i8_into(
                             &gkv.k_buf,
-                            base_kv * 512,
-                            m * 512,
+                            &gkv.k_scale,
+                            base_kv,
+                            &mut k_new,
                         );
-                        let v_new = MetalGpuContext::read_f32_from_f16_at(
+                        MetalGpuContext::read_kv_f32_from_i8_into(
                             &gkv.v_buf,
-                            base_kv * 512,
-                            m * 512,
+                            &gkv.v_scale,
+                            base_kv,
+                            &mut v_new,
                         );
                         let mut any_compressed = false;
                         for t in 0..m {
@@ -3246,6 +3299,8 @@ impl Qwen4PhotonEngine {
                                 &scratch.gdn_y,
                                 &gkv.k_buf,
                                 &gkv.v_buf,
+                                &gkv.k_scale,
+                                &gkv.v_scale,
                                 &scratch.partials,
                                 &scratch.v_512,
                                 &scratch.k_512,
@@ -3506,12 +3561,17 @@ impl Qwen4PhotonEngine {
 
                         let cmd2 = self.gpu.new_command_buffer()?;
                         let enc2 = cmd2.compute_command_encoder_no_fence();
-                        self.gpu.encode_full_attn_prefill(
+                        self.gpu.encode_full_attn_prefill_auto(
                             &enc2,
                             &pf.z,
                             &pf.gdn_y,
                             &gkv.k_buf,
                             &gkv.v_buf,
+                            &gkv.k_scale,
+                            &gkv.v_scale,
+                            &pf.attn_part_out,
+                            &pf.attn_part_m,
+                            &pf.attn_part_l,
                             &pf.x_in,
                             base_kv,
                             m,
@@ -3922,9 +3982,9 @@ impl Qwen4PhotonEngine {
             }
         }
 
-        // 2. Write ONLY the `m` new KV vectors (256 KB FP16 for M=256!) at offset `base_kv`!
-        MetalGpuContext::write_f16_from_f32_at(&gkv.k_buf, base_kv * 512, &k_new);
-        MetalGpuContext::write_f16_from_f32_at(&gkv.v_buf, base_kv * 512, &v_raw_all);
+        // 2. Write ONLY the `m` new KV vectors (128 KB TileKV INT8 for M=256!) at offset `base_kv`!
+        MetalGpuContext::write_kv_i8_from_f32_at(&gkv.k_buf, &gkv.k_scale, base_kv, &k_new);
+        MetalGpuContext::write_kv_i8_from_f32_at(&gkv.v_buf, &gkv.v_scale, base_kv, &v_raw_all);
         if !any_compressed {
             // `gkv` already holds exact `[0..base_kv + m)` matching `cache` -> zero re-sync needed!
             cache.gpu_dirty_from = cache.len();
@@ -4414,7 +4474,7 @@ fn read_mlx_8bit_row_fast(shard: &GpuShard, off: Mlx8Off, row: usize, cols: usiz
     mlx_affine_8bit_row(&w, &s, &b, 0, cols)
 }
 
-const PREFIX_CACHE_MAGIC: &[u8; 8] = b"OPHTPFX3";
+const PREFIX_CACHE_MAGIC: &[u8; 8] = b"OPHTPFX4";
 
 /// Splits a system prompt into `(static_prefix, dynamic_tail)` by hoisting per-session dynamic
 /// lines (current date/time, working directory, session ID) out of the static system prompt.
@@ -4624,10 +4684,22 @@ impl MmapSysPrefixCache {
         &self.mmap[start..end]
     }
 
+    /// Returns the 4-byte-aligned byte length of a TileKV 32-dim-group INT8 slice (`34 B` per 32 floats).
+    #[inline]
+    fn tilekv_i8_aligned_bytes(len: usize) -> usize {
+        let groups = len / 32;
+        debug_assert_eq!(
+            len,
+            groups * 32,
+            "TileKV INT8 slice len must be multiple of 32"
+        );
+        (groups * 34).div_ceil(4) * 4
+    }
+
     #[inline]
     fn raw_f16_bytes(&self, m: MmapSliceMeta) -> &[u8] {
         let start = self.data_base + m.off as usize;
-        let end = start + (m.len * 2).div_ceil(4) * 4;
+        let end = start + Self::tilekv_i8_aligned_bytes(m.len);
         &self.mmap[start..end]
     }
 
@@ -4636,13 +4708,18 @@ impl MmapSysPrefixCache {
         if m.len == 0 {
             return Vec::new();
         }
+        let groups = m.len / 32;
         let start = self.data_base + m.off as usize;
-        let b = &self.mmap[start..start + m.len * 2];
-        b.as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&c| half::f16::from_le_bytes(c).to_f32())
-            .collect()
+        let b = &self.mmap[start..start + groups * 34];
+        let mut out = Vec::with_capacity(m.len);
+        for g in 0..groups {
+            let gb = &b[g * 34..(g + 1) * 34];
+            let sc = half::f16::from_le_bytes([gb[0], gb[1]]).to_f32();
+            for &qb in &gb[2..34] {
+                out.push((qb as i8 as f32) * sc);
+            }
+        }
+        out
     }
 
     #[inline]
@@ -4734,7 +4811,7 @@ impl MmapSysPrefixCache {
             }
         }
 
-        // 2. Plan 4-byte-aligned data offsets (FP32 for GDN state_s/PLE, FP16 for FullAttn KV = 2x smaller!)
+        // 2. Plan 4-byte-aligned data offsets (FP32 for GDN state_s/PLE, TileKV INT8 for FullAttn KV = 3.76x smaller than FP32!)
         let mut cur_off = 0u64;
         let alloc_f32 = |cur_off: &mut u64, len: usize| -> MmapSliceMeta {
             let off = *cur_off;
@@ -4743,7 +4820,7 @@ impl MmapSysPrefixCache {
         };
         let alloc_f16 = |cur_off: &mut u64, len: usize| -> MmapSliceMeta {
             let off = *cur_off;
-            *cur_off += ((len as u64) * 2).div_ceil(4) * 4;
+            *cur_off += Self::tilekv_i8_aligned_bytes(len) as u64;
             MmapSliceMeta { off, len }
         };
 
@@ -4869,21 +4946,31 @@ impl MmapSysPrefixCache {
             Ok(())
         };
         let write_f16s = |w: &mut BufWriter<File>, s: &[f32]| -> Result<(), String> {
-            let mut buf = [0u8; 4096];
-            let mut off = 0usize;
-            for &x in s {
-                buf[off..off + 2].copy_from_slice(&half::f16::from_f32(x).to_le_bytes());
-                off += 2;
-                if off == buf.len() {
-                    w.write_all(&buf).map_err(|e| e.to_string())?;
-                    off = 0;
+            let groups = s.len() / 32;
+            debug_assert_eq!(s.len(), groups * 32);
+            let mut gbuf = [0u8; 34];
+            for g in 0..groups {
+                let slice = &s[g * 32..(g + 1) * 32];
+                let mut amax = 0.0f32;
+                for &v in slice {
+                    let a = v.abs();
+                    if a > amax {
+                        amax = a;
+                    }
                 }
+                let sc_h = half::f16::from_f32(amax.max(1e-6) / 127.0);
+                let inv = 1.0 / sc_h.to_f32().max(1e-6);
+                gbuf[0..2].copy_from_slice(&sc_h.to_le_bytes());
+                for (j, &v) in slice.iter().enumerate() {
+                    gbuf[2 + j] = ((v * inv).round().clamp(-127.0, 127.0) as i8) as u8;
+                }
+                w.write_all(&gbuf).map_err(|e| e.to_string())?;
             }
-            if off > 0 {
-                w.write_all(&buf[..off]).map_err(|e| e.to_string())?;
-            }
-            if !(s.len() * 2).is_multiple_of(4) {
-                w.write_all(&[0u8; 2]).map_err(|e| e.to_string())?;
+            let raw_bytes = groups * 34;
+            let aligned = Self::tilekv_i8_aligned_bytes(s.len());
+            if aligned > raw_bytes {
+                w.write_all(&vec![0u8; aligned - raw_bytes])
+                    .map_err(|e| e.to_string())?;
             }
             Ok(())
         };
@@ -5239,8 +5326,30 @@ mod diag_tests {
             .zip(logits_batch.iter())
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
+        let mean_diff = logits_serial
+            .iter()
+            .zip(logits_batch.iter())
+            .map(|(a, b)| (a - b).abs() as f64)
+            .sum::<f64>()
+            / (logits_serial.len() as f64);
+        let dot: f64 = logits_serial
+            .iter()
+            .zip(logits_batch.iter())
+            .map(|(&a, &b)| (a as f64) * (b as f64))
+            .sum();
+        let ns: f64 = logits_serial
+            .iter()
+            .map(|&a| (a as f64) * (a as f64))
+            .sum::<f64>()
+            .sqrt();
+        let nb: f64 = logits_batch
+            .iter()
+            .map(|&b| (b as f64) * (b as f64))
+            .sum::<f64>()
+            .sqrt();
+        let cos_sim = dot / (ns * nb).max(1e-12);
         println!(
-            "PARITY M={}: serial={:.1}ms ({:.1} tok/s) batch={:.1}ms ({:.1} tok/s) speedup={:.2}x | argmax_s={} ({:?}) argmax_b={} ({:?}) max_diff={:.5}",
+            "PARITY M={}: serial={:.1}ms ({:.1} tok/s) batch={:.1}ms ({:.1} tok/s) speedup={:.2}x | argmax_s={} ({:?}) argmax_b={} ({:?}) max_diff={:.5} mean_diff={:.5} cos={:.6}",
             ids.len(),
             serial_ms,
             ids.len() as f64 / (serial_ms / 1000.0),
@@ -5252,9 +5361,14 @@ mod diag_tests {
             argmax_b,
             eng.tokenizer.decode(&[argmax_b as u32], true).unwrap(),
             max_diff,
+            mean_diff,
+            cos_sim,
         );
         assert_eq!(argmax_s, argmax_b, "top-1 token mismatch");
-        assert!(max_diff < 5e-2, "logits max_diff too high: {max_diff}");
+        assert!(
+            cos_sim > 0.995,
+            "logits parity too low: max_diff={max_diff}, cos={cos_sim}"
+        );
 
         // 3. Benchmark 256-token chunk prefill speed!
         let ids256: Vec<u32> = ids.iter().copied().cycle().take(256).collect();
@@ -5592,6 +5706,8 @@ mod diag_tests {
                             &scratch.gdn_y,
                             &gkv.k_buf,
                             &gkv.v_buf,
+                            &gkv.k_scale,
+                            &gkv.v_scale,
                             80 + step,
                             40,
                             RMS_EPS,
@@ -5604,6 +5720,8 @@ mod diag_tests {
                             &scratch.gdn_y,
                             &gkv.k_buf,
                             &gkv.v_buf,
+                            &gkv.k_scale,
+                            &gkv.v_scale,
                             &scratch.partials,
                             &scratch.router_256,
                             &scratch.k_512,

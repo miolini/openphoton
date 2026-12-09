@@ -210,6 +210,15 @@ struct FullAttnParams {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct FullAttnSplitKParams {
+    base_kv: u32,
+    m: u32,
+    num_splits: u32,
+    scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct FullAttnDecodeParams {
     kv_len: u32,
     num_splits: u32,
@@ -299,6 +308,8 @@ pub struct MetalGpuContext {
     pub pipe_moe_batch_up_swiglu_down: ComputePipeline,
     pub pipe_mlx_8bit_p32: ComputePipeline,
     pub pipe_full_attn_prefill: ComputePipeline,
+    pub pipe_full_attn_prefill_splitk: ComputePipeline,
+    pub pipe_full_attn_prefill_splitk_red: ComputePipeline,
     pub pipe_full_attn_dec_split: ComputePipeline,
     pub pipe_full_attn_dec_red: ComputePipeline,
     pub pipe_full_attn_dec_red_prerot: ComputePipeline,
@@ -397,6 +408,8 @@ impl MetalGpuContext {
             pipe_moe_batch_up_swiglu_down: load_pipe("moe_batch_up_post_swiglu_down_prerot")?,
             pipe_mlx_8bit_p32: load_pipe("mlx_affine_8bit_prefill32")?,
             pipe_full_attn_prefill: load_pipe("full_attn_prefill_gpu")?,
+            pipe_full_attn_prefill_splitk: load_pipe("full_attn_prefill_splitk")?,
+            pipe_full_attn_prefill_splitk_red: load_pipe("full_attn_prefill_splitk_reduce")?,
             pipe_full_attn_dec_split: load_pipe("full_attn_decode_gqa_splitk")?,
             pipe_full_attn_dec_red: load_pipe("full_attn_decode_gqa_reduce")?,
             pipe_full_attn_dec_red_prerot: load_pipe("full_attn_decode_gqa_reduce_prerot")?,
@@ -631,6 +644,141 @@ impl MetalGpuContext {
             let dst = (buf.contents().add(byte_off)) as *mut u16;
             for (i, &v) in src.iter().enumerate() {
                 dst.add(i).write(half::f16::from_f32(v).to_bits());
+            }
+        }
+    }
+
+    /// Writes raw `i8` bytes starting at `i8_offset` into a shared Metal buffer (zero conversion!).
+    #[allow(unsafe_code)]
+    pub fn write_i8_at(buf: &Buffer, i8_offset: usize, src: &[i8]) {
+        let byte_len = src.len();
+        assert!(i8_offset + byte_len <= buf.length(), "write_i8_at overflow");
+        // SAFETY: `buf` is StorageModeShared with length >= `i8_offset + byte_len` and no concurrent GPU writes.
+        unsafe {
+            let dst = buf.contents().add(i8_offset) as *mut i8;
+            std::ptr::copy_nonoverlapping(src.as_ptr(), dst, byte_len);
+        }
+    }
+
+    /// Reads raw `i8` bytes starting at `i8_offset` from a shared Metal buffer into `dst`.
+    #[allow(unsafe_code)]
+    pub fn read_i8_into(buf: &Buffer, i8_offset: usize, dst: &mut [i8]) {
+        let byte_len = dst.len();
+        assert!(
+            i8_offset + byte_len <= buf.length(),
+            "read_i8_into overflow"
+        );
+        // SAFETY: `buf` is StorageModeShared with length >= `i8_offset + byte_len` and no concurrent GPU writes.
+        unsafe {
+            let src = buf.contents().add(i8_offset) as *const i8;
+            std::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), byte_len);
+        }
+    }
+
+    /// Writes `f32` values starting at `f32_offset` into a shared Metal buffer.
+    #[allow(unsafe_code)]
+    pub fn write_f32_at_elem(buf: &Buffer, f32_offset: usize, src: &[f32]) {
+        let byte_off = f32_offset * std::mem::size_of::<f32>();
+        let byte_len = std::mem::size_of_val(src);
+        assert!(
+            byte_off + byte_len <= buf.length(),
+            "write_f32_at_elem overflow"
+        );
+        // SAFETY: `buf` is StorageModeShared with length >= `byte_off + byte_len` and no concurrent GPU writes.
+        unsafe {
+            let dst = buf.contents().add(byte_off) as *mut f32;
+            std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
+        }
+    }
+
+    /// Reads `f32` values starting at `f32_offset` from a shared Metal buffer into `dst`.
+    #[allow(unsafe_code)]
+    pub fn read_f32_into_at(buf: &Buffer, f32_offset: usize, dst: &mut [f32]) {
+        let byte_off = f32_offset * std::mem::size_of::<f32>();
+        let byte_len = std::mem::size_of_val(dst);
+        assert!(
+            byte_off + byte_len <= buf.length(),
+            "read_f32_into_at overflow"
+        );
+        // SAFETY: `buf` is StorageModeShared with length >= `byte_off + byte_len` and no concurrent GPU writes.
+        unsafe {
+            let src = buf.contents().add(byte_off) as *const f32;
+            std::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len());
+        }
+    }
+
+    /// Quantizes `[n_toks, 2, 256]` f32 KV rows into TileKV Engine-Native INT8 (`i8` + 1 `f16` scale
+    /// per 32-dim group = 16 `f16` scales/token) and writes directly into `(kv_buf, scale_buf)`.
+    #[allow(unsafe_code)]
+    pub fn write_kv_i8_from_f32_at(
+        kv_buf: &Buffer,
+        scale_buf: &Buffer,
+        tok_offset: usize,
+        src: &[f32],
+    ) {
+        let n_toks = src.len() / 512;
+        debug_assert_eq!(src.len(), n_toks * 512);
+        let kv_byte_off = tok_offset * 512;
+        let sc_byte_off = tok_offset * 16 * 2;
+        assert!(kv_byte_off + n_toks * 512 <= kv_buf.length());
+        assert!(sc_byte_off + n_toks * 32 <= scale_buf.length());
+        // SAFETY: `kv_buf` and `scale_buf` are StorageModeShared with sufficient bounds and no concurrent GPU writes.
+        unsafe {
+            let kv_dst = kv_buf.contents().add(kv_byte_off) as *mut i8;
+            let sc_dst = scale_buf.contents().add(sc_byte_off) as *mut u16;
+            for t in 0..n_toks {
+                for g in 0..16 {
+                    let s_off = t * 512 + g * 32;
+                    let slice = &src[s_off..s_off + 32];
+                    let mut amax = 0.0f32;
+                    for &v in slice {
+                        let a = v.abs();
+                        if a > amax {
+                            amax = a;
+                        }
+                    }
+                    let sc_f16 = half::f16::from_f32(amax.max(1e-6) / 127.0);
+                    let sc = sc_f16.to_f32().max(1e-6);
+                    let inv = 1.0 / sc;
+                    sc_dst.add(t * 16 + g).write(sc_f16.to_bits());
+                    let row_dst = kv_dst.add(s_off);
+                    for (j, &v) in slice.iter().enumerate() {
+                        let q = (v * inv).round().clamp(-127.0, 127.0) as i8;
+                        row_dst.add(j).write(q);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reads `n_toks` (`n_toks * 512` elements) from TileKV Engine-Native INT8 GPU buffers
+    /// at token index `tok_idx` and dequantizes into `dst`.
+    #[allow(unsafe_code)]
+    pub fn read_kv_f32_from_i8_into(
+        kv_buf: &Buffer,
+        scale_buf: &Buffer,
+        tok_idx: usize,
+        dst: &mut [f32],
+    ) {
+        let n_toks = dst.len() / 512;
+        debug_assert_eq!(dst.len(), n_toks * 512);
+        let kv_byte_off = tok_idx * 512;
+        let sc_byte_off = tok_idx * 16 * 2;
+        assert!(kv_byte_off + n_toks * 512 <= kv_buf.length());
+        assert!(sc_byte_off + n_toks * 32 <= scale_buf.length());
+        // SAFETY: `kv_buf` and `scale_buf` are StorageModeShared with sufficient bounds and no concurrent GPU writes.
+        unsafe {
+            let kv_src = kv_buf.contents().add(kv_byte_off) as *const i8;
+            let sc_src = scale_buf.contents().add(sc_byte_off) as *const u16;
+            for t in 0..n_toks {
+                for g in 0..16 {
+                    let sc = half::f16::from_bits(sc_src.add(t * 16 + g).read()).to_f32();
+                    let off = t * 512 + g * 32;
+                    let row_src = kv_src.add(off);
+                    for j in 0..32 {
+                        dst[off + j] = (row_src.add(j).read() as f32) * sc;
+                    }
+                }
             }
         }
     }
@@ -3533,7 +3681,8 @@ impl MetalGpuContext {
         );
     }
 
-    /// Encodes GPU FlashAttention (online softmax + causal mask + sigmoid gate) for Full-Attention prefill.
+    /// Encodes GPU FlashAttention (online softmax + causal mask + sigmoid gate) for Full-Attention
+    /// prefill with TileKV §3.3 Engine-Native INT8 KV + factored per-head scales.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_full_attn_prefill(
         &self,
@@ -3542,6 +3691,8 @@ impl MetalGpuContext {
         gate_all_buf: &Buffer,
         k_all_buf: &Buffer,
         v_all_buf: &Buffer,
+        k_scale_buf: &Buffer,
+        v_scale_buf: &Buffer,
         out_all_buf: &Buffer,
         base_kv: usize,
         m: usize,
@@ -3557,24 +3708,157 @@ impl MetalGpuContext {
         enc.set_input_buffer(1, Some(gate_all_buf), 0);
         enc.set_input_buffer(2, Some(k_all_buf), 0);
         enc.set_input_buffer(3, Some(v_all_buf), 0);
-        enc.set_output_buffer(4, Some(out_all_buf), 0);
-        enc.set_bytes(5, &fp);
+        enc.set_input_buffer(4, Some(k_scale_buf), 0);
+        enc.set_input_buffer(5, Some(v_scale_buf), 0);
+        enc.set_output_buffer(6, Some(out_all_buf), 0);
+        enc.set_bytes(7, &fp);
         enc.dispatch_thread_groups(
             MTLSize {
                 width: 2,
-                height: m.div_ceil(4),
+                height: m.div_ceil(8),
                 depth: 1,
             },
             MTLSize {
-                width: 128,
+                width: 256,
                 height: 1,
                 depth: 1,
             },
         );
     }
 
-    /// GQA-Shared Split-K FlashDecoding for single-token `M = 1` full attention:
-    /// 8 Q heads share 1 KV load x `num_splits` (up to 16 splits = 32 TGs across all 19 GPU cores).
+    /// TileKV §3.2 Prefix-Split Shared-Read Hit Attention:
+    /// Automatically splits long cached prefixes (`base_kv >= 512`) across all M2 Pro GPU cores
+    /// whenever `M` is small (`2 * ceil(M / 8) < 24` TGs, e.g. `M = 1..64` interactive hit turns!),
+    /// keeping `num_splits * M <= 128` (`<= 2 MB` scratch) and falling back to single-pass `B_q = 8`
+    /// when `M` already saturates the GPU.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_full_attn_prefill_auto(
+        &self,
+        enc: &ComputeCommandEncoder,
+        q_all_buf: &Buffer,
+        gate_all_buf: &Buffer,
+        k_all_buf: &Buffer,
+        v_all_buf: &Buffer,
+        k_scale_buf: &Buffer,
+        v_scale_buf: &Buffer,
+        part_out_buf: &Buffer,
+        part_m_buf: &Buffer,
+        part_l_buf: &Buffer,
+        out_all_buf: &Buffer,
+        base_kv: usize,
+        m: usize,
+        scale: f32,
+    ) {
+        let base_tgs = 2 * m.div_ceil(8);
+        let max_splits_mem = 128 / m.max(1);
+        let target_splits = 38usize.div_ceil(base_tgs.max(1));
+        let num_splits = target_splits.min(max_splits_mem).min(16);
+        if base_kv >= 512 && num_splits >= 2 {
+            self.encode_full_attn_prefill_splitk(
+                enc,
+                q_all_buf,
+                gate_all_buf,
+                k_all_buf,
+                v_all_buf,
+                k_scale_buf,
+                v_scale_buf,
+                part_out_buf,
+                part_m_buf,
+                part_l_buf,
+                out_all_buf,
+                base_kv,
+                m,
+                num_splits,
+                scale,
+            );
+        } else {
+            self.encode_full_attn_prefill(
+                enc,
+                q_all_buf,
+                gate_all_buf,
+                k_all_buf,
+                v_all_buf,
+                k_scale_buf,
+                v_scale_buf,
+                out_all_buf,
+                base_kv,
+                m,
+                scale,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_full_attn_prefill_splitk(
+        &self,
+        enc: &ComputeCommandEncoder,
+        q_all_buf: &Buffer,
+        gate_all_buf: &Buffer,
+        k_all_buf: &Buffer,
+        v_all_buf: &Buffer,
+        k_scale_buf: &Buffer,
+        v_scale_buf: &Buffer,
+        part_out_buf: &Buffer,
+        part_m_buf: &Buffer,
+        part_l_buf: &Buffer,
+        out_all_buf: &Buffer,
+        base_kv: usize,
+        m: usize,
+        num_splits: usize,
+        scale: f32,
+    ) {
+        let sp = FullAttnSplitKParams {
+            base_kv: base_kv as u32,
+            m: m as u32,
+            num_splits: num_splits as u32,
+            scale,
+        };
+        enc.set_compute_pipeline_state(&self.pipe_full_attn_prefill_splitk);
+        enc.set_input_buffer(0, Some(q_all_buf), 0);
+        enc.set_input_buffer(1, Some(k_all_buf), 0);
+        enc.set_input_buffer(2, Some(v_all_buf), 0);
+        enc.set_input_buffer(3, Some(k_scale_buf), 0);
+        enc.set_input_buffer(4, Some(v_scale_buf), 0);
+        enc.set_output_buffer(5, Some(part_out_buf), 0);
+        enc.set_output_buffer(6, Some(part_m_buf), 0);
+        enc.set_output_buffer(7, Some(part_l_buf), 0);
+        enc.set_bytes(8, &sp);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 2,
+                height: m.div_ceil(8),
+                depth: num_splits,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+
+        enc.set_compute_pipeline_state(&self.pipe_full_attn_prefill_splitk_red);
+        enc.set_input_buffer(0, Some(part_out_buf), 0);
+        enc.set_input_buffer(1, Some(part_m_buf), 0);
+        enc.set_input_buffer(2, Some(part_l_buf), 0);
+        enc.set_input_buffer(3, Some(gate_all_buf), 0);
+        enc.set_output_buffer(4, Some(out_all_buf), 0);
+        enc.set_bytes(5, &sp);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: 16,
+                height: m,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    /// GQA-Shared Split-K FlashDecoding for single-token `M = 1` full attention with TileKV §3.3
+    /// Engine-Native INT8 KV: 8 Q heads share 1 `char4` KV load x `num_splits`.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_full_attn_decode_gqa(
         &self,
@@ -3583,6 +3867,8 @@ impl MetalGpuContext {
         gate_buf: &Buffer,
         k_buf: &Buffer,
         v_buf: &Buffer,
+        k_scale_buf: &Buffer,
+        v_scale_buf: &Buffer,
         part_out_buf: &Buffer,
         part_m_buf: &Buffer,
         part_l_buf: &Buffer,
@@ -3608,10 +3894,12 @@ impl MetalGpuContext {
         enc.set_input_buffer(0, Some(q_buf), 0);
         enc.set_input_buffer(1, Some(k_buf), 0);
         enc.set_input_buffer(2, Some(v_buf), 0);
-        enc.set_output_buffer(3, Some(part_out_buf), 0);
-        enc.set_output_buffer(4, Some(part_m_buf), 0);
-        enc.set_output_buffer(5, Some(part_l_buf), 0);
-        enc.set_bytes(6, &dp);
+        enc.set_input_buffer(3, Some(k_scale_buf), 0);
+        enc.set_input_buffer(4, Some(v_scale_buf), 0);
+        enc.set_output_buffer(5, Some(part_out_buf), 0);
+        enc.set_output_buffer(6, Some(part_m_buf), 0);
+        enc.set_output_buffer(7, Some(part_l_buf), 0);
+        enc.set_bytes(8, &dp);
         enc.dispatch_thread_groups(
             MTLSize {
                 width: 2,
@@ -3646,7 +3934,7 @@ impl MetalGpuContext {
         );
     }
 
-    /// Lock-free `half4` 32-thread Split-K FlashDecoding + fused `o_proj suh*Hadamard128` prerot -> `sc_out_buf`!
+    /// Lock-free `char4` TileKV INT8 32-thread Split-K FlashDecoding + fused `o_proj` prerot!
     #[allow(clippy::too_many_arguments)]
     pub fn encode_full_attn_decode_gqa_fused_prerot(
         &self,
@@ -3655,6 +3943,8 @@ impl MetalGpuContext {
         gate_buf: &Buffer,
         k_buf: &Buffer,
         v_buf: &Buffer,
+        k_scale_buf: &Buffer,
+        v_scale_buf: &Buffer,
         part_out_buf: &Buffer,
         part_m_buf: &Buffer,
         part_l_buf: &Buffer,
@@ -3682,10 +3972,12 @@ impl MetalGpuContext {
         enc.set_input_buffer(0, Some(q_buf), 0);
         enc.set_input_buffer(1, Some(k_buf), 0);
         enc.set_input_buffer(2, Some(v_buf), 0);
-        enc.set_output_buffer(3, Some(part_out_buf), 0);
-        enc.set_output_buffer(4, Some(part_m_buf), 0);
-        enc.set_output_buffer(5, Some(part_l_buf), 0);
-        enc.set_bytes(6, &dp);
+        enc.set_input_buffer(3, Some(k_scale_buf), 0);
+        enc.set_input_buffer(4, Some(v_scale_buf), 0);
+        enc.set_output_buffer(5, Some(part_out_buf), 0);
+        enc.set_output_buffer(6, Some(part_m_buf), 0);
+        enc.set_output_buffer(7, Some(part_l_buf), 0);
+        enc.set_bytes(8, &dp);
         enc.dispatch_thread_groups(
             MTLSize {
                 width: 2,
@@ -4181,6 +4473,8 @@ impl MetalGpuContext {
         gate_out_buf: &Buffer,
         k_cache_buf: &Buffer,
         v_cache_buf: &Buffer,
+        k_scale_buf: &Buffer,
+        v_scale_buf: &Buffer,
         start_pos: usize,
         base_kv: usize,
         m: usize,
@@ -4204,7 +4498,9 @@ impl MetalGpuContext {
         enc.set_output_buffer(6, Some(gate_out_buf), 0);
         enc.set_output_buffer(7, Some(k_cache_buf), 0);
         enc.set_output_buffer(8, Some(v_cache_buf), 0);
-        enc.set_bytes(9, &pp);
+        enc.set_output_buffer(9, Some(k_scale_buf), 0);
+        enc.set_output_buffer(10, Some(v_scale_buf), 0);
+        enc.set_bytes(11, &pp);
         enc.dispatch_thread_groups(
             MTLSize {
                 width: 18,
@@ -4233,6 +4529,8 @@ impl MetalGpuContext {
         gate_out_buf: &Buffer,
         k_cache_buf: &Buffer,
         v_cache_buf: &Buffer,
+        k_scale_buf: &Buffer,
+        v_scale_buf: &Buffer,
         pos: usize,
         kv_idx: usize,
         eps: f32,
@@ -4256,7 +4554,9 @@ impl MetalGpuContext {
         enc.set_output_buffer(6, Some(gate_out_buf), 0);
         enc.set_output_buffer(7, Some(k_cache_buf), 0);
         enc.set_output_buffer(8, Some(v_cache_buf), 0);
-        enc.set_bytes(9, &pp);
+        enc.set_output_buffer(9, Some(k_scale_buf), 0);
+        enc.set_output_buffer(10, Some(v_scale_buf), 0);
+        enc.set_bytes(11, &pp);
         enc.dispatch_thread_groups(
             MTLSize {
                 width: 18,
@@ -4856,5 +5156,250 @@ mod tests {
             max_s_diff < 1e-4,
             "chunked GDN state_s mismatch vs seq: max_diff={max_s_diff}"
         );
+    }
+
+    #[test]
+    fn metal_tilekv_int8_attn_matches_cpu_ref() {
+        let gpu = MetalGpuContext::new().expect("Metal GPU required");
+        let mut seed: u64 = 0x51a7_cafe_1234_5678;
+        let mut next_f = || -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let u = ((seed >> 33) as f32) / ((1u64 << 31) as f32);
+            u * 2.0 - 1.0
+        };
+
+        let base_kv = 40usize;
+        let m = 27usize;
+        let total_kv = base_kv + m;
+        let scale = 1.0f32 / (256.0f32).sqrt();
+
+        let q_host: Vec<f32> = (0..m * 4096).map(|_| next_f() * 0.5).collect();
+        let g_host: Vec<f32> = (0..m * 4096).map(|_| next_f()).collect();
+        let k_f32: Vec<f32> = (0..total_kv * 512).map(|_| next_f() * 1.5).collect();
+        let v_f32: Vec<f32> = (0..total_kv * 512).map(|_| next_f() * 1.5).collect();
+
+        let q_buf = gpu.alloc_shared(m * 4096 * 4).unwrap();
+        let g_buf = gpu.alloc_shared(m * 4096 * 4).unwrap();
+        let k_buf = gpu.alloc_shared(total_kv * 512).unwrap();
+        let v_buf = gpu.alloc_shared(total_kv * 512).unwrap();
+        let ks_buf = gpu.alloc_shared(total_kv * 32).unwrap();
+        let vs_buf = gpu.alloc_shared(total_kv * 32).unwrap();
+        let out_pf = gpu.alloc_shared(m * 4096 * 4).unwrap();
+        MetalGpuContext::write_f32(&q_buf, &q_host);
+        MetalGpuContext::write_f32(&g_buf, &g_host);
+        MetalGpuContext::write_kv_i8_from_f32_at(&k_buf, &ks_buf, 0, &k_f32);
+        MetalGpuContext::write_kv_i8_from_f32_at(&v_buf, &vs_buf, 0, &v_f32);
+
+        // Run batched prefill kernel
+        let cmd = gpu.new_command_buffer().unwrap();
+        let enc = cmd.compute_command_encoder_no_fence();
+        gpu.encode_full_attn_prefill(
+            &enc, &q_buf, &g_buf, &k_buf, &v_buf, &ks_buf, &vs_buf, &out_pf, base_kv, m, scale,
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+        let pf_out = MetalGpuContext::read_f32(&out_pf, m * 4096);
+
+        // Run single-token decode kernel for last token (tok = m - 1, kv_len = total_kv)
+        let q1 = gpu.alloc_shared(4096 * 4).unwrap();
+        let g1 = gpu.alloc_shared(4096 * 4).unwrap();
+        let part_out = gpu.alloc_shared(32 * 4096 * 4).unwrap();
+        let part_m = gpu.alloc_shared(32 * 16 * 4).unwrap();
+        let part_l = gpu.alloc_shared(32 * 16 * 4).unwrap();
+        let out_dec = gpu.alloc_shared(4096 * 4).unwrap();
+        MetalGpuContext::write_f32(&q1, &q_host[(m - 1) * 4096..]);
+        MetalGpuContext::write_f32(&g1, &g_host[(m - 1) * 4096..]);
+        let cmd2 = gpu.new_command_buffer().unwrap();
+        let enc2 = cmd2.compute_command_encoder_no_fence();
+        gpu.encode_full_attn_decode_gqa(
+            &enc2, &q1, &g1, &k_buf, &v_buf, &ks_buf, &vs_buf, &part_out, &part_m, &part_l,
+            &out_dec, total_kv, scale,
+        );
+        enc2.end_encoding();
+        cmd2.commit();
+        cmd2.wait_until_completed();
+        let dec_out = MetalGpuContext::read_f32(&out_dec, 4096);
+
+        let max_pf_vs_dec = pf_out[(m - 1) * 4096..]
+            .iter()
+            .zip(dec_out.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_pf_vs_dec < 1e-4,
+            "TileKV INT8 prefill vs decode mismatch: max_diff={max_pf_vs_dec}"
+        );
+
+        // Also verify num_splits = 1 (base_kv = 0, m = 27) + full_attn_qkv_rope_append parity
+        let q_buf2 = gpu.alloc_shared(m * 4096 * 4).unwrap();
+        let g_buf2 = gpu.alloc_shared(m * 4096 * 4).unwrap();
+        let out_pf2 = gpu.alloc_shared(m * 4096 * 4).unwrap();
+        MetalGpuContext::write_f32(&q_buf2, &q_host);
+        MetalGpuContext::write_f32(&g_buf2, &g_host);
+        let cmd3 = gpu.new_command_buffer().unwrap();
+        let enc3 = cmd3.compute_command_encoder_no_fence();
+        gpu.encode_full_attn_prefill(
+            &enc3, &q_buf2, &g_buf2, &k_buf, &v_buf, &ks_buf, &vs_buf, &out_pf2, 0, m, scale,
+        );
+        enc3.end_encoding();
+        cmd3.commit();
+        cmd3.wait_until_completed();
+        let pf2_out = MetalGpuContext::read_f32(&out_pf2, m * 4096);
+
+        let cmd4 = gpu.new_command_buffer().unwrap();
+        let enc4 = cmd4.compute_command_encoder_no_fence();
+        gpu.encode_full_attn_decode_gqa(
+            &enc4, &q1, &g1, &k_buf, &v_buf, &ks_buf, &vs_buf, &part_out, &part_m, &part_l,
+            &out_dec, m, scale,
+        );
+        enc4.end_encoding();
+        cmd4.commit();
+        cmd4.wait_until_completed();
+        let dec2_out = MetalGpuContext::read_f32(&out_dec, 4096);
+        let max_sp1 = pf2_out[(m - 1) * 4096..]
+            .iter()
+            .zip(dec2_out.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_sp1 < 1e-4,
+            "TileKV INT8 prefill vs decode (num_splits=1) mismatch: max_diff={max_sp1}"
+        );
+
+        // Also verify TileKV §3.2 Prefix-Split Hit Attention (base_kv = 2048, m = 16, num_splits = 8)
+        let h_base = 2048usize;
+        let h_m = 16usize;
+        let h_tot = h_base + h_m;
+        let h_q: Vec<f32> = (0..h_m * 4096).map(|_| next_f() * 0.5).collect();
+        let h_g: Vec<f32> = (0..h_m * 4096).map(|_| next_f()).collect();
+        let h_k: Vec<f32> = (0..h_tot * 512).map(|_| next_f() * 1.5).collect();
+        let h_v: Vec<f32> = (0..h_tot * 512).map(|_| next_f() * 1.5).collect();
+        let hq_buf = gpu.alloc_shared(h_m * 4096 * 4).unwrap();
+        let hg_buf = gpu.alloc_shared(h_m * 4096 * 4).unwrap();
+        let hk_buf = gpu.alloc_shared(h_tot * 512).unwrap();
+        let hv_buf = gpu.alloc_shared(h_tot * 512).unwrap();
+        let hks_buf = gpu.alloc_shared(h_tot * 32).unwrap();
+        let hvs_buf = gpu.alloc_shared(h_tot * 32).unwrap();
+        let h_po = gpu.alloc_shared(128 * 4096 * 4).unwrap();
+        let h_pm = gpu.alloc_shared(128 * 16 * 4).unwrap();
+        let h_pl = gpu.alloc_shared(128 * 16 * 4).unwrap();
+        let h_out_ref = gpu.alloc_shared(h_m * 4096 * 4).unwrap();
+        let h_out_sp = gpu.alloc_shared(h_m * 4096 * 4).unwrap();
+        MetalGpuContext::write_f32(&hq_buf, &h_q);
+        MetalGpuContext::write_f32(&hg_buf, &h_g);
+        MetalGpuContext::write_kv_i8_from_f32_at(&hk_buf, &hks_buf, 0, &h_k);
+        MetalGpuContext::write_kv_i8_from_f32_at(&hv_buf, &hvs_buf, 0, &h_v);
+
+        let c_ref = gpu.new_command_buffer().unwrap();
+        let e_ref = c_ref.compute_command_encoder_no_fence();
+        gpu.encode_full_attn_prefill(
+            &e_ref, &hq_buf, &hg_buf, &hk_buf, &hv_buf, &hks_buf, &hvs_buf, &h_out_ref, h_base,
+            h_m, scale,
+        );
+        e_ref.end_encoding();
+        c_ref.commit();
+        c_ref.wait_until_completed();
+
+        let c_sp = gpu.new_command_buffer().unwrap();
+        let e_sp = c_sp.compute_command_encoder_no_fence();
+        gpu.encode_full_attn_prefill_auto(
+            &e_sp, &hq_buf, &hg_buf, &hk_buf, &hv_buf, &hks_buf, &hvs_buf, &h_po, &h_pm, &h_pl,
+            &h_out_sp, h_base, h_m, scale,
+        );
+        e_sp.end_encoding();
+        c_sp.commit();
+        c_sp.wait_until_completed();
+
+        let ref_v = MetalGpuContext::read_f32(&h_out_ref, h_m * 4096);
+        let sp_v = MetalGpuContext::read_f32(&h_out_sp, h_m * 4096);
+        let max_hit_diff = ref_v
+            .iter()
+            .zip(sp_v.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_hit_diff < 1e-4,
+            "TileKV Split-K Hit Attention mismatch vs single-pass: max_diff={max_hit_diff}"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_tilekv_hit_attention() {
+        let gpu = MetalGpuContext::new().expect("Metal GPU required");
+        let base_kv = 12_288usize;
+        let max_m = 64usize;
+        let tot = base_kv + max_m;
+        let scale = 1.0f32 / (256.0f32).sqrt();
+        let q_buf = gpu.alloc_shared(max_m * 4096 * 4).unwrap();
+        let g_buf = gpu.alloc_shared(max_m * 4096 * 4).unwrap();
+        let k_buf = gpu.alloc_shared(tot * 512).unwrap();
+        let v_buf = gpu.alloc_shared(tot * 512).unwrap();
+        let ks_buf = gpu.alloc_shared(tot * 32).unwrap();
+        let vs_buf = gpu.alloc_shared(tot * 32).unwrap();
+        let po = gpu.alloc_shared(128 * 4096 * 4).unwrap();
+        let pm = gpu.alloc_shared(128 * 16 * 4).unwrap();
+        let pl = gpu.alloc_shared(128 * 16 * 4).unwrap();
+        let out_buf = gpu.alloc_shared(max_m * 4096 * 4).unwrap();
+
+        for &m in &[8usize, 16, 32, 64] {
+            // Warmup
+            for _ in 0..3 {
+                let c = gpu.new_command_buffer().unwrap();
+                let e = c.compute_command_encoder_no_fence();
+                gpu.encode_full_attn_prefill(
+                    &e, &q_buf, &g_buf, &k_buf, &v_buf, &ks_buf, &vs_buf, &out_buf, base_kv, m,
+                    scale,
+                );
+                e.end_encoding();
+                c.commit();
+                c.wait_until_completed();
+            }
+            let iters = 20usize;
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                let c = gpu.new_command_buffer().unwrap();
+                let e = c.compute_command_encoder_no_fence();
+                gpu.encode_full_attn_prefill(
+                    &e, &q_buf, &g_buf, &k_buf, &v_buf, &ks_buf, &vs_buf, &out_buf, base_kv, m,
+                    scale,
+                );
+                e.end_encoding();
+                c.commit();
+                c.wait_until_completed();
+            }
+            let ms_single = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+
+            for _ in 0..3 {
+                let c = gpu.new_command_buffer().unwrap();
+                let e = c.compute_command_encoder_no_fence();
+                gpu.encode_full_attn_prefill_auto(
+                    &e, &q_buf, &g_buf, &k_buf, &v_buf, &ks_buf, &vs_buf, &po, &pm, &pl, &out_buf,
+                    base_kv, m, scale,
+                );
+                e.end_encoding();
+                c.commit();
+                c.wait_until_completed();
+            }
+            let t1 = std::time::Instant::now();
+            for _ in 0..iters {
+                let c = gpu.new_command_buffer().unwrap();
+                let e = c.compute_command_encoder_no_fence();
+                gpu.encode_full_attn_prefill_auto(
+                    &e, &q_buf, &g_buf, &k_buf, &v_buf, &ks_buf, &vs_buf, &po, &pm, &pl, &out_buf,
+                    base_kv, m, scale,
+                );
+                e.end_encoding();
+                c.commit();
+                c.wait_until_completed();
+            }
+            let ms_split = t1.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+            println!(
+                "TILEKV HIT (base_kv={base_kv}, M={m:2}): single_pass={ms_single:.3}ms | splitk_auto={ms_split:.3}ms | speedup={:.2}x (10L saved={:.1}ms)",
+                ms_single / ms_split,
+                (ms_single - ms_split) * 10.0,
+            );
+        }
     }
 }

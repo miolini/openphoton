@@ -583,6 +583,119 @@ pub fn stq_decode_dense(
     dst
 }
 
+/// Decodes a requested subset of output columns `out_ids` (`0 <= id < out_dim`) directly from
+/// safetensors byte slices into a compact `[out_ids.len(), in_dim]` f32 matrix (row `k` is the
+/// exact weight vector `W[:, out_ids[k]]` so `dot(x, row_k) == stq_matvec_bytes(x)[out_ids[k]]`).
+///
+/// Only the distinct `HAD_DIM`-sized output blocks containing `out_ids` are decoded, in parallel.
+#[allow(clippy::too_many_arguments)]
+pub fn stq_decode_out_rows_bytes(
+    out_ids: &[u32],
+    trellis_bytes: &[u8],
+    suh_bytes: &[u8],
+    svh_bytes: &[u8],
+    in_dim: usize,
+    out_dim: usize,
+    n: usize,
+    codebook: StqCodebook,
+) -> Vec<f32> {
+    if out_ids.is_empty() {
+        return Vec::new();
+    }
+    let it = in_dim / TILE;
+    let ot = out_dim / TILE;
+    let tile_bytes = n * 2;
+    let suh: Vec<f32> = (0..in_dim)
+        .map(|i| {
+            f16::from_bits(u16::from_le_bytes([suh_bytes[i * 2], suh_bytes[i * 2 + 1]])).to_f32()
+        })
+        .collect();
+
+    // Group requested output indices by their independent 128-column Hadamard block.
+    let mut block_map: std::collections::BTreeMap<usize, Vec<(usize, usize)>> =
+        std::collections::BTreeMap::new();
+    for (req_idx, &oid_u32) in out_ids.iter().enumerate() {
+        let oid = oid_u32 as usize;
+        debug_assert!(oid < out_dim, "out_id {oid} >= out_dim {out_dim}");
+        block_map
+            .entry(oid / HAD_DIM)
+            .or_default()
+            .push((req_idx, oid % HAD_DIM));
+    }
+    let blocks: Vec<(usize, Vec<(usize, usize)>)> = block_map.into_iter().collect();
+
+    let decoded_blocks: Vec<Vec<(usize, Vec<f32>)>> = blocks
+        .into_par_iter()
+        .map(|(ob, reqs)| {
+            // Decode [in_dim, HAD_DIM] for output block `ob`
+            let mut blk = vec![0.0f32; in_dim * HAD_DIM];
+            let mut tile = [0.0f32; TILE_VALUES];
+            for tn_rel in 0..(HAD_DIM / TILE) {
+                let tn = ob * (HAD_DIM / TILE) + tn_rel;
+                for tk in 0..it {
+                    let off = (tk * ot + tn) * tile_bytes;
+                    decode_tile_bytes(
+                        &trellis_bytes[off..off + tile_bytes],
+                        n,
+                        codebook,
+                        &mut tile,
+                    );
+                    for r in 0..TILE {
+                        let dst_row = (tk * TILE + r) * HAD_DIM + tn_rel * TILE;
+                        blk[dst_row..dst_row + TILE]
+                            .copy_from_slice(&tile[r * TILE..(r + 1) * TILE]);
+                    }
+                }
+            }
+            // Input-side Hadamard-128 per column
+            let mut col = [0.0f32; HAD_DIM];
+            for b in (0..in_dim).step_by(HAD_DIM) {
+                for j in 0..HAD_DIM {
+                    for i in 0..HAD_DIM {
+                        col[i] = blk[(b + i) * HAD_DIM + j];
+                    }
+                    hadamard128(&mut col);
+                    for i in 0..HAD_DIM {
+                        blk[(b + i) * HAD_DIM + j] = col[i];
+                    }
+                }
+            }
+            // Output-side Hadamard-128 per row + suh/svh scaling
+            let mut svh_blk = [0.0f32; HAD_DIM];
+            for (j, sv) in svh_blk.iter_mut().enumerate() {
+                let b_idx = (ob * HAD_DIM + j) * 2;
+                *sv = f16::from_bits(u16::from_le_bytes([svh_bytes[b_idx], svh_bytes[b_idx + 1]]))
+                    .to_f32();
+            }
+            for (i, &su) in suh.iter().enumerate() {
+                let row = &mut blk[i * HAD_DIM..(i + 1) * HAD_DIM];
+                hadamard128(row);
+                for j in 0..HAD_DIM {
+                    row[j] *= su * svh_blk[j];
+                }
+            }
+            // Extract only the requested columns into contiguous [in_dim] rows
+            reqs.into_iter()
+                .map(|(req_idx, j_rel)| {
+                    let mut w_row = vec![0.0f32; in_dim];
+                    for i in 0..in_dim {
+                        w_row[i] = blk[i * HAD_DIM + j_rel];
+                    }
+                    (req_idx, w_row)
+                })
+                .collect()
+        })
+        .collect();
+
+    let mut out = vec![0.0f32; out_ids.len() * in_dim];
+    for group in decoded_blocks {
+        for (req_idx, w_row) in group {
+            out[req_idx * in_dim..(req_idx + 1) * in_dim].copy_from_slice(&w_row);
+        }
+    }
+    out
+}
+
 /// Dequantizes a single row of an MLX 8-bit affine quantized matrix (`group_size = 64`):
 /// `w_u32: [rows, cols/4]`, `scales_bf16: [rows, cols/64]`, `biases_bf16: [rows, cols/64]`.
 pub fn mlx_affine_8bit_row(
@@ -712,6 +825,58 @@ mod tests {
             for (a, b) in y_stream.iter().zip(y_ref.iter()) {
                 assert!((a - b).abs() < 1e-4, "mismatch {a} vs {b} for {cb:?}");
             }
+        }
+    }
+
+    #[test]
+    fn stq_decode_out_rows_matches_matvec() {
+        let mut rng = Rng::seed_from_u64(99);
+        let in_dim = 256;
+        let out_dim = 256;
+        let n = 48;
+        let trellis: Vec<u16> = (0..(in_dim / 16) * (out_dim / 16) * n)
+            .map(|_| rng.next_u64() as u16)
+            .collect();
+        let suh: Vec<u16> = (0..in_dim)
+            .map(|_| f16::from_f32(rng.next_normal() * 0.05).to_bits())
+            .collect();
+        let svh: Vec<u16> = (0..out_dim)
+            .map(|_| f16::from_f32(rng.next_normal() * 0.5).to_bits())
+            .collect();
+        let trellis_b: Vec<u8> = trellis.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let suh_b: Vec<u8> = suh.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let svh_b: Vec<u8> = svh.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let x: Vec<f32> = (0..in_dim).map(|_| rng.next_normal()).collect();
+
+        let y_full = stq_matvec_bytes(
+            &x,
+            &trellis_b,
+            &suh_b,
+            &svh_b,
+            in_dim,
+            out_dim,
+            n,
+            StqCodebook::Spec1W15,
+        );
+        let req = [0u32, 7, 127, 128, 199, 255];
+        let rows = stq_decode_out_rows_bytes(
+            &req,
+            &trellis_b,
+            &suh_b,
+            &svh_b,
+            in_dim,
+            out_dim,
+            n,
+            StqCodebook::Spec1W15,
+        );
+        for (ri, &oid) in req.iter().enumerate() {
+            let row = &rows[ri * in_dim..(ri + 1) * in_dim];
+            let dot: f32 = x.iter().zip(row.iter()).map(|(a, b)| a * b).sum();
+            assert!(
+                (dot - y_full[oid as usize]).abs() < 1e-4,
+                "row {oid} mismatch: {dot} vs {}",
+                y_full[oid as usize]
+            );
         }
     }
 }

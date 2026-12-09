@@ -5,6 +5,7 @@
 //! (~50-100x faster than single-threaded CPU autograd), exporting exact `PhotonShell` weights
 //! (`photon_config.json` + `photon_shell.safetensors`) compatible with `FastPhotonShell`.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
@@ -13,23 +14,68 @@ use std::time::Instant;
 use candle_core::{DType, Device, IndexOp, Tensor as CTensor, Var, D};
 use candle_nn::{AdamW, Optimizer, ParamsAdamW};
 use openphoton_core::Rng;
+use rayon::prelude::*;
 
 use crate::engine::ExecutionMode;
 use crate::photon_derived::{DistillReport, PhotonShell, PhotonShellConfig};
 use crate::qwen4::Qwen4PhotonEngine;
+use crate::qwen4_gpu::{MAX_LM_BATCH, VOCAB_SIZE};
 
-const TEACHER_CACHE_MAGIC: &[u8; 8] = b"OPHTTC01";
+const TEACHER_CACHE_MAGIC: &[u8; 8] = b"OPHTTC02";
+const TOPK_LOGITS: usize = 16;
 
-/// Cached teacher-extracted sequence for instant Phase B training restarts.
+/// Extracts exact Top-K `(token_id, logit)` pairs from a `[VOCAB_SIZE]` logit row in O(V).
+#[inline]
+fn extract_topk_row(row: &[f32]) -> ([u32; TOPK_LOGITS], [f32; TOPK_LOGITS]) {
+    let mut ids = [0u32; TOPK_LOGITS];
+    let mut vals = [f32::NEG_INFINITY; TOPK_LOGITS];
+    let mut min_val = f32::NEG_INFINITY;
+    let mut min_pos = 0usize;
+    for (idx, &v) in row.iter().enumerate() {
+        if v > min_val {
+            vals[min_pos] = v;
+            ids[min_pos] = idx as u32;
+            min_val = vals[0];
+            min_pos = 0;
+            for (k, &vk) in vals.iter().enumerate().skip(1) {
+                if vk < min_val {
+                    min_val = vk;
+                    min_pos = k;
+                }
+            }
+        }
+    }
+    // Sort descending by logit so slot 0 is exact argmax (top-1 teacher token).
+    let mut order = [0usize; TOPK_LOGITS];
+    for (i, o) in order.iter_mut().enumerate() {
+        *o = i;
+    }
+    order.sort_by(|&a, &b| {
+        vals[b]
+            .partial_cmp(&vals[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut s_ids = [0u32; TOPK_LOGITS];
+    let mut s_vals = [0.0f32; TOPK_LOGITS];
+    for (dst, &src) in order.iter().enumerate() {
+        s_ids[dst] = ids[src];
+        s_vals[dst] = vals[src];
+    }
+    (s_ids, s_vals)
+}
+
+/// Cached teacher-extracted sequence for instant Phase B training restarts (`OPHTTC02`).
 pub struct CachedTeacherSeq {
-    pub fine_embs: Vec<f32>, // [n_chunks * C_1, D]
-    pub teacher_h: Vec<f32>, // [n_chunks * C_1, D]
-    pub coarse_y: Vec<f32>,  // [n_chunks, D]
-    pub coarse_a: Vec<f32>,  // [n_chunks, D]
+    pub fine_embs: Vec<f32>,   // [n_chunks * C_1, D]
+    pub teacher_h: Vec<f32>,   // [n_chunks * C_1, D]
+    pub coarse_y: Vec<f32>,    // [n_chunks, D]
+    pub coarse_a: Vec<f32>,    // [n_chunks, D]
+    pub topk_ids: Vec<u32>,    // [n_chunks * C_1 * TOPK_LOGITS]
+    pub topk_logits: Vec<f32>, // [n_chunks * C_1 * TOPK_LOGITS]
     pub n_chunks: usize,
 }
 
-/// Persistent binary teacher cache (`OPHTTC01`).
+/// Persistent binary teacher cache (`OPHTTC02`).
 pub struct TeacherChunkCache {
     pub chunk_size: usize,
     pub hidden_dim: usize,
@@ -55,8 +101,26 @@ impl TeacherChunkCache {
             .map_err(|e| e.to_string())?;
         w.write_all(&(self.seqs.len() as u64).to_le_bytes())
             .map_err(|e| e.to_string())?;
+        w.write_all(&(TOPK_LOGITS as u64).to_le_bytes())
+            .map_err(|e| e.to_string())?;
 
         let write_f32s = |w: &mut BufWriter<File>, s: &[f32]| -> Result<(), String> {
+            let mut buf = [0u8; 4096];
+            let mut off = 0usize;
+            for &x in s {
+                buf[off..off + 4].copy_from_slice(&x.to_le_bytes());
+                off += 4;
+                if off == buf.len() {
+                    w.write_all(&buf).map_err(|e| e.to_string())?;
+                    off = 0;
+                }
+            }
+            if off > 0 {
+                w.write_all(&buf[..off]).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        };
+        let write_u32s = |w: &mut BufWriter<File>, s: &[u32]| -> Result<(), String> {
             let mut buf = [0u8; 4096];
             let mut off = 0usize;
             for &x in s {
@@ -80,6 +144,8 @@ impl TeacherChunkCache {
             write_f32s(&mut w, &seq.teacher_h)?;
             write_f32s(&mut w, &seq.coarse_y)?;
             write_f32s(&mut w, &seq.coarse_a)?;
+            write_u32s(&mut w, &seq.topk_ids)?;
+            write_f32s(&mut w, &seq.topk_logits)?;
         }
         w.flush().map_err(|e| e.to_string())?;
         drop(w);
@@ -92,7 +158,9 @@ impl TeacherChunkCache {
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic).map_err(|e| e.to_string())?;
         if &magic != TEACHER_CACHE_MAGIC {
-            return Err("invalid teacher cache magic".to_string());
+            return Err(
+                "teacher cache version mismatch (expected OPHTTC02 with top-k logits)".to_string(),
+            );
         }
         let read_u64 = |r: &mut BufReader<File>| -> Result<u64, String> {
             let mut b = [0u8; 8];
@@ -108,6 +176,12 @@ impl TeacherChunkCache {
         }
         let total_tokens = read_u64(&mut r)? as usize;
         let n_seqs = read_u64(&mut r)? as usize;
+        let topk = read_u64(&mut r)? as usize;
+        if topk != TOPK_LOGITS {
+            return Err(format!(
+                "teacher cache topk={topk} != expected {TOPK_LOGITS}"
+            ));
+        }
 
         let read_f32s = |r: &mut BufReader<File>, n: usize| -> Result<Vec<f32>, String> {
             let mut raw = vec![0u8; n * 4];
@@ -118,19 +192,33 @@ impl TeacherChunkCache {
             }
             Ok(out)
         };
+        let read_u32s = |r: &mut BufReader<File>, n: usize| -> Result<Vec<u32>, String> {
+            let mut raw = vec![0u8; n * 4];
+            r.read_exact(&mut raw).map_err(|e| e.to_string())?;
+            let mut out = Vec::with_capacity(n);
+            for &ch in raw.as_chunks::<4>().0 {
+                out.push(u32::from_le_bytes(ch));
+            }
+            Ok(out)
+        };
 
         let mut seqs = Vec::with_capacity(n_seqs);
         for _ in 0..n_seqs {
             let n_chunks = read_u64(&mut r)? as usize;
-            let fine_embs = read_f32s(&mut r, n_chunks * chunk_size * hidden_dim)?;
-            let teacher_h = read_f32s(&mut r, n_chunks * chunk_size * hidden_dim)?;
+            let n_toks = n_chunks * chunk_size;
+            let fine_embs = read_f32s(&mut r, n_toks * hidden_dim)?;
+            let teacher_h = read_f32s(&mut r, n_toks * hidden_dim)?;
             let coarse_y = read_f32s(&mut r, n_chunks * hidden_dim)?;
             let coarse_a = read_f32s(&mut r, n_chunks * hidden_dim)?;
+            let topk_ids = read_u32s(&mut r, n_toks * TOPK_LOGITS)?;
+            let topk_logits = read_f32s(&mut r, n_toks * TOPK_LOGITS)?;
             seqs.push(CachedTeacherSeq {
                 fine_embs,
                 teacher_h,
                 coarse_y,
                 coarse_a,
+                topk_ids,
+                topk_logits,
                 n_chunks,
             });
         }
@@ -574,6 +662,28 @@ pub fn distill_qwen4_to_photon_gpu<P: AsRef<Path>>(
                 let teacher_h =
                     teacher.forward_embeddings_hidden(&fine_embs, Some(ids), mode, &mut st_t)?;
 
+                // Extract exact Top-16 teacher logits per token via batched Metal GPU STQ lm_head
+                let mut topk_ids = vec![0u32; usable * TOPK_LOGITS];
+                let mut topk_logits = vec![0.0f32; usable * TOPK_LOGITS];
+                let mut pos = 0usize;
+                while pos < usable {
+                    let b = (usable - pos).min(MAX_LM_BATCH);
+                    let h_slice = &teacher_h[pos * d..(pos + b) * d];
+                    let logits_batch = teacher.project_lm_head_batch_logits(h_slice)?;
+                    let pairs: Vec<([u32; TOPK_LOGITS], [f32; TOPK_LOGITS])> = (0..b)
+                        .into_par_iter()
+                        .map(|bi| {
+                            extract_topk_row(&logits_batch[bi * VOCAB_SIZE..(bi + 1) * VOCAB_SIZE])
+                        })
+                        .collect();
+                    for (bi, (r_ids, r_vals)) in pairs.into_iter().enumerate() {
+                        let dst = (pos + bi) * TOPK_LOGITS;
+                        topk_ids[dst..dst + TOPK_LOGITS].copy_from_slice(&r_ids);
+                        topk_logits[dst..dst + TOPK_LOGITS].copy_from_slice(&r_vals);
+                    }
+                    pos += b;
+                }
+
                 let mut coarse_a = vec![0.0f32; n_chunks * d];
                 let mut boundary_toks = Vec::with_capacity(n_chunks);
                 for g in 0..n_chunks {
@@ -601,9 +711,11 @@ pub fn distill_qwen4_to_photon_gpu<P: AsRef<Path>>(
                     teacher_h,
                     coarse_y,
                     coarse_a,
+                    topk_ids,
+                    topk_logits,
                     n_chunks,
                 });
-                if (si + 1) % 4 == 0 || si + 1 == corpus_texts.len() {
+                if (si + 1) % 8 == 0 || si + 1 == corpus_texts.len() {
                     eprintln!(
                         "[DISTILL-GPU] Phase A extracted {}/{} seqs ({total_tokens} tok, {:.1}s)",
                         si + 1,
@@ -633,18 +745,97 @@ pub fn distill_qwen4_to_photon_gpu<P: AsRef<Path>>(
     };
     let extract_secs = t_ext.elapsed().as_secs_f64();
 
-    // Flatten all chunks into contiguous host arrays for fast GPU minibatching
-    let mut all_pairs: Vec<(usize, usize)> = Vec::new();
+    // True held-out validation split (last ~6% of sequences never seen in training)
+    let n_seqs = cache.seqs.len();
+    let val_seqs = if n_seqs >= 8 {
+        (n_seqs / 16).clamp(1, 16)
+    } else {
+        0
+    };
+    let train_seq_end = n_seqs - val_seqs;
+
+    let mut train_pairs: Vec<(usize, usize)> = Vec::new();
+    let mut val_pairs_all: Vec<(usize, usize)> = Vec::new();
     for (si, seq) in cache.seqs.iter().enumerate() {
+        let dst = if si < train_seq_end {
+            &mut train_pairs
+        } else {
+            &mut val_pairs_all
+        };
         for g in 0..seq.n_chunks {
-            all_pairs.push((si, g));
+            dst.push((si, g));
         }
     }
-    let total_chunks = all_pairs.len();
+    let total_chunks = train_pairs.len() + val_pairs_all.len();
 
+    // Build compact active vocabulary table from all Top-16 teacher candidates and dequantize
+    // exact STQ lm_head weight rows ONCE onto Metal GPU for Top-16 KL + Sampled-Vocab CE!
+    let t_lm = Instant::now();
+    let mut active_vocab_map: HashMap<u32, u32> = HashMap::new();
+    let mut active_vocab: Vec<u32> = Vec::new();
+    let mut seq_local_topk: Vec<Vec<u32>> = Vec::with_capacity(n_seqs);
+    for seq in &cache.seqs {
+        let mut loc = Vec::with_capacity(seq.topk_ids.len());
+        for &tid in &seq.topk_ids {
+            let next_id = active_vocab.len() as u32;
+            let lid = *active_vocab_map.entry(tid).or_insert_with(|| {
+                active_vocab.push(tid);
+                next_id
+            });
+            loc.push(lid);
+        }
+        seq_local_topk.push(loc);
+    }
+    let v_active = active_vocab.len();
+    let w_lm_host = teacher.dequantize_lm_head_rows(&active_vocab);
     let dev = Device::new_metal(0).unwrap_or(Device::Cpu);
+    let w_lm_gpu =
+        CTensor::from_vec(w_lm_host, (v_active, d), &dev).map_err(|e| format!("w_lm_gpu: {e}"))?;
+    eprintln!(
+        "[DISTILL-GPU] Dequantized {v_active} active lm_head rows ({:.1} MB) onto {:?} in {:.2}s (train_seqs={train_seq_end}, val_seqs={val_seqs})",
+        (v_active * d * 4) as f64 / (1024.0 * 1024.0),
+        dev,
+        t_lm.elapsed().as_secs_f64(),
+    );
+
     let mut rng = Rng::seed_from_u64(42);
     let mut shell = PhotonShell::new(cfg.clone(), &mut rng);
+
+    // Measure empirical RMS scales of fine_embs vs coarse_y vs teacher_h and scale-match
+    // in_w / conv_w so fine token embeddings (RMS ~0.03) are never drowned out by coarse_y (RMS ~3.1)!
+    let rms_of = |s: &[f32]| -> f32 {
+        let take = s.len().min(262_144);
+        if take == 0 {
+            return 1.0;
+        }
+        let ms: f64 = s[..take]
+            .iter()
+            .map(|&v| (v as f64) * (v as f64))
+            .sum::<f64>()
+            / (take as f64);
+        (ms.sqrt() as f32).max(1e-4)
+    };
+    let fine_rms = rms_of(&cache.seqs[0].fine_embs);
+    let coarse_rms = rms_of(&cache.seqs[0].coarse_y);
+    let tgt_rms = rms_of(&cache.seqs[0].teacher_h);
+    let scale_param = |p: &openphoton_core::Tensor, factor: f32| {
+        let mut v = p.data();
+        for x in &mut v {
+            *x *= factor;
+        }
+        p.set_data(v);
+    };
+    // Target RMS ~1.0 for both fine_proj and pref (current init std is 0.5 / sqrt(D) -> output RMS = 0.5 * input_rms)
+    scale_param(&shell.in_w, 2.0 / fine_rms);
+    scale_param(&shell.conv_w, 2.0 / coarse_rms);
+    // Keep skip_gamma modest (0.25) so the local decoder dominates fine token prediction
+    scale_param(&shell.skip_gamma, 0.25);
+    eprintln!(
+        "[DISTILL-GPU] Empirical RMS scales: fine_embs={fine_rms:.4}, coarse_y={coarse_rms:.4}, teacher_h={tgt_rms:.4} -> scale-matched in_w (x{:.1}) & conv_w (x{:.2})",
+        2.0 / fine_rms,
+        2.0 / coarse_rms,
+    );
+
     let gpu_shell = GpuPhotonShell::from_shell(&shell, &dev)?;
 
     let mut opt = AdamW::new(
@@ -652,22 +843,34 @@ pub fn distill_qwen4_to_photon_gpu<P: AsRef<Path>>(
         ParamsAdamW {
             lr: lr as f64,
             beta1: 0.9,
-            beta2: 0.999,
+            beta2: 0.95,
             eps: 1e-8,
-            weight_decay: 1e-4,
+            weight_decay: 0.02,
         },
     )
     .map_err(|e| format!("AdamW init: {e}"))?;
 
+    struct BatchTensors {
+        prev: CTensor,
+        fine: CTensor,
+        tgth: CTensor,
+        tgta: CTensor,
+        topk_lids: Vec<u32>,
+        topk_logits: CTensor,
+    }
+
     let build_batch = |indices: &[(usize, usize)],
                        step: usize,
                        eval_mode: bool|
-     -> Result<(CTensor, CTensor, CTensor, CTensor), String> {
+     -> Result<BatchTensors, String> {
         let bsz = indices.len();
+        let n_tok = bsz * c1;
         let mut prev_v = Vec::with_capacity(bsz * d);
-        let mut fine_v = vec![0.0f32; bsz * c1 * d];
-        let mut tgth_v = Vec::with_capacity(bsz * c1 * d);
+        let mut fine_v = vec![0.0f32; n_tok * d];
+        let mut tgth_v = Vec::with_capacity(n_tok * d);
         let mut tgta_v = Vec::with_capacity(bsz * d);
+        let mut topk_lids = Vec::with_capacity(n_tok * TOPK_LOGITS);
+        let mut topk_vals = Vec::with_capacity(n_tok * TOPK_LOGITS);
         let has_g0 = indices.iter().any(|&(_, g)| g == 0);
         let start_vec = if has_g0 {
             gpu_shell
@@ -689,7 +892,6 @@ pub fn distill_qwen4_to_photon_gpu<P: AsRef<Path>>(
             }
             let src_fine = &seq.fine_embs[g * c1 * d..(g + 1) * c1 * d];
             if is_ar {
-                // Exact PHOTON autoregressive teacher-forcing: all C_1 tokens visible causally!
                 fine_v[bi * c1 * d..(bi + 1) * c1 * d].copy_from_slice(src_fine);
             } else {
                 let k_known = if eval_mode || !(step + bi).is_multiple_of(4) {
@@ -702,53 +904,151 @@ pub fn distill_qwen4_to_photon_gpu<P: AsRef<Path>>(
             }
             tgth_v.extend_from_slice(&seq.teacher_h[g * c1 * d..(g + 1) * c1 * d]);
             tgta_v.extend_from_slice(&seq.coarse_a[g * d..(g + 1) * d]);
+            let tk_off = g * c1 * TOPK_LOGITS;
+            topk_lids.extend_from_slice(&seq_local_topk[si][tk_off..tk_off + c1 * TOPK_LOGITS]);
+            topk_vals.extend_from_slice(&seq.topk_logits[tk_off..tk_off + c1 * TOPK_LOGITS]);
         }
 
-        let prev_t = CTensor::from_vec(prev_v, (bsz, d), &dev).map_err(|e| e.to_string())?;
-        let fine_t = CTensor::from_vec(fine_v, (bsz, c1, d), &dev).map_err(|e| e.to_string())?;
-        let tgth_t = CTensor::from_vec(tgth_v, (bsz, c1, d), &dev).map_err(|e| e.to_string())?;
-        let tgta_t = CTensor::from_vec(tgta_v, (bsz, d), &dev).map_err(|e| e.to_string())?;
-        Ok((prev_t, fine_t, tgth_t, tgta_t))
+        let prev = CTensor::from_vec(prev_v, (bsz, d), &dev).map_err(|e| e.to_string())?;
+        let fine = CTensor::from_vec(fine_v, (bsz, c1, d), &dev).map_err(|e| e.to_string())?;
+        let tgth = CTensor::from_vec(tgth_v, (bsz, c1, d), &dev).map_err(|e| e.to_string())?;
+        let tgta = CTensor::from_vec(tgta_v, (bsz, d), &dev).map_err(|e| e.to_string())?;
+        let topk_logits =
+            CTensor::from_vec(topk_vals, (n_tok, TOPK_LOGITS), &dev).map_err(|e| e.to_string())?;
+        Ok(BatchTensors {
+            prev,
+            fine,
+            tgth,
+            tgta,
+            topk_lids,
+            topk_logits,
+        })
     };
 
-    let eval_n = 64.min(total_chunks);
-    let eval_stride = (total_chunks / eval_n).max(1);
+    // Helper: compute Top-16 Teacher KL Divergence (T = 1.5) and Top-1 agreement
+    let temp = 1.5f64;
+    let compute_topk_kl = |h_flat: &CTensor,
+                           topk_lids: &[u32],
+                           t_logits: &CTensor|
+     -> Result<(CTensor, CTensor), String> {
+        let n_tok = topk_lids.len() / TOPK_LOGITS;
+        let idx_t = CTensor::from_vec(topk_lids.to_vec(), (n_tok * TOPK_LOGITS,), &dev)
+            .map_err(|e| e.to_string())?;
+        let w_topk = w_lm_gpu
+            .index_select(&idx_t, 0)
+            .and_then(|t| t.reshape((n_tok, TOPK_LOGITS, d)))
+            .map_err(|e| e.to_string())?;
+        let w_topk_t = w_topk
+            .transpose(1, 2)
+            .and_then(|t| t.contiguous())
+            .map_err(|e| e.to_string())?;
+        let s_logits = h_flat
+            .unsqueeze(1)
+            .and_then(|t| t.matmul(&w_topk_t))
+            .and_then(|t| t.squeeze(1))
+            .map_err(|e| e.to_string())?;
+        let t_scaled = (t_logits / temp).map_err(|e| e.to_string())?;
+        let s_scaled = (&s_logits / temp).map_err(|e| e.to_string())?;
+        let p_t = candle_nn::ops::softmax_last_dim(&t_scaled).map_err(|e| e.to_string())?;
+        let log_p_t =
+            candle_nn::ops::log_softmax(&t_scaled, D::Minus1).map_err(|e| e.to_string())?;
+        let log_p_s =
+            candle_nn::ops::log_softmax(&s_scaled, D::Minus1).map_err(|e| e.to_string())?;
+        let kl = (&p_t * (&log_p_t - &log_p_s).map_err(|e| e.to_string())?)
+            .and_then(|t| t.sum(D::Minus1))
+            .and_then(|t| t.mean_all())
+            .and_then(|t| t * (temp * temp))
+            .map_err(|e| e.to_string())?;
+        Ok((kl, s_logits))
+    };
+
+    let eval_source = if !val_pairs_all.is_empty() {
+        &val_pairs_all
+    } else {
+        &train_pairs
+    };
+    let eval_n = 128.min(eval_source.len());
+    let eval_stride = (eval_source.len() / eval_n).max(1);
     let eval_pairs: Vec<(usize, usize)> = (0..eval_n)
-        .map(|i| all_pairs[(i * eval_stride) % total_chunks])
+        .map(|i| eval_source[(i * eval_stride) % eval_source.len()])
         .collect();
-    let eval_gpu = |step: usize| -> Result<(f32, f32, f32), String> {
-        let (prev_t, fine_t, tgth_t, tgta_t) = build_batch(&eval_pairs, step, true)?;
-        let (h_out, rec_hat) = gpu_shell.forward_batch(&prev_t, &fine_t)?;
-        let mse = (&h_out - &tgth_t)
+
+    struct EvalStats {
+        cos: f32,
+        mse: f32,
+        rec: f32,
+        kl: f32,
+        top1_acc: f32,
+    }
+
+    let eval_gpu = |step: usize| -> Result<EvalStats, String> {
+        let bt = build_batch(&eval_pairs, step, true)?;
+        let (h_out, rec_hat) = gpu_shell.forward_batch(&bt.prev, &bt.fine)?;
+        let n_tok = eval_pairs.len() * c1;
+        let h_flat = h_out.reshape((n_tok, d)).map_err(|e| e.to_string())?;
+        let (kl_t, s_logits) = compute_topk_kl(&h_flat, &bt.topk_lids, &bt.topk_logits)?;
+        // Top-1 teacher agreement among top-16 candidates (slot 0 is exact teacher argmax)
+        let pred_idx = s_logits
+            .argmax(D::Minus1)
+            .and_then(|t| t.to_vec1::<u32>())
+            .map_err(|e| e.to_string())?;
+        let hits = pred_idx.iter().filter(|&&ix| ix == 0).count();
+        let top1_acc = hits as f32 / (n_tok.max(1) as f32);
+
+        let mse = (&h_out - &bt.tgth)
             .and_then(|t| t.sqr())
             .and_then(|t| t.mean_all())
             .and_then(|t| t.to_scalar::<f32>())
             .map_err(|e| e.to_string())?;
-        let cos_dist = cosine_distance_gpu(&h_out, &tgth_t)?
+        let cos_dist = cosine_distance_gpu(&h_out, &bt.tgth)?
             .to_scalar::<f32>()
             .map_err(|e| e.to_string())?;
-        let rec_loss = cosine_distance_gpu(&rec_hat, &tgta_t)?
+        let rec_loss = cosine_distance_gpu(&rec_hat, &bt.tgta)?
             .to_scalar::<f32>()
             .map_err(|e| e.to_string())?;
-        Ok((1.0 - cos_dist, mse, rec_loss))
+        let kl = kl_t.to_scalar::<f32>().map_err(|e| e.to_string())?;
+        Ok(EvalStats {
+            cos: 1.0 - cos_dist,
+            mse,
+            rec: rec_loss,
+            kl,
+            top1_acc,
+        })
     };
 
-    let (init_cos, init_mse, init_rec) = eval_gpu(0)?;
+    let init_ev = eval_gpu(0)?;
     eprintln!(
-        "[DISTILL-GPU] Phase B on {:?} ({} params, mode={}, C_1={c1}, B=64): cos={init_cos:.4} mse={init_mse:.4} L_rec={init_rec:.4}",
+        "[DISTILL-GPU] Phase B on {:?} ({} params, mode={}, C_1={c1}, B=64): val_cos={:.4} val_mse={:.4} val_kl={:.4} val_top1={:.1}% L_rec={:.4}",
         dev,
         shell.num_parameters(),
         cfg.conversion_mode,
+        init_ev.cos,
+        init_ev.mse,
+        init_ev.kl,
+        init_ev.top1_acc * 100.0,
+        init_ev.rec,
     );
 
     let t_train = Instant::now();
-    let batch_chunks = 64.min(total_chunks);
-    let warmup = (steps / 20).clamp(5, 50);
-    let min_lr = (lr as f64) * 0.05;
+    let batch_chunks = 64.min(train_pairs.len());
+    let warmup = (steps / 20).clamp(10, 100);
+    let min_lr = (lr as f64) * 0.03;
     let max_lr = lr as f64;
     let mut batch_idx = Vec::with_capacity(batch_chunks);
-    let mut perm: Vec<(usize, usize)> = all_pairs.clone();
-    let mut perm_pos = perm.len(); // trigger initial Fisher-Yates shuffle
+    let mut perm: Vec<(usize, usize)> = train_pairs.clone();
+    let mut perm_pos = perm.len();
+    let mut best_val_score = f32::NEG_INFINITY;
+    let mut best_ev = EvalStats {
+        cos: init_ev.cos,
+        mse: init_ev.mse,
+        rec: init_ev.rec,
+        kl: init_ev.kl,
+        top1_acc: init_ev.top1_acc,
+    };
+    let mut best_shell = PhotonShell::new(cfg.clone(), &mut Rng::seed_from_u64(42));
+    gpu_shell.copy_back_into(&mut best_shell)?;
+
+    let log_every = if steps >= 2000 { 200 } else { 100 };
 
     for step in 0..steps {
         let cur_lr = if step < warmup {
@@ -771,36 +1071,109 @@ pub fn distill_qwen4_to_photon_gpu<P: AsRef<Path>>(
             batch_idx.push(perm[perm_pos]);
             perm_pos += 1;
         }
-        let (prev_t, fine_t, tgth_t, tgta_t) = build_batch(&batch_idx, step, false)?;
-        let (h_out, rec_hat) = gpu_shell.forward_batch(&prev_t, &fine_t)?;
+        let bt = build_batch(&batch_idx, step, false)?;
+        let (h_out, rec_hat) = gpu_shell.forward_batch(&bt.prev, &bt.fine)?;
+        let n_tok = batch_chunks * c1;
+        let h_flat = h_out.reshape((n_tok, d)).map_err(|e| e.to_string())?;
 
-        let l_mse = (&h_out - &tgth_t)
+        // 1. Exact Top-16 Teacher Logit KL Divergence
+        let (l_kl_raw, _) = compute_topk_kl(&h_flat, &bt.topk_lids, &bt.topk_logits)?;
+        let l_kl = (l_kl_raw * 2.0).map_err(|e| e.to_string())?;
+
+        // 2. Sampled-Vocab / In-Batch Negative Cross-Entropy (suppresses off-manifold tokens!)
+        let mut cand_map: HashMap<u32, u32> = HashMap::with_capacity(512);
+        let mut cand_lids: Vec<u32> = Vec::with_capacity(512);
+        let mut tgt_pos: Vec<u32> = Vec::with_capacity(n_tok);
+        for t in 0..n_tok {
+            let top1_lid = bt.topk_lids[t * TOPK_LOGITS];
+            let next_c = cand_lids.len() as u32;
+            let pos = *cand_map.entry(top1_lid).or_insert_with(|| {
+                cand_lids.push(top1_lid);
+                next_c
+            });
+            tgt_pos.push(pos);
+        }
+        let extra_negs = 256usize.min(v_active);
+        for _ in 0..extra_negs {
+            let lid = (rng.next_u64() as usize % v_active) as u32;
+            let next_c = cand_lids.len() as u32;
+            cand_map.entry(lid).or_insert_with(|| {
+                cand_lids.push(lid);
+                next_c
+            });
+        }
+        let m_cand = cand_lids.len();
+        let cand_idx_t =
+            CTensor::from_vec(cand_lids, (m_cand,), &dev).map_err(|e| e.to_string())?;
+        let w_cand = w_lm_gpu
+            .index_select(&cand_idx_t, 0)
+            .map_err(|e| e.to_string())?;
+        let w_cand_t = w_cand
+            .t()
+            .and_then(|t| t.contiguous())
+            .map_err(|e| e.to_string())?;
+        let s_logits_cand = h_flat.matmul(&w_cand_t).map_err(|e| e.to_string())?;
+        let tgt_pos_t = CTensor::from_vec(tgt_pos, (n_tok,), &dev).map_err(|e| e.to_string())?;
+        let l_ce = (candle_nn::loss::cross_entropy(&s_logits_cand, &tgt_pos_t)
+            .map_err(|e| e.to_string())?
+            * 1.5)
+            .map_err(|e| e.to_string())?;
+
+        // 3. Hidden-State Manifold Anchor + Recursive Consistency
+        let l_mse = ((&h_out - &bt.tgth)
             .and_then(|t| t.sqr())
             .and_then(|t| t.mean_all())
+            .map_err(|e| e.to_string())?
+            * 0.25)
             .map_err(|e| e.to_string())?;
-        let l_cos = (cosine_distance_gpu(&h_out, &tgth_t)? * 10.0).map_err(|e| e.to_string())?;
-        let l_rec = (cosine_distance_gpu(&rec_hat, &tgta_t)? * (cfg.alpha_rec as f64))
+        let l_cos = (cosine_distance_gpu(&h_out, &bt.tgth)? * 4.0).map_err(|e| e.to_string())?;
+        let l_rec = (cosine_distance_gpu(&rec_hat, &bt.tgta)? * (cfg.alpha_rec as f64).max(2.0))
             .map_err(|e| e.to_string())?;
-        let loss =
-            ((&l_mse + &l_cos).map_err(|e| e.to_string())? + &l_rec).map_err(|e| e.to_string())?;
+
+        let loss = ((((&l_kl + &l_ce).map_err(|e| e.to_string())? + &l_mse)
+            .map_err(|e| e.to_string())?
+            + &l_cos)
+            .map_err(|e| e.to_string())?
+            + &l_rec)
+            .map_err(|e| e.to_string())?;
 
         opt.backward_step(&loss)
             .map_err(|e| format!("backward: {e}"))?;
 
-        if (step + 1) % 100 == 0 || step + 1 == steps {
+        if (step + 1) % log_every == 0 || step + 1 == steps {
             let loss_v = loss.to_scalar::<f32>().map_err(|e| e.to_string())?;
-            let (c, m, r) = eval_gpu(step + 1)?;
+            let ev = eval_gpu(step + 1)?;
+            let val_score = ev.top1_acc + 0.25 * ev.cos - 0.05 * ev.kl;
+            let mut star = "";
+            if val_score > best_val_score {
+                best_val_score = val_score;
+                best_ev = EvalStats {
+                    cos: ev.cos,
+                    mse: ev.mse,
+                    rec: ev.rec,
+                    kl: ev.kl,
+                    top1_acc: ev.top1_acc,
+                };
+                gpu_shell.copy_back_into(&mut best_shell)?;
+                star = " *";
+            }
             eprintln!(
-                "[DISTILL-GPU] step {:4}/{steps}: loss={loss_v:.4} cos={c:.4} mse={m:.4} L_rec={r:.4} lr={cur_lr:.5} ({:.1}s)",
+                "[DISTILL-GPU] step {:5}/{steps}: loss={loss_v:.4} val_top1={:5.1}% val_kl={:.4} val_cos={:.4} val_mse={:.4} L_rec={:.4} lr={cur_lr:.5} ({:.1}s){star}",
                 step + 1,
+                ev.top1_acc * 100.0,
+                ev.kl,
+                ev.cos,
+                ev.mse,
+                ev.rec,
                 t_train.elapsed().as_secs_f64()
             );
         }
     }
 
     let train_secs = t_train.elapsed().as_secs_f64();
-    let (final_cos, final_mse, final_rec) = eval_gpu(steps)?;
-    gpu_shell.copy_back_into(&mut shell)?;
+    shell = best_shell;
+    let (final_cos, final_mse, final_rec) = (best_ev.cos, best_ev.mse, best_ev.rec);
+    let (init_cos, init_mse, init_rec) = (init_ev.cos, init_ev.mse, init_ev.rec);
 
     let report = DistillReport {
         corpus_tokens: cache.total_tokens,
@@ -819,8 +1192,12 @@ pub fn distill_qwen4_to_photon_gpu<P: AsRef<Path>>(
     shell.cfg.distill_metrics = Some(report.clone());
     shell.save_to_dir(&out_dir)?;
     eprintln!(
-        "[DISTILL-GPU] Saved Metal-distilled OpenPhoton shell -> {} (cos={init_cos:.4}->{final_cos:.4}, mse={init_mse:.4}->{final_mse:.4}, {train_secs:.1}s)",
-        out_dir.as_ref().display()
+        "[DISTILL-GPU] Saved BEST Metal-distilled OpenPhoton shell -> {} (val_top1={:.1}%->{:.1}%, val_kl={:.4}->{:.4}, val_cos={init_cos:.4}->{final_cos:.4}, {train_secs:.1}s)",
+        out_dir.as_ref().display(),
+        init_ev.top1_acc * 100.0,
+        best_ev.top1_acc * 100.0,
+        init_ev.kl,
+        best_ev.kl,
     );
     let _ = DType::F32;
     Ok((shell, report))

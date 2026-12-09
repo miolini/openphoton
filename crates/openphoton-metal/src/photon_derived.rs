@@ -1426,7 +1426,7 @@ fn fast_linear_row(
     out_d: usize,
     out: &mut [f32],
 ) {
-    if in_d * out_d >= 1_048_576 {
+    if in_d * out_d >= 262_144 {
         out.par_iter_mut().enumerate().for_each(|(o, dst)| {
             let w_row = &w[o * in_d..(o + 1) * in_d];
             let acc = dot_f32_unrolled(x, w_row);
@@ -1717,6 +1717,17 @@ impl Qwen4PhotonDerivedEngine {
         //    - Local Decoder emits up to C_1 hidden states in ONE parallel pass (bounded span <= R_1 + C_1)!
         //    - Frozen 248k-vocab Qwen4 lm_head runs in ONE batched `simdgroup_float8x8` GPU dispatch!
         let is_ar_mode = self.shell.cfg.conversion_mode == "h2-coarse-ar";
+        let mut ar_cache = if is_ar_mode {
+            let mut lc = self.shell.new_local_cache();
+            self.shell.begin_chunk(&prev_coarse_y, &mut lc);
+            for t in 0..active_toks.len().saturating_sub(1) {
+                self.shell
+                    .step_token_cached(&active_embs[t * d..(t + 1) * d], &mut lc);
+            }
+            Some(lc)
+        } else {
+            None
+        };
         while generated.len() < max_new_tokens {
             let remaining = max_new_tokens - generated.len();
             let k = active_toks.len();
@@ -1729,12 +1740,25 @@ impl Qwen4PhotonDerivedEngine {
             let finishes_chunk =
                 (k - 1) + n_emit == c1 && generated.len() + n_emit < max_new_tokens;
 
-            let (h_batch, rec_hat) = self.shell.decode_chunk_parallel_tail(
-                &prev_coarse_y,
-                &active_embs,
-                n_emit,
-                use_recgen && finishes_chunk,
-            );
+            let (h_batch, rec_hat) = if let Some(ref mut lc) = ar_cache {
+                let h_last = self
+                    .shell
+                    .step_token_cached(&active_embs[(k - 1) * d..k * d], lc)
+                    .to_vec();
+                let rec = if use_recgen && finishes_chunk {
+                    self.shell.finish_rec_latent(lc)
+                } else {
+                    Vec::new()
+                };
+                (h_last, rec)
+            } else {
+                self.shell.decode_chunk_parallel_tail(
+                    &prev_coarse_y,
+                    &active_embs,
+                    n_emit,
+                    use_recgen && finishes_chunk,
+                )
+            };
 
             let batch_toks: Vec<u32> = if greedy {
                 self.trunk.project_lm_head_batch_argmax(&h_batch)?
@@ -1823,6 +1847,9 @@ impl Qwen4PhotonDerivedEngine {
                     ExecutionMode::Baseline,
                     &mut trunk_state,
                 )?;
+                if let Some(ref mut lc) = ar_cache {
+                    self.shell.begin_chunk(&prev_coarse_y, lc);
+                }
                 active_toks.clear();
                 active_embs.clear();
                 active_toks.push(last_emitted);
